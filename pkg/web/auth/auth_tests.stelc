@@ -1,0 +1,472 @@
+/// Unit tests for `web.auth`.
+namespace web.auth
+
+priv fn sample_entropy(seed: u8, len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        out.push(((seed.to_u64() + i * 31u64) & 255u64).to_u8())
+    }
+    out
+}
+
+test "error status codes and machine codes" {
+    assert Error.Unauthenticated.http_status() == 401u16
+    assert Error.Expired.http_status() == 401u16
+    assert Error.InvalidToken.http_status() == 401u16
+    assert Error.InvalidPassword.http_status() == 401u16
+    assert Error.Forbidden.http_status() == 403u16
+    assert Error.InteractiveRequired.http_status() == 403u16
+    assert Error.CsrfRejected.http_status() == 403u16
+    assert Error.WeakPassword.http_status() == 400u16
+    assert Error.PasswordHashFailed.http_status() == 500u16
+    assert Error.StoreFailed("db down").http_status() == 500u16
+
+    assert Error.Unauthenticated.code() == "unauthenticated"
+    assert Error.Forbidden.code() == "forbidden"
+    assert Error.InteractiveRequired.code() == "interactive_required"
+    assert Error.Expired.code() == "expired"
+    assert Error.InvalidToken.code() == "invalid_token"
+    assert Error.CsrfRejected.code() == "csrf_rejected"
+    assert Error.WeakPassword.code() == "weak_password"
+    assert Error.InvalidPassword.code() == "invalid_password"
+    assert Error.PasswordHashFailed.code() == "password_hash_failed"
+    assert Error.StoreFailed("db down").code() == "store_failed"
+}
+
+test "principal guards enforce strict exact match and interactive cookie" {
+    let agent = Principal {
+        user_id: "u1",
+        via_cookie: false,
+        scopes: ["read:items", "*"],
+        roles: ["member"],
+        actor_kind: .Agent,
+    }
+    assert agent.has_scope("read:items")
+    assert !agent.has_scope("write:items")
+    assert !agent.has_scope("")
+    assert agent.has_any_scope(["write:items", "read:items"])
+    assert !agent.has_any_scope(["write:items", "admin"])
+    assert agent.has_role("member")
+    assert !agent.has_role("admin")
+    assert !agent.has_role("")
+
+    let r_none: Result<Principal, Error> = try require_auth(.None)
+    assert r_none == .Err(.Unauthenticated)
+    let r_some: Result<Principal, Error> = try require_auth(.Some(agent.clone()))
+    assert r_some == .Ok(agent.clone())
+
+    let r_cookie: Result<(), Error> = try require_cookie(agent)
+    assert r_cookie == .Err(.InteractiveRequired)
+
+    let r_scope_ok: Result<(), Error> = try require_scope(agent, "read:items")
+    assert r_scope_ok is .Ok(())
+    let r_scope_no: Result<(), Error> = try require_scope(agent, "write:items")
+    assert r_scope_no == .Err(.Forbidden)
+
+    let r_any_ok: Result<(), Error> = try require_any_scope(agent, ["x", "read:items"])
+    assert r_any_ok is .Ok(())
+    let r_any_no: Result<(), Error> = try require_any_scope(agent, ["x", "y"])
+    assert r_any_no == .Err(.Forbidden)
+
+    let r_role_ok: Result<(), Error> = try require_role(agent, "member")
+    assert r_role_ok is .Ok(())
+    let r_role_no: Result<(), Error> = try require_role(agent, "admin")
+    assert r_role_no == .Err(.Forbidden)
+
+    let human = Principal { user_id: "u1", session_id: "s1", via_cookie: true }
+    let r_human_cookie: Result<(), Error> = try require_cookie(human)
+    assert r_human_cookie is .Ok(())
+}
+
+test "ct_eq and ct_eq_str compare bytes and lengths accurately" {
+    assert ct_eq(b"", b"")
+    assert ct_eq(b"abcdef", b"abcdef")
+    assert !ct_eq(b"abcdef", b"abcdeg")
+    assert !ct_eq(b"abcdef", b"abcde")
+    assert !ct_eq(b"abcde", b"abcdef")
+    assert !ct_eq(b"a", b"")
+    assert !ct_eq(b"", b"a")
+
+    assert ct_eq_str("same", "same")
+    assert !ct_eq_str("same", "diff")
+    assert !ct_eq_str("same", "same!")
+}
+
+test "mint_token enforces entropy, hashes, previews, and redacts Show" {
+    let short = sample_entropy(1u8, 31u64)
+    let bad: Result<MintedToken, Error> = try mint_token(short)
+    assert bad == .Err(.InvalidToken)
+
+    let ent = sample_entropy(7u8, 32u64)
+    let tok = mint_token(ent) catch { _ => { assert false; return } }
+    assert tok.raw.starts_with("sess_")
+    assert tok.raw.len() == 5u64 + 43u64
+    assert tok.hash_hex.len() == 64u64
+    assert tok.hash_hex == hash_token(tok.raw)
+    assert tok.preview == tok.raw[0u64..12u64].clone()
+    assert verify_token_hash(tok.raw, tok.hash_hex)
+    assert !verify_token_hash("sess_wrong", tok.hash_hex)
+    let shown = std.text.show(tok)
+    assert shown.contains("<redacted>")
+    assert !shown.contains(tok.raw)
+
+    let pat = mint_token(ent, TokenOptions { prefix: "tok_", preview_len: 10u64 }) catch {
+        _ => { assert false; return },
+    }
+    assert pat.raw.starts_with("tok_")
+    assert pat.preview.len() == 10u64
+    assert pat.hash_hex != tok.hash_hex
+
+    // Preview clamps safely on multi-byte UTF-8 prefix.
+    let utf = mint_token(ent, TokenOptions { prefix: "é_", preview_len: 1u64 }) catch {
+        _ => { assert false; return },
+    }
+    assert utf.preview == ""
+
+    // Huge preview_len is capped at prefix.len() + 8 so the raw token cannot leak.
+    let huge = mint_token(ent, TokenOptions { prefix: "tok_", preview_len: 999u64 }) catch {
+        _ => { assert false; return },
+    }
+    assert huge.preview.len() == 4u64 + 8u64
+    assert huge.preview == huge.raw[0u64..12u64].clone()
+    let huge_shown = std.text.show(huge)
+    assert !huge_shown.contains(huge.raw)
+}
+
+test "session expiry and sliding refresh clamp to absolute max" {
+    let policy = SessionPolicy {
+        ttl_ms: 1000i64,
+        max_ttl_ms: 2500i64,
+        refresh_within_ms: 300i64,
+    }
+    let s = Session {
+        id: "s1",
+        user_id: "u1",
+        token_hash: "h",
+        created_at_ms: 0i64,
+        expires_at_ms: 1000i64,
+        max_expires_at_ms: 2500i64,
+    }
+    assert !s.is_expired(999i64)
+    assert s.is_expired(1000i64)
+    // Exactly 300ms remaining -> not yet strictly under refresh_within_ms.
+    assert s.next_expiry(700i64, policy) == .None
+    // 299ms remaining -> extends to 701 + 1000 = 1701.
+    assert s.next_expiry(701i64, policy) == .Some(1701i64)
+    // Expired -> no refresh.
+    assert s.next_expiry(1000i64, policy) == .None
+
+    // Clamps to max_expires_at_ms.
+    let late = Session {
+        id: "s1",
+        user_id: "u1",
+        token_hash: "h",
+        created_at_ms: 0i64,
+        expires_at_ms: 2200i64,
+        max_expires_at_ms: 2500i64,
+    }
+    assert late.next_expiry(2000i64, policy) == .Some(2500i64)
+
+    // Already at absolute cap -> no refresh, and expires at max_expires_at_ms.
+    let capped = Session {
+        id: "s1",
+        user_id: "u1",
+        token_hash: "h",
+        created_at_ms: 0i64,
+        expires_at_ms: 3000i64,
+        max_expires_at_ms: 2500i64,
+    }
+    assert capped.is_expired(2500i64)
+    assert capped.next_expiry(2400i64, policy) == .None
+
+    // Omitting max_expires_at_ms still clamps to created_at_ms + policy.max_ttl_ms
+    // and stops sliding once that cap is reached.
+    let no_max = Session {
+        id: "s2",
+        user_id: "u1",
+        token_hash: "h",
+        created_at_ms: 100i64,
+        expires_at_ms: 2300i64,
+    }
+    assert no_max.next_expiry(2100i64, policy) == .Some(2600i64)
+    let at_policy_cap = Session {
+        id: "s2",
+        user_id: "u1",
+        token_hash: "h",
+        created_at_ms: 100i64,
+        expires_at_ms: 2600i64,
+    }
+    assert at_policy_cap.next_expiry(2500i64, policy) == .None
+
+    // Saturates cleanly when created_at_ms + policy.max_ttl_ms would overflow i64.
+    let near_max = Session {
+        id: "s3",
+        user_id: "u1",
+        token_hash: "h",
+        created_at_ms: std.i64.MAX - 500i64,
+        expires_at_ms: std.i64.MAX - 100i64,
+    }
+    assert near_max.next_expiry(std.i64.MAX - 200i64, policy) == .Some(std.i64.MAX)
+
+    // Negative max_expires_at_ms is treated as expired.
+    let neg_max = Session {
+        id: "s4",
+        user_id: "u1",
+        token_hash: "h",
+        created_at_ms: 0i64,
+        expires_at_ms: 1000i64,
+        max_expires_at_ms: -1i64,
+    }
+    assert neg_max.is_expired(0i64)
+    assert neg_max.next_expiry(900i64, policy) == .None
+}
+
+test "Store.Memory and authenticate_credential enforce fail-closed semantics" {
+    let sess_tok = mint_token(sample_entropy(11u8, 32u64)) catch {
+        _ => { assert false; return },
+    }
+    let api_tok = mint_token(sample_entropy(22u8, 32u64), TokenOptions { prefix: "tok_" }) catch {
+        _ => { assert false; return },
+    }
+    let never_tok = mint_token(sample_entropy(33u8, 32u64), TokenOptions { prefix: "tok_" }) catch {
+        _ => { assert false; return },
+    }
+
+    provide { Store.Memory } {
+        let put_s: Result<(), Error> = try Store.put_session(Session {
+            id: "s1",
+            user_id: "alice",
+            token_hash: sess_tok.hash_hex.clone(),
+            roles: ["admin"],
+            created_at_ms: 100i64,
+            expires_at_ms: 1000i64,
+            max_expires_at_ms: 5000i64,
+        })
+        assert put_s is .Ok(())
+
+        let put_t: Result<(), Error> = try Store.put_token(ApiToken {
+            id: "t1",
+            user_id: "alice",
+            name: "ci",
+            preview: api_tok.preview.clone(),
+            token_hash: api_tok.hash_hex.clone(),
+            scopes: ["deploy"],
+            actor_kind: .Agent,
+            created_at_ms: 100i64,
+            expires_at_ms: 500i64,
+        })
+        assert put_t is .Ok(())
+
+        let put_n: Result<(), Error> = try Store.put_token(ApiToken {
+            id: "t2",
+            user_id: "svc",
+            name: "worker",
+            preview: never_tok.preview.clone(),
+            token_hash: never_tok.hash_hex.clone(),
+            actor_kind: .Service,
+            created_at_ms: 100i64,
+            expires_at_ms: 0i64,
+        })
+        assert put_n is .Ok(())
+
+        let r_none: Result<Principal, Error> = try authenticate_credential(.None, 200i64)
+        assert r_none == .Err(.Unauthenticated)
+
+        let r_mal: Result<Principal, Error> = try authenticate_credential(.MalformedBearer, 200i64)
+        assert r_mal == .Err(.InvalidToken)
+
+        let r_bad_b: Result<Principal, Error> = try authenticate_credential(.Bearer("tok_nope"), 200i64)
+        assert r_bad_b == .Err(.InvalidToken)
+
+        // Session token cannot be used as a bearer API token, and vice versa.
+        let r_cross: Result<Principal, Error> = try authenticate_credential(.Bearer(sess_tok.raw.clone()), 200i64)
+        assert r_cross == .Err(.InvalidToken)
+
+        let r_b_ok: Result<Principal, Error> = try authenticate_credential(.Bearer(api_tok.raw.clone()), 200i64)
+        if r_b_ok is .Ok(p) {
+            assert p.user_id == "alice"
+            assert !p.via_cookie
+            assert p.actor_kind == .Agent
+            assert p.has_scope("deploy")
+            let rc: Result<(), Error> = try require_cookie(p)
+            assert rc == .Err(.InteractiveRequired)
+        } else {
+            assert false
+        }
+
+        let r_b_exp: Result<Principal, Error> = try authenticate_credential(.Bearer(api_tok.raw.clone()), 500i64)
+        assert r_b_exp == .Err(.Expired)
+
+        let r_rev: Result<bool, Error> = try Store.revoke_token("t1")
+        assert r_rev == .Ok(true)
+        let r_b_rev: Result<Principal, Error> = try authenticate_credential(.Bearer(api_tok.raw.clone()), 200i64)
+        assert r_b_rev == .Err(.InvalidToken)
+
+        // Non-expiring token remains valid far in the future.
+        let r_never: Result<Principal, Error> = try authenticate_credential(.Bearer(never_tok.raw.clone()), 9_999_999i64)
+        assert r_never is .Ok(_)
+
+        // Cookie session auth, touch, expiry, and deletion.
+        let r_c_ok: Result<Principal, Error> = try authenticate_credential(.Cookie(sess_tok.raw.clone()), 200i64)
+        if r_c_ok is .Ok(p) {
+            assert p.via_cookie
+            assert p.session_id == "s1"
+            assert p.has_role("admin")
+        } else {
+            assert false
+        }
+        let r_c_exp: Result<Principal, Error> = try authenticate_credential(.Cookie(sess_tok.raw.clone()), 1000i64)
+        assert r_c_exp == .Err(.Expired)
+
+        let touched: Result<bool, Error> = try Store.touch_session("s1", 2000i64)
+        assert touched == .Ok(true)
+        let r_c_after: Result<Principal, Error> = try authenticate_credential(.Cookie(sess_tok.raw.clone()), 1500i64)
+        assert r_c_after is .Ok(_)
+
+        let del_n: Result<u64, Error> = try Store.delete_user_sessions("alice")
+        assert del_n == .Ok(1u64)
+        let r_c_gone: Result<Principal, Error> = try authenticate_credential(.Cookie(sess_tok.raw.clone()), 1500i64)
+        assert r_c_gone == .Err(.InvalidToken)
+    }
+
+    // Credential.Show redacts raw secrets.
+    let shown = std.text.show(Credential.Bearer(api_tok.raw.clone()))
+    assert shown.contains("<redacted>")
+    assert !shown.contains(api_tok.raw)
+}
+
+test "MemoryStore direct methods and delete_session" {
+    let store = MemoryStore.new()
+    let tok = mint_token(sample_entropy(44u8, 32u64)) catch {
+        _ => { assert false; return },
+    }
+    store.put_session(Session {
+        id: "s1",
+        user_id: "bob",
+        token_hash: tok.hash_hex.clone(),
+        created_at_ms: 0i64,
+        expires_at_ms: 100i64,
+    })
+    let ok: Result<Principal, Error> = try store.authenticate(.Cookie(tok.raw.clone()), 50i64)
+    assert ok is .Ok(_)
+    assert store.delete_session("s1")
+    assert !store.delete_session("s1")
+    let gone: Result<Principal, Error> = try store.authenticate(.Cookie(tok.raw), 50i64)
+    assert gone == .Err(.InvalidToken)
+}
+
+test "Argon2id PHC round-trip, wrong password, and tampered or oversized params" {
+    let defaults = PasswordOptions {}
+    assert defaults.memory_kib == 19_456u32
+    assert defaults.iterations == 2u32
+    assert defaults.parallelism == 1u32
+    assert defaults.min_bytes == 8u64
+    assert defaults.max_bytes == 256u64
+
+    let fast = PasswordOptions { memory_kib: 64u32, iterations: 1u32, parallelism: 1u32 }
+    let salt = sample_entropy(99u8, 16u64)
+
+    provide { crypto.Unaudited } {
+        let short_pw: Result<str, Error> = try hash_password("short", salt, fast)
+        assert short_pw == .Err(.WeakPassword)
+
+        let short_salt: Result<str, Error> = try hash_password("correct-horse", sample_entropy(1u8, 15u64), fast)
+        assert short_salt == .Err(.PasswordHashFailed)
+
+        let bad_bounds: Result<str, Error> = try hash_password(
+            "correct-horse",
+            salt,
+            PasswordOptions { memory_kib: 64u32, iterations: 1u32, parallelism: 1u32, min_bytes: 32u64, max_bytes: 16u64 },
+        )
+        assert bad_bounds == .Err(.PasswordHashFailed)
+
+        let bad_cost: Result<str, Error> = try hash_password(
+            "correct-horse",
+            salt,
+            PasswordOptions { memory_kib: 64u32, iterations: 0u32, parallelism: 1u32 },
+        )
+        assert bad_cost == .Err(.PasswordHashFailed)
+
+        let encoded = hash_password("correct-horse-battery", salt, fast) catch {
+            _ => { assert false; return },
+        }
+        assert encoded.starts_with("$$argon2id$$v=19$$m=64,t=1,p=1$$")
+        assert (try verify_password("correct-horse-battery", encoded)) == .Ok(true)
+        assert (try verify_password("wrong-horse-battery", encoded)) == .Ok(false)
+
+        // Unpadded salt/hash and tampered hash byte.
+        let parts = encoded.split("$$")
+        assert !parts[4u64].contains("=") && !parts[5u64].contains("=")
+        let bad_hash = if parts[5u64].starts_with("A") {
+            "B${parts[5u64][1u64..parts[5u64].len()]}"
+        } else {
+            "A${parts[5u64][1u64..parts[5u64].len()]}"
+        }
+        let tampered = "$$argon2id$$v=19$$m=64,t=1,p=1$$${parts[4u64]}$$${bad_hash}"
+        assert (try verify_password("correct-horse-battery", tampered)) == .Ok(false)
+
+        // Oversized cost params must be rejected before allocating.
+        let huge_m = "$$argon2id$$v=19$$m=999999999,t=1,p=1$$${parts[4u64]}$$${parts[5u64]}"
+        let huge_t = "$$argon2id$$v=19$$m=64,t=999,p=1$$${parts[4u64]}$$${parts[5u64]}"
+        let huge_p = "$$argon2id$$v=19$$m=64,t=1,p=64$$${parts[4u64]}$$${parts[5u64]}"
+        let bad_v = "$$argon2id$$v=16$$m=64,t=1,p=1$$${parts[4u64]}$$${parts[5u64]}"
+        let bad_alg = "$$argon2i$$v=19$$m=64,t=1,p=1$$${parts[4u64]}$$${parts[5u64]}"
+        let lead_zero = "$$argon2id$$v=19$$m=064,t=1,p=1$$${parts[4u64]}$$${parts[5u64]}"
+        let padded = "${encoded}="
+        assert (try verify_password("correct-horse-battery", huge_m)) == .Ok(false)
+        assert (try verify_password("correct-horse-battery", huge_t)) == .Ok(false)
+        assert (try verify_password("correct-horse-battery", huge_p)) == .Ok(false)
+        assert (try verify_password("correct-horse-battery", bad_v)) == .Ok(false)
+        assert (try verify_password("correct-horse-battery", bad_alg)) == .Ok(false)
+        assert (try verify_password("correct-horse-battery", lead_zero)) == .Ok(false)
+        assert (try verify_password("correct-horse-battery", padded)) == .Ok(false)
+        assert (try verify_password("correct-horse-battery", "not-a-phc-string")) == .Ok(false)
+    }
+}
+
+test "OAuth2 PKCE S256 matches RFC 7636 Appendix B and encodes URLs and forms" {
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    assert pkce_challenge_s256(verifier) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+    let too_short: Result<str, Error> = try pkce_verifier(sample_entropy(1u8, 31u64))
+    assert too_short == .Err(.InvalidToken)
+    let too_long: Result<str, Error> = try pkce_verifier(sample_entropy(1u8, 97u64))
+    assert too_long == .Err(.InvalidToken)
+    let v = pkce_verifier(sample_entropy(5u8, 32u64)) catch {
+        _ => { assert false; return },
+    }
+    assert v.len() == 43u64
+
+    let cfg = OAuthConfig {
+        client_id: "app 1",
+        authorize_url: "https://auth.example.com/authorize",
+        token_url: "https://auth.example.com/token",
+        redirect_uri: "https://app.example.com/cb?a=1",
+        scopes: ["openid", "profile", "email"],
+    }
+    let url = authorize_url(cfg, "st&1", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+    assert url == "https://auth.example.com/authorize?response_type=code&client_id=app%201&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb%3Fa%3D1&state=st%261&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&scope=openid%20profile%20email"
+
+    // Strips any fragment before checking for '?' and appending query params (RFC 6749 §3.1).
+    let frag_cfg = OAuthConfig {
+        client_id: "cid",
+        authorize_url: "https://idp.test/authorize#frag",
+        token_url: "https://idp.test/token",
+        redirect_uri: "https://app.test/cb",
+    }
+    let frag_url = authorize_url(frag_cfg, "s1", "c1")
+    assert frag_url == "https://idp.test/authorize?response_type=code&client_id=cid&redirect_uri=https%3A%2F%2Fapp.test%2Fcb&state=s1&code_challenge=c1&code_challenge_method=S256"
+    assert !frag_url.contains("#")
+
+    let pub_form = token_exchange_form(cfg, "code+1", verifier)
+    assert pub_form == "grant_type=authorization_code&client_id=app+1&code=code%2B1&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb%3Fa%3D1&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    assert !pub_form.contains("client_secret")
+
+    let conf_form = token_exchange_form(cfg, "code+1", verifier, "s3cr&t")
+    assert conf_form.ends_with("&client_secret=s3cr%26t")
+
+    assert verify_state("abc123", "abc123")
+    assert !verify_state("abc123", "abc124")
+    assert !verify_state("", "")
+    assert !verify_state("abc", "")
+}

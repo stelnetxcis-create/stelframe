@@ -1,0 +1,793 @@
+/// Closure-free, `std.Storable` 120 Hz output channels (`Cell`, `PathCell`, `TextCell`),
+/// zero-allocation SVG `PathWriter`, transient `Frame` passed to `App.tick`, and the
+/// reverse `cell_id -> DOM binding` table that flushes straight to `BWOP` without `draw()`.
+namespace web
+
+priv const NO_BIND: u32 = 0xffff_ffffu32
+priv const MAX_CELL_F32: f32 = 1_000_000_000.0
+priv const PATH_MODE_SET: u8 = 0u8
+priv const PATH_MODE_CLEAR: u8 = 1u8
+priv const PATH_MODE_RESTORE: u8 = 2u8
+
+priv fn cell_hash(domain: str, key: str) -> u64 {
+    let h = wire_hash(wire_hash(FNV_OFFSET, domain), key)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn cell_index_hash(raw: u64, at: u64) -> u64 {
+    if raw == 0u64 { return 0u64 }
+    let h = wire_mix(wire_mix(raw, 0x23u64), at)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Normalizes `x` for safe fixed-point ASCII formatting:
+/// `NaN` and `±Inf` become `0.0`, huge finite values clamp to `[-1e9, 1e9]`,
+/// and `-0.0` becomes `+0.0`.
+priv fn sanitize_f32(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { return 0.0 }
+    if x > MAX_CELL_F32 { return MAX_CELL_F32 }
+    if x < -MAX_CELL_F32 { return -MAX_CELL_F32 }
+    if x == 0.0 { 0.0 } else { x }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum WriteMode { Live, Snap }
+@derive(Copy, Eq)
+priv enum FadePolicy { Deny, Allow }
+priv fn write_mode(snap: bool) -> WriteMode { if snap { .Snap } else { .Live } }
+/// Evaluates the reduced-motion `Lane` policy for one cell binding.
+/// Matches `motion_ops.stelc`: `.Essential` always emits, `.Fade` emits only
+/// for opacity, and `.Geometry` suppresses live motion writes unless `mode` is `.Snap`.
+priv fn lane_allows(reduced: bool, lane: Lane, fade: FadePolicy, mode: WriteMode) -> bool {
+    if !reduced || (mode is .Snap) { return true }
+    match lane {
+        .Essential => true,
+        .Fade => fade is .Allow,
+        .Geometry => false,
+    }
+}
+
+// ── Public output-channel handles ────────────────────────────────────────────
+
+/// Closure-free, `std.Storable` scalar `f32` output channel bound via `View.bind_cell`
+/// and written from `App.tick` via `Frame.set` / `Frame.snap`.
+@derive(Copy, Eq, Ord, Hash, Show, Default, Wire)
+pub struct Cell {
+    priv raw: u64 = 0u64
+}
+
+pub fn Cell.none() -> Cell { Cell { raw: 0u64 } }
+pub fn Cell.named(key: str) -> Cell { Cell { raw: cell_hash("cell:", key) } }
+pub fn Cell.index(c: Cell, at: u64) -> Cell { Cell { raw: cell_index_hash(c.raw, at) } }
+pub fn Cell.is_none(c: Cell) -> bool { c.raw == 0u64 }
+pub fn Cell.raw(c: Cell) -> u64 { c.raw }
+
+/// Closure-free, `std.Storable` SVG `d` path output channel bound via `View.bind_path`
+/// and written from `App.tick` via `Frame.path`.
+@derive(Copy, Eq, Ord, Hash, Show, Default, Wire)
+pub struct PathCell {
+    priv raw: u64 = 0u64
+}
+
+pub fn PathCell.none() -> PathCell { PathCell { raw: 0u64 } }
+pub fn PathCell.named(key: str) -> PathCell { PathCell { raw: cell_hash("path:", key) } }
+pub fn PathCell.index(c: PathCell, at: u64) -> PathCell { PathCell { raw: cell_index_hash(c.raw, at) } }
+pub fn PathCell.is_none(c: PathCell) -> bool { c.raw == 0u64 }
+pub fn PathCell.raw(c: PathCell) -> u64 { c.raw }
+
+/// Closure-free, `std.Storable` text/attribute output channel bound via `View.bind_text`
+/// or `View.bind_attr` and written from `App.tick` via `Frame.set_text` / `Frame.snap_text`.
+@derive(Copy, Eq, Ord, Hash, Show, Default, Wire)
+pub struct TextCell {
+    priv raw: u64 = 0u64
+}
+
+pub fn TextCell.none() -> TextCell { TextCell { raw: 0u64 } }
+pub fn TextCell.named(key: str) -> TextCell { TextCell { raw: cell_hash("text:", key) } }
+pub fn TextCell.index(c: TextCell, at: u64) -> TextCell { TextCell { raw: cell_index_hash(c.raw, at) } }
+pub fn TextCell.is_none(c: TextCell) -> bool { c.raw == 0u64 }
+pub fn TextCell.raw(c: TextCell) -> u64 { c.raw }
+
+// ── Zero-allocation SVG path writer ──────────────────────────────────────────
+
+/// Direct-to-buffer ASCII SVG path writer passed to `Frame.path`.
+/// Reuses the channel table's scratch buffer across frames and formats coordinates
+/// with `push_f32_2` (no `NaN`, `±Inf`, or `-0`).
+pub struct PathWriter {
+    priv buf: std.bytes.Bytes
+    priv mode: u8
+}
+
+priv fn path_push_pair(mut buf: std.bytes.Bytes, x: f32, y: f32) {
+    push_f32_2(mut buf, sanitize_f32(x))
+    buf.push_byte(' ')
+    push_f32_2(mut buf, sanitize_f32(y))
+}
+
+pub fn PathWriter.move_to(mut w: PathWriter, x: f32, y: f32) {
+    w.mode = PATH_MODE_SET
+    w.buf.push_byte('M')
+    path_push_pair(mut w.buf, x, y)
+}
+
+pub fn PathWriter.line_to(mut w: PathWriter, x: f32, y: f32) {
+    w.mode = PATH_MODE_SET
+    w.buf.push_byte('L')
+    path_push_pair(mut w.buf, x, y)
+}
+
+pub fn PathWriter.quad_to(mut w: PathWriter, cx: f32, cy: f32, x: f32, y: f32) {
+    w.mode = PATH_MODE_SET
+    w.buf.push_byte('Q')
+    path_push_pair(mut w.buf, cx, cy)
+    w.buf.push_byte(' ')
+    path_push_pair(mut w.buf, x, y)
+}
+
+pub fn PathWriter.cubic_to(mut w: PathWriter, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+    w.mode = PATH_MODE_SET
+    w.buf.push_byte('C')
+    path_push_pair(mut w.buf, c1x, c1y)
+    w.buf.push_byte(' ')
+    path_push_pair(mut w.buf, c2x, c2y)
+    w.buf.push_byte(' ')
+    path_push_pair(mut w.buf, x, y)
+}
+
+pub fn PathWriter.close(mut w: PathWriter) {
+    w.mode = PATH_MODE_SET
+    w.buf.push_byte('Z')
+}
+
+/// Clears the bound element's `d` attribute to `""` (preserving the cached initial `d`).
+pub fn PathWriter.clear(mut w: PathWriter) {
+    w.buf.clear()
+    w.mode = PATH_MODE_CLEAR
+}
+
+/// Restores the bound element's original `d` attribute captured before the first path write.
+pub fn PathWriter.restore_initial(mut w: PathWriter) {
+    w.buf.clear()
+    w.mode = PATH_MODE_RESTORE
+}
+
+// ── Reverse-indexed binding & value table (strictly `std.Storable`) ───────────
+
+@derive(Eq, Show)
+priv enum CellTarget {
+    Prop(Prop)
+    Path
+    Text
+    Attr(str)
+}
+
+priv struct PendingCellBind {
+    pub cell_id: u64
+    pub node_idx: u32
+    pub target: CellTarget
+    pub lane: Lane
+}
+
+priv struct CellBinding {
+    pub cell_id: u64
+    pub dom_id: u32
+    pub target: CellTarget
+    pub lane: Lane
+    pub next: u32
+}
+
+@derive(Copy)
+priv struct TfLink {
+    pub bind_idx: u32
+    pub next: u32
+}
+
+@derive(Copy)
+priv struct NumSlot {
+    pub id: u64
+    pub val: f32
+    pub has_val: bool
+    pub dirty: bool
+    pub snap: bool
+}
+
+priv struct TextSlot {
+    pub id: u64
+    pub val: str
+    pub has_val: bool
+    pub dirty: bool
+    pub snap: bool
+}
+
+priv struct PathSlot {
+    pub id: u64
+    pub mode: u8
+    pub data: std.bytes.Bytes
+    pub has_val: bool
+    pub dirty: bool
+}
+
+/// Per-island cell binding table (zero `fn` pointers; held in a lazy `std.hot` box
+/// referenced by `Store.cells_box` so apps without `App.tick` link zero table code).
+priv struct CellTable {
+    pub pending: Vec<PendingCellBind>
+    pub head: web.internal.U64Map
+    pub bindings: Vec<CellBinding>
+    pub tf_head: web.internal.U64Map
+    pub tf_links: Vec<TfLink>
+    pub tf_dirty_doms: Vec<u32>
+    pub tf_seen: web.internal.U64Map
+    pub last_bind_sig: u64
+    pub nums: Vec<NumSlot>
+    pub num_idx: web.internal.U64Map
+    pub dirty_nums: Vec<u32>
+    pub texts: Vec<TextSlot>
+    pub text_idx: web.internal.U64Map
+    pub dirty_texts: Vec<u32>
+    pub paths: Vec<PathSlot>
+    pub path_idx: web.internal.U64Map
+    pub dirty_paths: Vec<u32>
+    pub path_scratch: std.bytes.Bytes
+}
+
+priv fn cell_table_new() -> CellTable {
+    CellTable {
+        pending: [],
+        head: web.internal.U64Map.new(),
+        bindings: [],
+        tf_head: web.internal.U64Map.new(),
+        tf_links: [],
+        tf_dirty_doms: [],
+        tf_seen: web.internal.U64Map.new(),
+        last_bind_sig: 0u64,
+        nums: [],
+        num_idx: web.internal.U64Map.new(),
+        dirty_nums: [],
+        texts: [],
+        text_idx: web.internal.U64Map.new(),
+        dirty_texts: [],
+        paths: [],
+        path_idx: web.internal.U64Map.new(),
+        dirty_paths: [],
+        path_scratch: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn target_sig(t: CellTarget) -> u64 {
+    match t {
+        .Prop(p) => wire_mix(1u64, prop_key_tag(p)),
+        .Path => 2u64,
+        .Text => 3u64,
+        .Attr(name) => wire_hash(4u64, name),
+    }
+}
+
+priv fn lane_sig(l: Lane) -> u64 {
+    match l {
+        .Geometry => 1u64,
+        .Fade => 2u64,
+        .Essential => 3u64,
+    }
+}
+
+/// Resolves `pending` bindings recorded during `draw()` into a reverse
+/// `cell_id -> CellBinding` intrusive linked list in exact `draw()` order.
+/// Returns `true` when the binding signature changed and cached values were re-queued.
+@inline(never)
+priv fn cell_table_rebuild(mut t: CellTable, tree: Tree) -> bool {
+    t.head.clear()
+    t.bindings.clear()
+    t.tf_head.clear()
+    t.tf_links.clear()
+    let sig: u64 = FNV_OFFSET
+    let n = t.pending.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let p = t.pending[i]
+        let ni = p.node_idx.to_u64()
+        if ni >= tree.nodes.len() { continue }
+        let dom_id = tree.nodes[ni].dom_id
+        if dom_id == 0u32 { continue }
+        sig = wire_mix(sig, p.cell_id)
+        sig = wire_mix(sig, dom_id.to_u64())
+        sig = wire_mix(sig, target_sig(p.target))
+        sig = wire_mix(sig, lane_sig(p.lane))
+        let prev = match t.head.lookup(p.cell_id) {
+            .Some(h) => h.to_u32(),
+            .None => NO_BIND,
+        }
+        let bi = t.bindings.len().to_u32()
+        let is_tf = match p.target {
+            .Prop(pr) => is_transform_prop(pr),
+            _ => false,
+        }
+        t.bindings.push(CellBinding {
+            cell_id: p.cell_id,
+            dom_id,
+            target: p.target.clone(),
+            lane: p.lane,
+            next: prev,
+        })
+        let _ = t.head.put(p.cell_id, bi.to_u64())
+        if is_tf {
+            let dk = dom_id.to_u64()
+            let tp = match t.tf_head.lookup(dk) {
+                .Some(h) => h.to_u32(),
+                .None => NO_BIND,
+            }
+            let li = t.tf_links.len().to_u32()
+            t.tf_links.push(TfLink { bind_idx: bi, next: tp })
+            let _ = t.tf_head.put(dk, li.to_u64())
+        }
+    }
+    t.pending.clear()
+    if sig == t.last_bind_sig { return false }
+    t.last_bind_sig = sig
+    if t.bindings.is_empty() { return false }
+    // Re-queue cached values for currently bound cells so newly mounted or
+    // rebound DOM nodes immediately receive the latest channel value.
+    let queued = false
+    for j in 0..t.nums.len() {
+        if t.nums[j].has_val && !t.nums[j].dirty && t.head.contains(t.nums[j].id) {
+            t.nums[j].dirty = true
+            t.dirty_nums.push(j.to_u32())
+            queued = true
+        }
+    }
+    for j in 0..t.paths.len() {
+        if t.paths[j].has_val && !t.paths[j].dirty && t.head.contains(t.paths[j].id) {
+            t.paths[j].dirty = true
+            t.dirty_paths.push(j.to_u32())
+            queued = true
+        }
+    }
+    for j in 0..t.texts.len() {
+        if t.texts[j].has_val && !t.texts[j].dirty && t.head.contains(t.texts[j].id) {
+            t.texts[j].dirty = true
+            t.dirty_texts.push(j.to_u32())
+            queued = true
+        }
+    }
+    queued
+}
+
+priv fn cell_table_set_num(mut t: CellTable, id: u64, value: f32, mode: WriteMode, reduced: bool) {
+    if id == 0u64 { return }
+    let snap = mode is .Snap
+    let v = sanitize_f32(value)
+    if t.num_idx.lookup(id) is .Some(i) {
+        let same_val = t.nums[i].has_val && t.nums[i].val == v
+        let same_snap = !reduced || t.nums[i].snap == snap
+        if same_val && same_snap { return }
+        t.nums[i].val = v
+        t.nums[i].has_val = true
+        t.nums[i].snap = snap
+        if !t.nums[i].dirty {
+            t.nums[i].dirty = true
+            t.dirty_nums.push(i.to_u32())
+        }
+        return
+    }
+    let idx = t.nums.len()
+    t.nums.push(NumSlot { id, val: v, has_val: true, dirty: true, snap })
+    let _ = t.num_idx.put(id, idx)
+    t.dirty_nums.push(idx.to_u32())
+}
+
+priv fn cell_table_get_num(t: CellTable, id: u64) -> Option<f32> {
+    if id == 0u64 { return .None }
+    let .Some(i) = t.num_idx.lookup(id) else { return .None }
+    if !t.nums[i].has_val { return .None }
+    .Some(t.nums[i].val)
+}
+
+priv fn cell_table_set_text(mut t: CellTable, id: u64, value: str, mode: WriteMode, reduced: bool) {
+    if id == 0u64 { return }
+    let snap = mode is .Snap
+    if t.text_idx.lookup(id) is .Some(i) {
+        let same_val = t.texts[i].has_val && t.texts[i].val == value
+        let same_snap = !reduced || t.texts[i].snap == snap
+        if same_val && same_snap { return }
+        t.texts[i].val = value.clone()
+        t.texts[i].has_val = true
+        t.texts[i].snap = snap
+        if !t.texts[i].dirty {
+            t.texts[i].dirty = true
+            t.dirty_texts.push(i.to_u32())
+        }
+        return
+    }
+    let idx = t.texts.len()
+    t.texts.push(TextSlot { id, val: value.clone(), has_val: true, dirty: true, snap })
+    let _ = t.text_idx.put(id, idx)
+    t.dirty_texts.push(idx.to_u32())
+}
+
+priv fn cell_table_commit_path(mut t: CellTable, id: u64, mode: u8, move buf: std.bytes.Bytes) {
+    if t.path_idx.lookup(id) is .Some(i) {
+        let same = t.paths[i].has_val
+            && t.paths[i].mode == mode
+            && (mode != PATH_MODE_SET || bytes_eq(t.paths[i].data.view_of(), buf.view_of()))
+        if same {
+            t.path_scratch = move buf
+            return
+        }
+        t.path_scratch = std.mem.replace(mut t.paths[i].data, move buf)
+        t.paths[i].mode = mode
+        t.paths[i].has_val = true
+        if !t.paths[i].dirty {
+            t.paths[i].dirty = true
+            t.dirty_paths.push(i.to_u32())
+        }
+        return
+    }
+    let idx = t.paths.len()
+    t.paths.push(PathSlot { id, mode, data: move buf, has_val: true, dirty: true })
+    let _ = t.path_idx.put(id, idx)
+    t.dirty_paths.push(idx.to_u32())
+}
+
+priv fn emit_set_path(mut ops: OpBuffer, dom_id: u32, mode: u8, ascii_d: [u8]) {
+    ops.body.push_byte(web.internal.OP_SET_PATH)
+    ops.body.push_u32_le(dom_id)
+    ops.body.push_byte(mode)
+    if mode == PATH_MODE_SET {
+        let n = ascii_d.len()
+        if n == 0u64 {
+            ops.body.push_byte(0u8)
+            ops.body.push_byte(0u8)
+        } else {
+            let off = ops.utf16_len
+            let len = n.to_u32()
+            ops.strs.push_bytes(ascii_d)
+            ops.utf16_len = off + len
+            ops.push_var(off)
+            ops.push_var(len)
+        }
+    }
+    ops.count += 1u32
+}
+
+priv fn emit_cell_transform(t: CellTable, dom_id: u32, reduced: bool, mut ops: OpBuffer) {
+    let .Some(head_u) = t.tf_head.lookup(dom_id.to_u64()) else { return }
+    ops.body.push_byte(web.internal.OP_SET_STYLE)
+    ops.body.push_u32_le(dom_id)
+    ops.push_str("transform")
+    let off = ops.utf16_len
+    let start = ops.strs.len()
+    let has_tf = false
+    let cur = head_u.to_u32()
+    while cur != NO_BIND {
+        let link = t.tf_links[cur.to_u64()]
+        let b = t.bindings[link.bind_idx.to_u64()]
+        if b.target is .Prop(p) {
+            if t.num_idx.lookup(b.cell_id) is .Some(si) {
+                let slot = t.nums[si]
+                if slot.has_val && lane_allows(reduced, b.lane, .Deny, write_mode(slot.snap)) {
+                    push_transform_term(mut ops.strs, p, slot.val, mut has_tf)
+                }
+            }
+        }
+        cur = link.next
+    }
+    let len = (ops.strs.len() - start).to_u32()
+    if len == 0u32 {
+        ops.body.push_byte(0u8)
+        ops.body.push_byte(0u8)
+    } else {
+        ops.utf16_len = off + len
+        ops.push_var(off)
+        ops.push_var(len)
+    }
+    ops.count += 1u32
+}
+
+/// Flushes only dirty cells in `O(dirty cells + their bound nodes)` into `ops`.
+@inline(never)
+priv fn cell_table_flush(mut t: CellTable, reduced: bool, mut ops: OpBuffer) {
+    if t.dirty_nums.is_empty() && t.dirty_paths.is_empty() && t.dirty_texts.is_empty() {
+        return
+    }
+    t.tf_dirty_doms.clear()
+    t.tf_seen.clear()
+
+    for i in 0..t.dirty_nums.len() {
+        let si = t.dirty_nums[i].to_u64()
+        t.nums[si].dirty = false
+        let cid = t.nums[si].id
+        let val = t.nums[si].val
+        let snap = t.nums[si].snap
+        let .Some(hu) = t.head.lookup(cid) else { continue }
+        let cur = hu.to_u32()
+        while cur != NO_BIND {
+            let b = t.bindings[cur.to_u64()]
+            if b.target is .Prop(p) {
+                if is_transform_prop(p) {
+                    if lane_allows(reduced, b.lane, .Deny, write_mode(snap)) {
+                        let dk = b.dom_id.to_u64()
+                        if !t.tf_seen.contains(dk) {
+                            let _ = t.tf_seen.put(dk, 1u64)
+                            t.tf_dirty_doms.push(b.dom_id)
+                        }
+                    }
+                } else {
+                    let fade: FadePolicy = if p is .Opacity { .Allow } else { .Deny }
+                    if lane_allows(reduced, b.lane, fade, write_mode(snap)) {
+                        emit_scalar_prop(mut ops, b.dom_id, p, val)
+                    }
+                }
+            }
+            cur = b.next
+        }
+    }
+    t.dirty_nums.clear()
+
+    for i in 0..t.tf_dirty_doms.len() {
+        emit_cell_transform(t, t.tf_dirty_doms[i], reduced, mut ops)
+    }
+    t.tf_dirty_doms.clear()
+    t.tf_seen.clear()
+
+    for i in 0..t.dirty_paths.len() {
+        let si = t.dirty_paths[i].to_u64()
+        t.paths[si].dirty = false
+        let cid = t.paths[si].id
+        let mode = t.paths[si].mode
+        let .Some(hu) = t.head.lookup(cid) else { continue }
+        let cur = hu.to_u32()
+        while cur != NO_BIND {
+            let b = t.bindings[cur.to_u64()]
+            if b.target is .Path && lane_allows(reduced, b.lane, .Deny, write_mode(mode == PATH_MODE_RESTORE)) {
+                emit_set_path(mut ops, b.dom_id, mode, t.paths[si].data.view_of())
+            }
+            cur = b.next
+        }
+    }
+    t.dirty_paths.clear()
+
+    for i in 0..t.dirty_texts.len() {
+        let si = t.dirty_texts[i].to_u64()
+        t.texts[si].dirty = false
+        let cid = t.texts[si].id
+        let snap = t.texts[si].snap
+        let .Some(hu) = t.head.lookup(cid) else { continue }
+        let cur = hu.to_u32()
+        while cur != NO_BIND {
+            let b = t.bindings[cur.to_u64()]
+            if lane_allows(reduced, b.lane, .Deny, write_mode(snap)) {
+                match b.target {
+                    .Text => ops.set_text(b.dom_id, t.texts[si].val),
+                    .Attr(name) => {
+                        if !is_url_attr(name) || is_safe_url(t.texts[si].val) {
+                            ops.set_attr(b.dom_id, name, t.texts[si].val)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            cur = b.next
+        }
+    }
+    t.dirty_texts.clear()
+}
+
+// ── `Store` helpers (keyed by `std.hot` box ID so unused apps link 0 B of `CellTable`) ──
+
+priv fn store_cells_begin_render(mut s: Store) {
+    if s.cells_box == 0u64 { return }
+    if std.hot.try_box_take<CellTable>(s.cells_box) is .Some(t) {
+        t.pending.clear()
+        let _ = std.hot.try_box_put<CellTable>(s.cells_box, move t)
+    }
+}
+
+priv fn store_cells_drop(mut s: Store) {
+    if s.cells_box == 0u64 { return }
+    let _ = std.hot.try_box_drop<CellTable>(s.cells_box)
+    s.cells_box = 0u64
+}
+
+priv fn store_cells_push_bind(mut s: Store, cell_id: u64, node_idx: u32, move target: CellTarget, lane: Lane) {
+    if cell_id == 0u64 { return }
+    if s.cells_box == 0u64 {
+        let t = cell_table_new()
+        t.pending.push(PendingCellBind { cell_id, node_idx, target: move target, lane })
+        s.cells_box = std.hot.box_new(move t)
+        return
+    }
+    if std.hot.try_box_take<CellTable>(s.cells_box) is .Some(t) {
+        t.pending.push(PendingCellBind { cell_id, node_idx, target: move target, lane })
+        let _ = std.hot.try_box_put<CellTable>(s.cells_box, move t)
+    }
+}
+
+priv fn store_cells_rebuild_and_flush(mut s: Store, tree: Tree, mut ops: OpBuffer) {
+    if s.cells_box == 0u64 { return }
+    if std.hot.try_box_take<CellTable>(s.cells_box) is .Some(t) {
+        if cell_table_rebuild(mut t, tree) {
+            cell_table_flush(mut t, s.reduced_motion, mut ops)
+        }
+        let _ = std.hot.try_box_put<CellTable>(s.cells_box, move t)
+    }
+}
+
+priv fn store_cells_get_num(s: Store, id: u64) -> Option<f32> {
+    if id == 0u64 || s.cells_box == 0u64 { return .None }
+    match std.hot.try_box_take<CellTable>(s.cells_box) {
+        .Some(t) => {
+            let out = cell_table_get_num(t, id)
+            let _ = std.hot.try_box_put<CellTable>(s.cells_box, move t)
+            out
+        },
+        .None => .None,
+    }
+}
+
+priv fn view_add_cell_bind(mut c: ViewCore, cell_id: u64, move target: CellTarget, lane: Lane) {
+    if cell_id == 0u64 { return }
+    if ViewCore.is_ssr(c) {
+        c.feat_mask = c.feat_mask | FEAT_MOTION
+        return
+    }
+    if ViewCore.is_route(c) || c.open_stack.is_empty() { return }
+    let node_idx = c.open_stack[c.open_stack.len() - 1u64]
+    store_cells_push_bind(mut c.store, cell_id, node_idx, move target, lane)
+}
+
+priv fn view_add_text_cell(mut c: ViewCore, cell_id: u64, initial: str, lane: Lane) {
+    if ViewCore.is_ssr(c) {
+        if cell_id != 0u64 { c.feat_mask = c.feat_mask | FEAT_MOTION }
+        ViewCore.push_text(mut c, initial)
+        return
+    }
+    if ViewCore.is_route(c) { return }
+    if cell_id == 0u64 { ViewCore.push_text(mut c, initial); return }
+    let node_idx = ViewCore.push_bound_text(mut c, initial)
+    store_cells_push_bind(mut c.store, cell_id, node_idx, .Text, lane)
+}
+
+// ── Transient `Frame` passed to `App.tick` ───────────────────────────────────
+
+/// Transient per-frame writer passed to `App.tick`. Never stored in `std.hot`.
+/// Writes are immediately visible to `Frame.get` and batch-flushed to bound DOM
+/// nodes at the end of the frame without calling `draw()`.
+pub struct Frame {
+    priv table: CellTable
+    priv reduced: bool
+    priv wants_draw: bool
+}
+
+priv fn frame_open(mut s: Store) -> (Frame, u64) {
+    let reduced = s.reduced_motion
+    let bid = s.cells_box
+    if bid != 0u64 {
+        if std.hot.try_box_take<CellTable>(bid) is .Some(t) {
+            return (Frame { table: move t, reduced, wants_draw: false }, bid)
+        }
+    }
+    (Frame { table: cell_table_new(), reduced, wants_draw: false }, 0u64)
+}
+
+priv fn frame_close(mut s: Store, move f: Frame, bid: u64, flush: bool, mut ops: OpBuffer) -> bool {
+    let Frame { table, reduced, wants_draw } = f
+    if flush {
+        cell_table_flush(mut table, reduced, mut ops)
+    }
+    if bid != 0u64 {
+        let _ = std.hot.try_box_put<CellTable>(bid, move table)
+    } else if !table.nums.is_empty() || !table.paths.is_empty() || !table.texts.is_empty() || !table.bindings.is_empty() {
+        s.cells_box = std.hot.box_new(move table)
+    }
+    wants_draw
+}
+
+/// True when the host reported `prefers-reduced-motion: reduce`.
+pub fn Frame.reduced_motion(f: Frame) -> bool { f.reduced }
+
+/// Writes a live scalar value to `cell`, obeying each binding's `Lane` under reduced motion.
+/// Unchanged values are skipped in `O(1)`.
+pub fn Frame.set(mut f: Frame, cell: Cell, value: f32) {
+    cell_table_set_num(mut f.table, cell.raw, value, .Live, f.reduced)
+}
+
+/// Writes a settled/final scalar value to `cell`, emitting even for `.Geometry` bindings
+/// when `prefers-reduced-motion` is active.
+pub fn Frame.snap(mut f: Frame, cell: Cell, value: f32) {
+    cell_table_set_num(mut f.table, cell.raw, value, .Snap, f.reduced)
+}
+
+/// Reads the most recent value written to `cell` (including writes earlier in this frame).
+pub fn Frame.get(f: Frame, cell: Cell) -> Option<f32> {
+    cell_table_get_num(f.table, cell.raw)
+}
+
+/// Writes an SVG `d` path into `cell` using a reused scratch buffer (zero allocation once warm).
+/// Unchanged path output is skipped without emitting a DOM op.
+pub fn Frame.path(mut f: Frame, cell: PathCell, write: (mut PathWriter) -> ()) {
+    if cell.raw == 0u64 { return }
+    let scratch = std.mem.replace(mut f.table.path_scratch, std.bytes.Bytes.new())
+    scratch.clear()
+    let w = PathWriter { buf: move scratch, mode: PATH_MODE_SET }
+    write(mut w)
+    let PathWriter { buf, mode } = w
+    cell_table_commit_path(mut f.table, cell.raw, mode, move buf)
+}
+
+/// Writes a text or attribute string to `cell`, obeying each binding's `Lane` under reduced motion.
+/// Unchanged strings are skipped in `O(1)`.
+pub fn Frame.set_text(mut f: Frame, cell: TextCell, value: str) {
+    cell_table_set_text(mut f.table, cell.raw, value, .Live, f.reduced)
+}
+
+/// Writes a settled/final text or attribute string to `cell`, bypassing reduced-motion suppression.
+pub fn Frame.snap_text(mut f: Frame, cell: TextCell, value: str) {
+    cell_table_set_text(mut f.table, cell.raw, value, .Snap, f.reduced)
+}
+
+/// Requests one full structural `draw()` commit after this frame finishes
+/// (for example, to unmount an intro overlay once its animation completes).
+pub fn Frame.request_draw(mut f: Frame) {
+    f.wants_draw = true
+}
+
+/// Transient vtable attached only by `App.tick` (never stored in `std.hot`) so apps
+/// that omit `App.tick` never link `CellTable`, `cell_table_rebuild`, or `cell_table_flush`.
+@derive(Copy)
+priv struct TickHooks<S> {
+    pub begin: fn(mut Store) -> ()
+    pub rebuild: fn(mut Store, Tree, mut OpBuffer) -> ()
+    pub frame: fn(mut MountEntry, mut S, fn(mut S, f32, mut Frame) -> bool, [u8], mut Vec<u8>) -> ()
+    pub drop_cells: fn(mut Store) -> ()
+}
+
+priv fn make_tick_hooks<S>() -> TickHooks<S> {
+    TickHooks {
+        begin: store_cells_begin_render,
+        rebuild: store_cells_rebuild_and_flush,
+        frame: { e, s, tf, inp, out => run_tick_frame_with_state<S>(mut e, mut s, tf, inp, mut out) },
+        drop_cells: store_cells_drop,
+    }
+}
+
+/// Runs one `HOST_FRAME` for an island with an attached `App.tick` hook, reusing `entry.ops`.
+priv fn run_tick_frame_with_state<S>(
+    mut entry: MountEntry,
+    mut state: S,
+    tick_fn: fn(mut S, f32, mut Frame) -> bool,
+    input: [u8],
+    mut out: Vec<u8>,
+) {
+    let r = WireIn.new(input)
+    let dt = clamp_frame_dt(r.f32() ?? 0.016)
+    let ops = std.mem.replace(mut entry.ops, OpBuffer.new())
+    ops.clear(entry.rec.epoch)
+    let st = std.mem.replace(mut entry.store, Store.new())
+    let (any_was_moving, any_still_moving, exit_finished) = step_springs_into(mut st, entry.rec.current, dt, mut ops)
+    let tick_ran = false
+    let want_draw = false
+    if entry.tick_active {
+        tick_ran = true
+        let (frame, bid) = frame_open(mut st)
+        let keep = tick_fn(mut state, dt, mut frame)
+        want_draw = frame_close(mut st, move frame, bid, true, mut ops)
+        entry.tick_active = keep
+    }
+    entry.store = move st
+    if !any_was_moving && !tick_ran {
+        entry.ops = move ops
+        return
+    }
+    if exit_finished || want_draw { ops.need_commit() }
+    ops.need_frame(any_still_moving || entry.tick_active)
+    out = ops.encode()
+    entry.ops = move ops
+}

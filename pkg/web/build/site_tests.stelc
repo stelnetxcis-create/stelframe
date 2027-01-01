@@ -1,0 +1,535 @@
+/// Tests for `Site.clean`, `Site.header`, hashed lazy chunks, honest `Report` byte counts,
+/// `Head.validate` warnings, and registration-time tier tracking.
+namespace web.build
+
+test "is_safe_clean_dir_in refuses empty, roots, dot, and parent traversal" {
+    let bad_posix: [str; 12] = [
+        "",
+        "   ",
+        "/",
+        "//",
+        "///",
+        "/foo/..",
+        ".",
+        "./",
+        "..",
+        "../",
+        "../dist",
+        "a/../../dist",
+    ]
+    for i in 0..bad_posix.len() {
+        assert !is_safe_clean_dir_in(.Posix, bad_posix[i])
+    }
+    assert is_safe_clean_dir_in(.Posix, "dist")
+    assert is_safe_clean_dir_in(.Posix, "target/landing-dist")
+    assert is_safe_clean_dir_in(.Posix, "/tmp/my-site/dist/")
+    assert is_safe_clean_dir_in(.Posix, "a/b/../dist")
+
+    let bad_win: [str; 10] = [
+        "",
+        " ",
+        ".",
+        "..",
+        "..\\dist",
+        "C:",
+        "C:\\",
+        "C:/",
+        "C:\\foo\\..",
+        "\\\\server\\share\\dist",
+    ]
+    for i in 0..bad_win.len() {
+        assert !is_safe_clean_dir_in(.Windows, bad_win[i])
+    }
+    assert is_safe_clean_dir_in(.Windows, "dist")
+    assert is_safe_clean_dir_in(.Windows, "C:\\work\\dist")
+}
+
+test "Site.clean removes stale files via sibling staging and refuses unsafe targets" {
+    provide { std.sys.MemFs } {
+        // Refuses unsafe paths before touching anything.
+        let unsafe_dirs: [str; 5] = ["", "/", ".", "..", "../escape"]
+        for i in 0..unsafe_dirs.len() {
+            let s = Site.new(unsafe_dirs[i])
+            s.clean = true
+            let res = try { s.build()? }
+            assert res.is_err()
+        }
+
+        // Refuses cleaning a directory that equals or contains public_dir.
+        std.sys.Fs.make_dir_all("site/public")?
+        std.sys.write_text("site/public/keep.txt", "keep")?
+        let overlap = Site.new("site")
+        overlap.clean = true
+        overlap.public_dir = "site/public"
+        assert (try { overlap.build()? }).is_err()
+        assert std.sys.Fs.read_text("site/public/keep.txt")? == "keep"
+
+        // Refuses replacing an existing regular file.
+        std.sys.write_text("not-a-dir", "plain")?
+        let file_site = Site.new("not-a-dir")
+        file_site.clean = true
+        assert (try { file_site.build()? }).is_err()
+        assert std.sys.Fs.read_text("not-a-dir")? == "plain"
+
+        // Replaces stale files cleanly on rebuild while leaving sibling files untouched.
+        std.sys.Fs.make_dir_all("out/dist/old")?
+        std.sys.write_text("out/dist/old/stale.txt", "gone")?
+        std.sys.write_text("out/sibling.txt", "stay")?
+
+        let s = Site.new("out/dist")
+        s.clean = true
+        s.add_page("/", web.Head { title: "Fresh" }) { v => v.h1 { v => v.text("Fresh") } }
+        let rep = s.build()?
+        assert rep.out_dir == "out/dist"
+        assert std.sys.Fs.exists("out/dist/index.html")?
+        assert !std.sys.Fs.exists("out/dist/old/stale.txt")?
+        assert !std.sys.Fs.exists("out/dist/old")?
+        assert std.sys.Fs.read_text("out/sibling.txt")? == "stay"
+
+        // No leftover staging or backup directories in `out/`.
+        let entries = std.sys.Fs.list("out")?
+        for i in 0..entries.len() {
+            assert !entries[i].name.contains(".bw-stage-")
+            assert !entries[i].name.contains(".bw-old-")
+        }
+    }
+}
+
+test "Site.clean works on real host filesystem and refuses symlink target" {
+    provide { std.sys.Host } {
+        let flavor = std.path.host_flavor()
+        let tmp = std.test.TempDir.with_prefix("bw-clean-")?
+        let root = tmp.path()
+        defer tmp.close_quiet()
+        let dist = std.path.join_in(flavor, root, "dist")
+        let stale_dir = std.path.join_in(flavor, dist, "stale")
+        std.sys.Fs.make_dir_all(stale_dir)?
+        std.sys.write_text(std.path.join_in(flavor, stale_dir, "old.js"), "old")?
+
+        let s = Site.new(dist)
+        s.clean = true
+        s.add_page("/", web.Head { title: "Host" }) { v => v.p { v => v.text("ok") } }
+        let _rep = s.build()?
+        assert std.sys.Fs.exists(std.path.join_in(flavor, dist, "index.html"))?
+        assert !std.sys.Fs.exists(stale_dir)?
+
+        if flavor is .Posix {
+            let real_dir = std.path.join_in(flavor, root, "real")
+            std.sys.Fs.make_dir_all(real_dir)?
+            std.sys.write_text(std.path.join_in(flavor, real_dir, "precious.txt"), "keep")?
+            let link = std.path.join_in(flavor, root, "link-dist")
+            std.sys.Fs.symlink(real_dir, link)?
+            let bad = Site.new(link)
+            bad.clean = true
+            assert (try { bad.build()? }).is_err()
+            assert std.sys.Fs.read_text(std.path.join_in(flavor, real_dir, "precious.txt"))? == "keep"
+        }
+
+    }
+}
+
+test "Site.header groups rules, overrides defaults, and rejects CR/LF injection" {
+    provide { std.sys.MemFs } {
+        let s = Site.new("dist")
+        s.header("/fonts/*", "Cache-Control", "public, max-age=31536000, immutable")
+        s.header("/fonts/*", "Access-Control-Allow-Origin", "*")
+        s.header("/*", "x-frame-options", "SAMEORIGIN")
+        s.add_page("/", web.Head { title: "H" }) { _v => () }
+        let _ = s.build()?
+
+        let hdr = std.sys.Fs.read_text("dist/_headers")?
+        assert hdr.contains("/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n  x-frame-options: SAMEORIGIN\n")
+        assert !hdr.contains("DENY")
+        assert hdr.contains("/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n  Access-Control-Allow-Origin: *\n")
+
+        // Custom-only headers when emit_cf_headers is false.
+        let s2 = Site.new("dist2")
+        s2.emit_cf_headers = false
+        s2.header("/api/*", "Cache-Control", "no-store")
+        let _ = s2.build()?
+        assert std.sys.Fs.read_text("dist2/_headers")? == "/api/*\n  Cache-Control: no-store\n"
+
+        // Injection vectors rejected before touching the filesystem.
+        let bad: [(str, str, str); 8] = [
+            ("/fonts/*", "Cache-Control", "public\r\nSet-Cookie: evil=1"),
+            ("/fonts/*", "Cache-Control", "public\nX-Evil: 1"),
+            ("/fonts/*\n/*", "X-Test", "1"),
+            ("/fonts/*", "X-Test\r", "1"),
+            ("/fonts/*", "Bad:Name", "1"),
+            ("/fonts/*", "Bad Name", "1"),
+            ("fonts/*", "X-Test", "1"),
+            ("/fonts/*", "X-Test", "ok\0nul"),
+        ]
+        for i in 0..bad.len() {
+            let (pat, nm, val) = bad[i]
+            assert !is_safe_header_rule(pat, nm, val)
+            let sb = Site.new("bad-${i}")
+            sb.header(pat, nm, val)
+            assert (try { sb.build()? }).is_err()
+            assert !std.sys.Fs.exists("bad-${i}")?
+        }
+    }
+}
+
+test "changing a lazy chunk invalidates stelc-boot's content hash" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("js")?
+        std.sys.write_text("js/stelc-boot-prod.min.js", "export const load=()=>import(\"./stelc-motion.min.js\");")?
+        std.sys.write_text("js/stelc-motion.min.js", "export const v=1;")?
+
+        let s1 = Site.new("d1")
+        s1.add_page("/", web.Head { title: "1" }) { v => v.div { v => v.attr("data-bw-island", "x") } }
+        let r1 = s1.build()?
+
+        std.sys.write_text("js/stelc-motion.min.js", "export const v=2;")?
+        let s2 = Site.new("d2")
+        s2.add_page("/", web.Head { title: "2" }) { v => v.div { v => v.attr("data-bw-island", "x") } }
+        let r2 = s2.build()?
+
+        assert r1.boot_url != r2.boot_url
+    }
+}
+
+test "Report accounts honestly for runtime_js, lazy_js, user_js, wasm, and Head warnings" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("js")?
+        std.sys.write_text("js/stelc-tap.min.js", "export const tap=1;")?
+        std.sys.write_text("js/stelc-boot-prod.min.js", "import(\"./stelc-motion.min.js\");")?
+        std.sys.write_text("js/stelc-motion.min.js", "export const motion=12345;")?
+        std.sys.Fs.make_dir_all("public")?
+        std.sys.write_text("public/legacy.js", "console.log('public');")?
+
+        let site = Site.new("dist")
+        site.public_dir = "public"
+        let user_src = "export function init(){return 'aaaaaaaaaaaaaaaaaaaaaaaaaaaa';}"
+        let user_url = site.add_asset_bytes("site.js", std.bytes.of_str(user_src))
+        let wasm_bytes: Vec<u8> = [0u8, 0x61u8, 0x73u8, 0x6du8, 1u8, 0u8, 0u8, 0u8]
+        let wasm_url = site.add_asset_bytes("counter.wasm", wasm_bytes)
+        site.add_raw("extra.mjs", "export const e=1;")
+
+        // Page with user JS and a decoy `data-bw-island` inside JSON-LD stays Tier 0,
+        // yet reports honest user_js and js_bytes (not 0B!). Also triggers LargeImage warning.
+        site.add_page("/", web.Head {
+            title: "Home",
+            social: web.Social { card: .LargeImage },
+            more: [
+                web.Head.Tag.script(user_url, true),
+                web.Head.Tag {
+                    kind: "script",
+                    attrs: [("type", "application/ld+json")],
+                    body: "{\"x\":\" data-bw-island=\\\"decoy\\\"\"}",
+                },
+            ],
+        }) { v => v.p { v => v.text("hi") } }
+
+        site.add_page("/demo", web.Head { title: "Demo" }) { v =>
+            v.div { v =>
+                v.attr("data-bw-island", "counter")
+                v.attr("data-bw-src", wasm_url)
+            }
+        }
+
+        // Explicit tier on add_html skips substring scanning.
+        site.add_html("/docs", "<html><head></head><body> data-bw-island=\"fake\"</body></html>", tier: .Some(.Static))
+
+        let rep = site.build()?
+        let expected_user_total = user_src.len() + 22u64 + 17u64
+        assert rep.user_js.raw == expected_user_total
+        assert rep.user_js.gzip > 0u64
+        assert rep.lazy_js.raw == 26u64
+        assert rep.lazy_js.gzip > 0u64
+        assert rep.wasm.raw == 8u64
+        assert rep.wasm.gzip > 0u64
+        assert rep.runtime_js.raw == rep.boot_bytes
+        assert rep.runtime_js.gzip > 0u64
+
+        let home = rep.pages[0u64]
+        assert home.tier is .Static
+        assert home.runtime_js.raw == 0u64
+        assert home.user_js.raw == user_src.len()
+        assert home.js_bytes == user_src.len()
+        assert home.lazy_js.raw == 0u64
+        assert home.wasm.raw == 0u64
+
+        let demo = rep.pages[1u64]
+        assert demo.tier is .Island
+        assert demo.runtime_js.raw == rep.boot_bytes
+        assert demo.lazy_js.raw == 26u64
+        assert demo.wasm.raw == 8u64
+
+        let docs = rep.pages[2u64]
+        assert docs.tier is .Static
+        assert docs.island_count == 0u64
+
+        assert rep.warnings.len() == 1u64
+        assert rep.warnings[0u64].contains("/: ")
+        assert rep.warnings[0u64].contains("LargeImage")
+
+        let tbl = rep.format_table()
+        assert tbl.contains("user_js=")
+        assert tbl.contains("lazy_js=")
+        assert tbl.contains("wasm=")
+        let man = std.sys.Fs.read_text("dist/build-manifest.json")?
+        assert man.contains("\"bytes\":")
+        assert man.contains("\"user_js_bytes\":${user_src.len()}")
+    }
+}
+
+test "tape: render_headers never emits CR, NUL, or injected header lines" (_seed: u64, mut t: std.Tape) {
+    let pat = if t.bool() { "/${t.ascii(10u64)}" } else { t.ascii(10u64) }
+    let nm = t.ascii(10u64)
+    let val = if t.bool() { "${t.ascii(8u64)}\r\nX-Injected: 1" } else { t.ascii(16u64) }
+    let ok = is_safe_header_rule(pat, nm, val)
+    if pat.contains("\r") || pat.contains("\n") || nm.contains("\r") || nm.contains("\n") || val.contains("\r") || val.contains("\n") {
+        assert !ok
+    }
+    let rules: [HeaderRule; 1] = [HeaderRule { pattern: pat, name: nm, value: val }]
+    let rendered = render_headers(false, rules)
+    if !ok {
+        assert rendered.is_empty()
+    } else {
+        assert !rendered.contains("\r")
+        assert !rendered.contains("\0")
+        // Exactly two lines: pattern line + one indented header line.
+        let nl_count: u64 = 0u64
+        for i in 0..rendered.len() {
+            if rendered.byte(i) == '\n' { nl_count += 1u64 }
+        }
+        assert nl_count == 2u64
+    }
+}
+
+test "Site.build skips unreferenced sibling lazy JS chunks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("js")?
+        std.sys.write_text("js/stelc-boot-slots-pure.min.js", "export const boot=1;")?
+        std.sys.write_text("js/stelc-boot-motion-only.min.js", "export const load=()=>import('./stelc-motion.min.js');")?
+        std.sys.write_text("js/stelc-motion.min.js", "export const m=1;")?
+        std.sys.write_text("js/stelc-net.min.js", "export const n=1;")?
+        let m_hash = content_hash(std.bytes.of_str("export const m=1;"))
+        let n_hash = content_hash(std.bytes.of_str("export const n=1;"))
+
+        let pure = Site.new("dist-pure")
+        pure.runtime_file = "js/stelc-boot-slots-pure.min.js"
+        pure.add_page("/", web.Head { title: "Pure" }) { v => v.div { v => v.attr("data-bw-island", "x") } }
+        let rp = pure.build()?
+        assert rp.boot_emitted
+        assert rp.lazy_js.raw == 0u64
+        assert !std.sys.Fs.exists("dist-pure/assets/stelc-motion.${m_hash}.js")?
+        assert !std.sys.Fs.exists("dist-pure/assets/stelc-net.${n_hash}.js")?
+
+        let partial = Site.new("dist-partial")
+        partial.runtime_file = "js/stelc-boot-motion-only.min.js"
+        partial.add_page("/", web.Head { title: "Partial" }) { v => v.div { v => v.attr("data-bw-island", "x") } }
+        let rm = partial.build()?
+        assert rm.boot_emitted
+        assert rm.lazy_js.raw == 17u64
+        assert std.sys.Fs.exists("dist-partial/assets/stelc-motion.${m_hash}.js")?
+        assert !std.sys.Fs.exists("dist-partial/assets/stelc-net.${n_hash}.js")?
+    }
+}
+
+test "render_headers and cloudflare_headers emit a single /*.wasm Content-Type rule" {
+    let empty_rules: [HeaderRule; 0] = []
+    let def = render_headers(true, empty_rules)
+    assert def == cloudflare_headers()
+    assert def.contains("/*.wasm\n  Content-Type: application/wasm\n")
+    assert !def.contains("/assets/*.wasm")
+    assert def.split("application/wasm").len() == 2u64
+
+    let custom: [HeaderRule; 1] = [HeaderRule { pattern: "/fonts/*", name: "Cache-Control", value: "public, max-age=60" }]
+    let merged = render_headers(true, custom)
+    assert merged.contains("/*.wasm\n  Content-Type: application/wasm\n")
+    assert !merged.contains("/assets/*.wasm")
+    assert merged.split("application/wasm").len() == 2u64
+    assert merged.contains("/fonts/*\n  Cache-Control: public, max-age=60\n")
+}
+
+test "Site.build falls back to embedded web.runtime when js files are absent" {
+    provide { std.sys.MemFs } {
+        let s = Site.new("dist-embed")
+        assert s.runtime_file == "js/stelc-boot-prod.min.js"
+        s.add_page("/", web.Head { title: "Embed" }) { v =>
+            v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) }
+            v.div { v => v.attr("data-bw-island", "counter") }
+        }
+        let rep = s.build()?
+        assert rep.warnings.is_empty()
+        assert rep.tap_emitted
+        assert rep.boot_emitted
+        assert rep.tap_bytes == web.runtime.TAP_LEN
+        assert rep.boot_bytes == web.runtime.BOOT_PROD_HASHED_LEN
+        assert rep.lazy_js.raw == web.runtime.MOTION_LEN + web.runtime.NET_LEN + web.runtime.HOST_LEN
+
+        let boot_rel = "dist-embed${rep.boot_url}"
+        let boot_out = std.sys.Fs.read_text(boot_rel)?
+        assert !boot_out.contains("./stelc-motion.min.js")
+        assert !boot_out.contains("./stelc-net.min.js")
+        assert !boot_out.contains("./stelc-host.min.js")
+
+        let m_hash = content_hash(std.bytes.of_str(web.runtime.MOTION_JS))
+        let n_hash = content_hash(std.bytes.of_str(web.runtime.NET_JS))
+        let h_hash = content_hash(std.bytes.of_str(web.runtime.HOST_JS))
+        assert boot_out.contains("./stelc-motion.${m_hash}.js")
+        assert boot_out.contains("./stelc-net.${n_hash}.js")
+        assert boot_out.contains("./stelc-host.${h_hash}.js")
+        assert std.sys.Fs.exists("dist-embed/assets/stelc-motion.${m_hash}.js")?
+        assert std.sys.Fs.exists("dist-embed/assets/stelc-net.${n_hash}.js")?
+        assert std.sys.Fs.exists("dist-embed/assets/stelc-host.${h_hash}.js")?
+
+        // Opting back into js/stelc-boot.min.js (HMR/trace) also falls back cleanly with no warning.
+        let full = Site.new("dist-embed-full")
+        full.runtime_file = "js/stelc-boot.min.js"
+        full.add_page("/", web.Head { title: "Full" }) { v => v.div { v => v.attr("data-bw-island", "counter") } }
+        let rf = full.build()?
+        assert rf.warnings.is_empty()
+        assert rf.boot_emitted
+        assert rf.boot_bytes == web.runtime.BOOT_HASHED_LEN
+        assert rf.boot_bytes > rep.boot_bytes
+        assert rf.boot_url != rep.boot_url
+
+        // Non-default missing runtime_file path warns when falling back to embedded web.runtime.
+        let custom_boot = Site.new("dist-custom-boot-warn")
+        custom_boot.runtime_file = "vendor/stelc-boot-prod.min.js"
+        custom_boot.add_page("/", web.Head { title: "WarnBoot" }) { v => v.div { v => v.attr("data-bw-island", "x") } }
+        let rcb = custom_boot.build()?
+        assert rcb.boot_emitted
+        assert rcb.warnings.len() == 4u64
+        assert rcb.warnings[0u64].contains("vendor/stelc-boot-prod.min.js")
+
+        // Pure slots boot falls back cleanly with zero lazy chunks.
+        let pure = Site.new("dist-embed-pure")
+        pure.runtime_file = "js/stelc-boot-slots-pure.min.js"
+        pure.add_page("/", web.Head { title: "Pure" }) { v => v.div { v => v.attr("data-bw-island", "x") } }
+        let rp = pure.build()?
+        assert rp.boot_emitted
+        assert rp.boot_bytes == web.runtime.BOOT_SLOTS_PURE_LEN
+        assert rp.lazy_js.raw == 0u64
+
+        // Explicit on-disk files take precedence over embedded bytes.
+        std.sys.Fs.make_dir_all("js")?
+        std.sys.write_text("js/stelc-tap.min.js", "export const disk=1;")?
+        let disk = Site.new("dist-disk")
+        disk.add_page("/", web.Head { title: "Disk" }) { v => v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) } }
+        let rd = disk.build()?
+        assert rd.tap_emitted
+        assert rd.tap_bytes == 20u64
+        assert rd.warnings.is_empty()
+
+        // Non-default missing path warns when falling back to embedded web.runtime.
+        let custom = Site.new("dist-custom-warn")
+        custom.tap_file = "vendor/stelc-tap.min.js"
+        custom.add_page("/", web.Head { title: "Warn" }) { v => v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) } }
+        let rc = custom.build()?
+        assert rc.tap_emitted
+        assert rc.tap_bytes == web.runtime.TAP_LEN
+        assert rc.warnings.len() == 1u64
+        assert rc.warnings[0u64].contains("vendor/stelc-tap.min.js")
+
+        // Pre-hashed runtime names are rejected by embedded fallback (and missing paths warn).
+        let hashed = Site.new("dist-hashed-reject")
+        hashed.tap_file = "js/does-not-exist.js"
+        hashed.runtime_file = "js/${web.runtime.BOOT_PROD_HASHED_NAME}"
+        hashed.add_page("/", web.Head { title: "Reject" }) { v =>
+            v.el("button") { v => v.tap(.Copy { text: "hi", done: "ok" }) }
+            v.div { v => v.attr("data-bw-island", "x") }
+        }
+        let rh = hashed.build()?
+        assert !rh.tap_emitted
+        assert !rh.boot_emitted
+        assert rh.warnings.len() == 2u64
+        assert rh.warnings[0u64].contains("does-not-exist.js")
+        assert rh.warnings[1u64].contains(web.runtime.BOOT_PROD_HASHED_NAME)
+    }
+}
+
+test "Site.build skips stale on-disk lazy siblings when boot resolves from embedded web.runtime" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("js")?
+        let stale_m = "export const stale_motion=1;"
+        let stale_n = "export const stale_net=1;"
+        let stale_h = "export const stale_host=1;"
+        std.sys.write_text("js/stelc-motion.min.js", stale_m)?
+        std.sys.write_text("js/stelc-net.min.js", stale_n)?
+        std.sys.write_text("js/stelc-host.min.js", stale_h)?
+
+        let s = Site.new("dist-nomix")
+        s.add_page("/", web.Head { title: "NoMix" }) { v =>
+            v.div { v => v.attr("data-bw-island", "counter") }
+        }
+        let rep = s.build()?
+        assert rep.boot_emitted
+        assert rep.boot_bytes == web.runtime.BOOT_PROD_HASHED_LEN
+        assert rep.lazy_js.raw == web.runtime.MOTION_LEN + web.runtime.NET_LEN + web.runtime.HOST_LEN
+        assert rep.warnings.len() == 3u64
+        assert rep.warnings[0u64].contains("js/stelc-motion.min.js")
+        assert rep.warnings[1u64].contains("js/stelc-net.min.js")
+        assert rep.warnings[2u64].contains("js/stelc-host.min.js")
+
+        let m_hash = content_hash(std.bytes.of_str(web.runtime.MOTION_JS))
+        let n_hash = content_hash(std.bytes.of_str(web.runtime.NET_JS))
+        let h_hash = content_hash(std.bytes.of_str(web.runtime.HOST_JS))
+        assert std.sys.Fs.exists("dist-nomix/assets/stelc-motion.${m_hash}.js")?
+        assert std.sys.Fs.exists("dist-nomix/assets/stelc-net.${n_hash}.js")?
+        assert std.sys.Fs.exists("dist-nomix/assets/stelc-host.${h_hash}.js")?
+
+        let sm_hash = content_hash(std.bytes.of_str(stale_m))
+        let sn_hash = content_hash(std.bytes.of_str(stale_n))
+        let sh_hash = content_hash(std.bytes.of_str(stale_h))
+        assert !std.sys.Fs.exists("dist-nomix/assets/stelc-motion.${sm_hash}.js")?
+        assert !std.sys.Fs.exists("dist-nomix/assets/stelc-net.${sn_hash}.js")?
+        assert !std.sys.Fs.exists("dist-nomix/assets/stelc-host.${sh_hash}.js")?
+    }
+}
+
+test "Site.build warns when on-disk boot mixes with an embedded lazy sibling" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("js")?
+        std.sys.write_text("js/stelc-boot-prod.min.js", "export const b=()=>import(\"./stelc-motion.min.js\");")?
+
+        let s = Site.new("dist-mix")
+        s.add_page("/", web.Head { title: "Mix" }) { v =>
+            v.div { v => v.attr("data-bw-island", "counter") }
+        }
+        let rep = s.build()?
+        assert rep.boot_emitted
+        assert rep.lazy_js.raw == web.runtime.MOTION_LEN
+        assert rep.warnings.len() == 1u64
+        assert rep.warnings[0u64].contains("js/stelc-boot-prod.min.js")
+        assert rep.warnings[0u64].contains("stelc-motion.min.js")
+        assert rep.warnings[0u64].contains("embedded web.runtime")
+    }
+}
+
+test "head asset injection finds the real closing tag, not one in text the browser does not parse as a tag" {
+    provide { std.sys.MemFs } {
+        // `@` marks where the runtime script must land.
+        let tap = "<div data-bw-tap=\"toggle\" data-bw-target=\"x\">t</div>"
+        let cases: [str; 14] = [
+            "<html><head><title>L</title>@</head><body>${tap}</body></html>",
+            "<HTML><HEAD><title>U</title>@</HEAD><BODY>${tap}</BODY></HTML>",
+            "<html><head><title>W</title>@</Head\n><body>${tap}</body></html>",
+            "<html><head><!-- </head> --><title>C</title>@</head><body>${tap}</body></html>",
+            "<html><head><!--></head--><!-- > </head> -->@</head><body>${tap}</body></html>",
+            "<html><head><script>var s='</head>';</script>@</head><body>${tap}</body></html>",
+            "<html><head><SCRIPT>var s='</scripty></head>';</Script >@</head><body>${tap}</body></html>",
+            "<html><head><style>/* </head> */</style>@</head><body>${tap}</body></html>",
+            "<html><head><title>the </head> tag</title>@</head><body>${tap}</body></html>",
+            "<html><head><meta content=\"a > </head>\"><meta content = '</head>'>@</head><body>${tap}</body></html>",
+            "<html><header>h</header></header><BODY>${tap}<!-- </body> -->@</BODY></html>",
+            "<body>${tap}<textarea></body></textarea><script>'</body>'</script>@</body>",
+            "${tap}<p>no closing tags, 1 < 2</p>@",
+            "${tap}<!-- </head></body> -->@",
+        ]
+        let site = Site.new("dist-inject")
+        for i in 0..cases.len() {
+            site.add_html("/p${i}", cases[i].replace("@", ""))
+        }
+        let rep = site.build()?
+        let script = "<script type=\"module\" src=\"${rep.tap_url}\"></script>"
+        for i in 0..cases.len() {
+            let html = std.sys.Fs.read_text("dist-inject/p${i}/index.html")?
+            assert html == cases[i].replace("@", script)
+        }
+    }
+}

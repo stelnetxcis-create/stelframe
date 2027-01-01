@@ -1,0 +1,301 @@
+/// Integration tests for `todo.ui` on `web.sync.Room` + `web.Keyed` + `web.Query`.
+namespace todo.ui
+
+priv fn default_seed() -> (u64, u64) { (0x1111u64, 0x2222u64) }
+
+priv fn mount_app(props: todo.InitialProps = todo.InitialProps {}, seed: (u64, u64) = default_seed()) -> web.TestApp<State, Msg> fails { NotFound } {
+    web.TestApp.new(app(), props.clone(), web.Env { seed })?
+}
+
+priv fn drain_initial_pull(mut t: web.TestApp<State, Msg>, seq: u64 = 0u64, through: u64 = 0u64) {
+    if t.state().room.pull_request() is .Some(pid) {
+        let resp: sync.PullResponse<todo.State, todo.Event> = .{
+            seq,
+            through,
+            body: .Changes { from_seq: seq, events: [] },
+        }
+        t.reply_json(pid, 200u16, resp)
+    }
+}
+
+priv fn find_req(t: web.TestApp<State, Msg>, id: web.RequestId) -> Option<web.Request> {
+    let all = t.fetches()
+    for i in 0..all.len() {
+        if all[i].0 == id { return .Some(all[i].1.clone()) }
+    }
+    .None
+}
+
+test "create then immediate set_done preserves order and stable 128-bit key" {
+    let t = mount_app()?
+    drain_initial_pull(mut t)
+
+    t.send(.Draft("  Write tests  "))
+    t.send(.SubmitNew(web.Form.new()))
+    let items1 = t.state().room.get().to_vec()
+    assert items1.len() == 1u64
+    let id = items1[0u64].id
+    let key = id.key()
+    assert items1[0u64].title == "Write tests"
+    assert !items1[0u64].done
+    assert t.state().draft.is_empty()
+
+    let push1 = t.state().room.push_request() ?? fail NotFound {}
+    // Toggle immediately while Create push is still in flight.
+    t.send(.Toggle(id))
+    let items2 = t.state().room.get().to_vec()
+    assert items2.len() == 1u64
+    assert items2[0u64].id == id
+    assert items2[0u64].id.key() == key
+    assert items2[0u64].done
+    assert t.state().room.pending_len() == 2u64
+    // Still only push1 in flight (strict single-flight FIFO).
+    assert t.state().room.push_request() == .Some(push1)
+
+    // Verify push1 carries op 1 (Create) and has a timeout configured.
+    let req1 = find_req(t, push1) ?? fail NotFound {}
+    assert req1.timeout_ms > 0u32
+    let .Json(raw1) = req1.body else { fail NotFound {} }
+    let body1 = std.json.decode<sync.PushRequest<todo.Op>>(raw1)?
+    assert body1.ops.len() == 1u64
+    assert body1.ops[0u64].id == 1u64
+    assert body1.ops[0u64].op is .Create { .. }
+
+    // Ack push1 -> push2 immediately dispatches op 2 (SetDone) with the same id.
+    t.reply_json(push1, 200u16, sync.PushResponse { through: 1u64, rejected: [] })
+    let push2 = t.state().room.push_request() ?? fail NotFound {}
+    assert push2 != push1
+    let req2 = find_req(t, push2) ?? fail NotFound {}
+    let .Json(raw2) = req2.body else { fail NotFound {} }
+    let body2 = std.json.decode<sync.PushRequest<todo.Op>>(raw2)?
+    assert body2.ops.len() == 1u64
+    assert body2.ops[0u64].id == 2u64
+    assert body2.ops[0u64].op == .SetDone { id, done: true }
+}
+
+test "push 200 before pull produces zero flicker" {
+    let t = mount_app()?
+    drain_initial_pull(mut t)
+
+    t.send(.Draft("No flicker"))
+    t.send(.SubmitNew(web.Form.new()))
+    let id = t.state().room.get().to_vec()[0u64].id
+    let push_id = t.state().room.push_request() ?? fail NotFound {}
+
+    // Push 200 arrives BEFORE the pull carrying seq 1.
+    t.reply_json(push_id, 200u16, sync.PushResponse { through: 1u64, rejected: [] })
+    // Row must remain visible in the optimistic overlay until pull catches up.
+    assert t.state().room.get().items.contains(id)
+    assert t.state().room.base().items.is_empty()
+    assert t.state().room.pending_len() == 1u64
+
+    // Now pull arrives with seq=1, through=1, and server-stamped created_at.
+    let pull_id = t.state().room.pull_request() ?? fail NotFound {}
+    let saved = todo.Todo { id, title: "No flicker", done: false, created_at: 999i64 }
+    let pr: sync.PullResponse<todo.State, todo.Event> = .{
+        seq: 1u64,
+        through: 1u64,
+        body: .Changes { from_seq: 0u64, events: [.{ seq: 1u64, event: .Created(saved) }] },
+    }
+    t.reply_json(pull_id, 200u16, pr)
+    assert t.state().room.pending_len() == 0u64
+    assert t.state().room.base_seq() == 1u64
+    let got = t.state().room.get().to_vec()
+    assert got.len() == 1u64
+    assert got[0u64].id == id
+    assert got[0u64].created_at == 999i64
+}
+
+test "pull before push reject reports error once and restores draft" {
+    let t = mount_app()?
+    let init_pull = t.state().room.pull_request() ?? fail NotFound {}
+
+    t.send(.Draft("Bad title"))
+    t.send(.SubmitNew(web.Form.new()))
+    let push_id = t.state().room.push_request() ?? fail NotFound {}
+
+    // Server processed & rejected op 1, and pull returns through=1 BEFORE push 200.
+    let pr: sync.PullResponse<todo.State, todo.Event> = .{
+        seq: 0u64,
+        through: 1u64,
+        body: .Changes { from_seq: 0u64, events: [] },
+    }
+    t.reply_json(init_pull, 200u16, pr)
+    assert t.state().room.get().items.is_empty()
+    assert t.state().room.pending_len() == 0u64
+
+    // Now the delayed push 200 delivers the rejection receipt.
+    t.reply_json(push_id, 200u16, sync.PushResponse {
+        through: 1u64,
+        rejected: [.{ id: 1u64, reason: "Title is too long (max 280 bytes)." }],
+    })
+    assert t.state().error.contains("too long")
+    assert t.state().draft == "Bad title"
+    assert t.state().room.get().items.is_empty()
+}
+
+test "429 and 401 keep the outbox intact; online retries 429" {
+    let t = mount_app()?
+    drain_initial_pull(mut t)
+
+    t.send(.Draft("Keep me"))
+    t.send(.SubmitNew(web.Form.new()))
+    let id = t.state().room.get().to_vec()[0u64].id
+    let p1 = t.state().room.push_request() ?? fail NotFound {}
+
+    // 429 keeps op in outbox and enters Retrying.
+    t.reply_error(p1, .Status(429u16, "slow down"))
+    assert t.state().room.pending_len() == 1u64
+    assert t.state().room.get().items.contains(id)
+    assert t.state().room.status() is .Retrying { .. }
+    assert t.state().room.push_request() is .None
+
+    // Browser `online` event triggers immediate retry_now.
+    t.emit_online(true)
+    let p2 = t.state().room.push_request() ?? fail NotFound {}
+    assert p2 != p1
+
+    // 401 pauses sync and still keeps the outbox intact.
+    t.reply_error(p2, .Status(401u16, "expired"))
+    assert t.state().room.pending_len() == 1u64
+    assert t.state().room.get().items.contains(id)
+    assert t.state().room.status() is .AuthPaused { .. }
+    assert t.state().room.push_request() is .None
+}
+
+test "explicit reject rolls back only the rejected op" {
+    let t = mount_app()?
+    drain_initial_pull(mut t)
+
+    t.send(.Draft("First"))
+    t.send(.SubmitNew(web.Form.new()))
+    let id1 = t.state().room.get().to_vec()[0u64].id
+    let p1 = t.state().room.push_request() ?? fail NotFound {}
+
+    t.send(.Draft("Second"))
+    t.send(.SubmitNew(web.Form.new()))
+    let id2 = t.state().room.get().to_vec()[1u64].id
+
+    // Reject op 1 only; op 2 must survive and be pushed next.
+    t.reply_json(p1, 200u16, sync.PushResponse {
+        through: 1u64,
+        rejected: [.{ id: 1u64, reason: "Rejected first" }],
+    })
+    assert !t.state().room.get().items.contains(id1)
+    assert t.state().room.get().items.contains(id2)
+    assert t.state().error == "Rejected first"
+    assert t.state().draft == "First"
+    assert t.state().room.pending_len() == 1u64
+    assert t.state().room.push_request() is .Some(_)
+}
+
+test "tail truncation snapshot with through keeps unconfirmed op" {
+    let t = mount_app()?
+    drain_initial_pull(mut t)
+
+    t.send(.Draft("Confirmed"))
+    t.send(.SubmitNew(web.Form.new()))
+    let id1 = t.state().room.get().to_vec()[0u64].id
+    let p1 = t.state().room.push_request() ?? fail NotFound {}
+
+    t.send(.Draft("Still local"))
+    t.send(.SubmitNew(web.Form.new()))
+    let id2 = t.state().room.get().to_vec()[1u64].id
+
+    t.reply_json(p1, 200u16, sync.PushResponse { through: 1u64, rejected: [] })
+    let pull_id = t.state().room.pull_request() ?? fail NotFound {}
+
+    let remote_id = todo.Id.new(9u64, 9u64)
+    let snap_state = todo.State.from_vec([
+        .{ id: id1, title: "Confirmed", done: false, created_at: 10i64 },
+        .{ id: remote_id, title: "From peer", done: true, created_at: 20i64 },
+    ])
+    let pr: sync.PullResponse<todo.State, todo.Event> = .{
+        seq: 50u64,
+        through: 1u64,
+        body: .Snapshot { state: snap_state },
+    }
+    t.reply_json(pull_id, 200u16, pr)
+    assert t.state().room.base_seq() == 50u64
+    assert t.state().room.pending_len() == 1u64
+    let items = t.state().room.get().items
+    assert items.contains(id1)
+    assert items.contains(remote_id)
+    assert items.contains(id2)
+}
+
+test "dead SSE triggers fallback poll and Query + Room coexist" {
+    let t = mount_app()?
+    drain_initial_pull(mut t)
+
+    // Open SSE stream -> triggers meta Query refresh alongside Room.
+    let open_msg = t.state().room.live_msg(.Open) ?? fail NotFound {}
+    t.send(.Sync(open_msg))
+    assert t.state().room.is_live_open()
+    let meta_req = t.state().meta.active_request() ?? fail NotFound {}
+    t.reply_json(meta_req, 200u16, todo.ServerMeta {
+        greeting: "Live SQLite",
+        build_tag: "stelc 0.0.29",
+        contract_hash: "abc",
+        total: 0i64,
+    })
+    assert t.render_html().contains("Live SQLite")
+
+    // Drain any pull started by live open.
+    drain_initial_pull(mut t)
+    assert t.state().room.pull_request() is .None
+
+    // SSE drops -> FallbackPoll timer is scheduled and firing it emits a pull.
+    let close_msg = t.state().room.live_msg(.Retrying(1u32)) ?? fail NotFound {}
+    t.send(.Sync(close_msg))
+    assert !t.state().room.is_live_open()
+    let poll_msg = t.state().room.timer_msg(.FallbackPoll) ?? fail NotFound {}
+    t.send(.Sync(poll_msg))
+    assert t.state().room.pull_request() is .Some(_)
+}
+
+test "HMR Wire round-trip and restore re-pump lost push and pull" {
+    let t = mount_app()?
+    let pull1 = t.state().room.pull_request() ?? fail NotFound {}
+    t.send(.Draft("Survives HMR"))
+    t.send(.SubmitNew(web.Form.new()))
+    let id = t.state().room.get().to_vec()[0u64].id
+    let push1 = t.state().room.push_request() ?? fail NotFound {}
+
+    // Round-trip full State through web.Wire (omits derived Overlay cache, refolds on decode).
+    let out = web.WireOut.new()
+    web.Wire.put<State>(t.state(), mut out)
+    let src = web.WireIn.new(out.view_of())
+    let decoded = web.Wire.take<State>(mut src)?
+    assert decoded.room.get().items.contains(id)
+    assert decoded.room.pending_len() == 1u64
+    assert decoded.room.client_id() == t.state().room.client_id()
+
+    // Simulate HOST_RESTORE losing both in-flight push and pull.
+    t.restore([])
+    let push2 = t.state().room.push_request() ?? fail NotFound {}
+    let pull2 = t.state().room.pull_request() ?? fail NotFound {}
+    assert push2 != push1
+    assert pull2 != pull1
+    assert t.state().room.get().items.contains(id)
+}
+
+test "HMR reset assigns fresh ClientId from Env.seed and rejects duplicate seed" {
+    let t = mount_app(.{}, (0xaaaau64, 0xbbbbu64))?
+    let cid1 = t.state().room.client_id()
+    let pull1 = t.state().room.pull_request() ?? fail NotFound {}
+
+    // Direct Room.reset with the same seed must fail with SameClientId.
+    let s = init(.{})
+    let c = web.Cmds.new<Msg>()
+    on_mount(mut s, web.Env { seed: (0xaaaau64, 0xbbbbu64) }, mut c)
+    let same = try { s.room.reset(web.Env { seed: (0xaaaau64, 0xbbbbu64) }, todo.State.from_vec([]), mut c)? }
+    assert same is .Err(_)
+
+    // TestApp.reset with a fresh seed mints a new ClientId and monotonic RequestId.
+    t.reset(app(), .{}, web.Env { seed: (0xccccu64, 0xddddu64) })?
+    let cid2 = t.state().room.client_id()
+    let pull2 = t.state().room.pull_request() ?? fail NotFound {}
+    assert cid2 != cid1
+    assert pull2.raw() > pull1.raw()
+}

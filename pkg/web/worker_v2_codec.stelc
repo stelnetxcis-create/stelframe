@@ -1,0 +1,614 @@
+/// Binary `BWW2` encoder and decoder for `web.worker` v2 messages.
+/// Every frame begins with an 8-byte little-endian header:
+/// `magic: u32 (0x3257_5742)`, `version: u16 (2)`, `kind: u8`, `flags: u8 (0)`.
+namespace web.worker
+
+priv const MSG_FETCH: u8 = 1u8
+priv const MSG_SCHEDULED: u8 = 2u8
+priv const MSG_STEP: u8 = 3u8
+priv const MSG_OUTCOME: u8 = 4u8
+
+priv fn cap_hint(n: u64) -> u64 { if n > 4096u64 { 4096u64 } else { n } }
+
+priv fn put_frame_head(mut out: web.WireOut, kind: u8) {
+    out.u32(MAGIC); out.u16(VERSION); out.u8(kind); out.u8(0u8)
+}
+
+priv fn take_frame_head(mut src: web.WireIn, expected_kind: u8) fails { web.WireError } {
+    let magic = src.u32()?
+    let ver = src.u16()?
+    let kind = src.u8()?
+    let _flags = src.u8()?
+    if magic != MAGIC || ver != VERSION || kind != expected_kind { fail .BadData }
+}
+
+priv fn put_headers(mut out: web.WireOut, hs: [Header]) {
+    out.u32(hs.len().to_u32())
+    for i in 0..hs.len() { out.str(hs[i].name); out.str(hs[i].value) }
+}
+
+priv fn take_headers(mut src: web.WireIn) -> Vec<Header> fails { web.WireError } {
+    let n = src.u32()?.to_u64()
+    let out = Vec.with_capacity<Header>(cap_hint(n))
+    for _i in 0..n { out.push(Header { name: src.str()?, value: src.str()? }) }
+    out
+}
+
+priv fn put_pairs(mut out: web.WireOut, ps: [(str, str)]) {
+    out.u32(ps.len().to_u32())
+    for i in 0..ps.len() { out.str(ps[i].0); out.str(ps[i].1) }
+}
+
+priv fn take_pairs(mut src: web.WireIn) -> Vec<(str, str)> fails { web.WireError } {
+    let n = src.u32()?.to_u64()
+    let out = Vec.with_capacity<(str, str)>(cap_hint(n))
+    for _i in 0..n { out.push((src.str()?, src.str()?)) }
+    out
+}
+
+priv fn put_strs(mut out: web.WireOut, xs: [str]) {
+    out.u32(xs.len().to_u32())
+    for i in 0..xs.len() { out.str(xs[i]) }
+}
+
+priv fn take_strs(mut src: web.WireIn) -> Vec<str> fails { web.WireError } {
+    let n = src.u32()?.to_u64()
+    let out = Vec.with_capacity<str>(cap_hint(n))
+    for _i in 0..n { out.push(src.str()?) }
+    out
+}
+
+priv fn put_opt_str(mut out: web.WireOut, v: Option<str>) {
+    match v {
+        .None => out.u8(0u8),
+        .Some(s) => { out.u8(1u8); out.str(s) },
+    }
+}
+
+priv fn take_opt_str(mut src: web.WireIn) -> Option<str> fails { web.WireError } {
+    match src.u8()? {
+        0u8 => .None,
+        1u8 => .Some(src.str()?),
+        _ => fail .BadTag,
+    }
+}
+
+priv fn put_d1_value(mut out: web.WireOut, v: D1Value) {
+    match v {
+        .Null => out.u8(0u8),
+        .Int(x) => { out.u8(1u8); out.i64(x) },
+        .Float(x) => { out.u8(2u8); out.f64(x) },
+        .Text(s) => { out.u8(3u8); out.str(s) },
+        .Blob(b) => { out.u8(4u8); out.bytes(b) },
+    }
+}
+
+priv fn take_d1_value(mut src: web.WireIn) -> D1Value fails { web.WireError } {
+    match src.u8()? {
+        0u8 => .Null,
+        1u8 => .Int(src.i64()?),
+        2u8 => .Float(src.f64()?),
+        3u8 => .Text(src.str()?),
+        4u8 => .Blob(src.bytes()?),
+        _ => fail .BadTag,
+    }
+}
+
+priv fn put_d1_stmt(mut out: web.WireOut, s: D1Stmt) {
+    out.str(s.sql)
+    out.u32(s.params.len().to_u32())
+    for i in 0..s.params.len() { put_d1_value(mut out, s.params[i]) }
+    out.u8(match s.mode { .Run => 0u8, .First => 1u8, .All => 2u8 })
+}
+
+priv fn take_d1_stmt(mut src: web.WireIn) -> D1Stmt fails { web.WireError } {
+    let sql = src.str()?
+    let n = src.u32()?.to_u64()
+    let params = Vec.with_capacity<D1Value>(cap_hint(n))
+    for _i in 0..n { params.push(take_d1_value(mut src)?) }
+    let mode: D1Mode = match src.u8()? { 0u8 => .Run, 1u8 => .First, 2u8 => .All, _ => fail .BadTag }
+    D1Stmt { sql, params: move params, mode }
+}
+
+priv fn put_d1_result(mut out: web.WireOut, r: D1Result) {
+    out.bool(r.ok); out.u64(r.changes); out.i64(r.last_row_id); out.str(r.rows_json); out.str(r.error)
+}
+
+priv fn take_d1_result(mut src: web.WireIn) -> D1Result fails { web.WireError } {
+    D1Result {
+        ok: src.bool()?, changes: src.u64()?, last_row_id: src.i64()?,
+        rows_json: src.str()?, error: src.str()?,
+    }
+}
+
+priv fn put_r2_meta(mut out: web.WireOut, m: R2Meta) {
+    out.str(m.key); out.u64(m.size); out.str(m.etag); out.str(m.http_etag)
+    out.i64(m.uploaded_ms); out.str(m.content_type); put_pairs(mut out, m.custom)
+}
+
+priv fn take_r2_meta(mut src: web.WireIn) -> R2Meta fails { web.WireError } {
+    let key = src.str()?
+    let size = src.u64()?
+    let etag = src.str()?
+    let http_etag = src.str()?
+    let uploaded_ms = src.i64()?
+    let content_type = src.str()?
+    R2Meta { key, size, etag, http_etag, uploaded_ms, content_type, custom: take_pairs(mut src)? }
+}
+
+priv fn put_r2_put_options(mut out: web.WireOut, o: R2PutOptions) {
+    out.str(o.content_type); out.str(o.cache_control); out.str(o.content_disposition)
+    put_pairs(mut out, o.custom); out.str(o.etag_matches); out.str(o.etag_does_not_match)
+}
+
+priv fn take_r2_put_options(mut src: web.WireIn) -> R2PutOptions fails { web.WireError } {
+    let content_type = src.str()?
+    let cache_control = src.str()?
+    let content_disposition = src.str()?
+    let custom = take_pairs(mut src)?
+    R2PutOptions {
+        content_type, cache_control, content_disposition, custom: move custom,
+        etag_matches: src.str()?, etag_does_not_match: src.str()?,
+    }
+}
+
+priv fn put_effect(mut out: web.WireOut, e: Effect) {
+    match e {
+        .Log { level, message } => {
+            out.u8(1u8)
+            out.u8(match level { .Info => 0u8, .Warn => 1u8, .Error => 2u8 })
+            out.str(message)
+        }
+        .PipelineSend { binding, records_json } => {
+            out.u8(2u8); out.str(binding); put_strs(mut out, records_json)
+        }
+    }
+}
+
+priv fn take_effect(mut src: web.WireIn) -> Effect fails { web.WireError } {
+    match src.u8()? {
+        1u8 => {
+            let level: LogLevel = match src.u8()? { 0u8 => .Info, 1u8 => .Warn, 2u8 => .Error, _ => fail .BadTag }
+            .Log { level, message: src.str()? }
+        }
+        2u8 => .PipelineSend { binding: src.str()?, records_json: take_strs(mut src)? },
+        _ => fail .BadTag,
+    }
+}
+
+priv fn put_reply(mut out: web.WireOut, r: Reply) {
+    match r {
+        .Http { status, headers, body } => {
+            out.u8(1u8); out.u16(status); put_headers(mut out, headers); out.bytes(body)
+        }
+        .Asset { path_override, headers, cache_immutable_if_v, noindex } => {
+            out.u8(2u8); out.str(path_override); put_headers(mut out, headers)
+            out.bool(cache_immutable_if_v); out.bool(noindex)
+        }
+        .Proxy { url, method, headers, resp_headers } => {
+            out.u8(3u8); out.str(url); out.str(method)
+            put_headers(mut out, headers); put_headers(mut out, resp_headers)
+        }
+        .R2Stream(o) => {
+            out.u8(4u8); out.str(o.binding); out.str(o.key); put_headers(mut out, o.headers)
+            out.bool(o.forward_range); out.bool(o.forward_conditional)
+            out.str(o.cache_key); out.u64(o.max_cache_bytes); out.u16(o.not_found_status)
+        }
+        .Done { no_retry } => { out.u8(5u8); out.bool(no_retry) }
+    }
+}
+
+priv fn take_reply(mut src: web.WireIn) -> Reply fails { web.WireError } {
+    match src.u8()? {
+        1u8 => .Http { status: src.u16()?, headers: take_headers(mut src)?, body: src.bytes()? },
+        2u8 => .Asset {
+            path_override: src.str()?, headers: take_headers(mut src)?,
+            cache_immutable_if_v: src.bool()?, noindex: src.bool()?,
+        },
+        3u8 => .Proxy {
+            url: src.str()?, method: src.str()?,
+            headers: take_headers(mut src)?, resp_headers: take_headers(mut src)?,
+        },
+        4u8 => .R2Stream(R2StreamOptions {
+            binding: src.str()?, key: src.str()?, headers: take_headers(mut src)?,
+            forward_range: src.bool()?, forward_conditional: src.bool()?,
+            cache_key: src.str()?, max_cache_bytes: src.u64()?, not_found_status: src.u16()?,
+        }),
+        5u8 => .Done { no_retry: src.bool()? },
+        _ => fail .BadTag,
+    }
+}
+
+priv fn put_call(mut out: web.WireOut, c: Call) {
+    match c {
+        .ReadBody { max_bytes } => { out.u8(1u8); out.u32(max_bytes) }
+        .ReadFormData { max_bytes } => { out.u8(2u8); out.u64(max_bytes) }
+        .EnvGet { names } => { out.u8(3u8); put_strs(mut out, names) }
+        .Fetch(o) => {
+            out.u8(4u8); out.str(o.method); out.str(o.url); put_headers(mut out, o.headers)
+            out.bytes(o.body); out.u32(o.timeout_ms); out.u32(o.max_bytes); out.u32(o.cache_ttl_s)
+        }
+        .Sleep { ms } => { out.u8(5u8); out.u32(ms) }
+        .Now => out.u8(6u8),
+        .RandomUuid => out.u8(7u8),
+        .D1Exec { binding, stmt } => { out.u8(8u8); out.str(binding); put_d1_stmt(mut out, stmt) }
+        .D1Batch { binding, stmts } => {
+            out.u8(9u8); out.str(binding); out.u32(stmts.len().to_u32())
+            for i in 0..stmts.len() { put_d1_stmt(mut out, stmts[i]) }
+        }
+        .R2Get { binding, key, max_bytes } => { out.u8(10u8); out.str(binding); out.str(key); out.u32(max_bytes) }
+        .R2Head { binding, key } => { out.u8(11u8); out.str(binding); out.str(key) }
+        .R2Put { binding, key, body, options } => {
+            out.u8(12u8); out.str(binding); out.str(key); out.bytes(body); put_r2_put_options(mut out, options)
+        }
+        .R2PutRequest { binding, key, max_bytes, options } => {
+            out.u8(13u8); out.str(binding); out.str(key); out.u64(max_bytes); put_r2_put_options(mut out, options)
+        }
+        .R2PutBlob { binding, key, handle, options } => {
+            out.u8(14u8); out.str(binding); out.str(key); out.u32(handle); put_r2_put_options(mut out, options)
+        }
+        .R2Copy { binding, src_key, dst_key, options } => {
+            out.u8(15u8); out.str(binding); out.str(src_key); out.str(dst_key); put_r2_put_options(mut out, options)
+        }
+        .R2Sha256 { binding, key } => { out.u8(16u8); out.str(binding); out.str(key) }
+        .R2Delete { binding, keys } => { out.u8(17u8); out.str(binding); put_strs(mut out, keys) }
+        .R2List { binding, options } => {
+            out.u8(18u8); out.str(binding); out.str(options.prefix); out.str(options.cursor)
+            out.u32(options.limit); out.str(options.delimiter)
+        }
+        .R2MultipartCreate { binding, key, options } => {
+            out.u8(19u8); out.str(binding); out.str(key); put_r2_put_options(mut out, options)
+        }
+        .R2MultipartUploadPart { binding, key, upload_id, part_number, max_bytes } => {
+            out.u8(20u8); out.str(binding); out.str(key); out.str(upload_id)
+            out.u32(part_number); out.u64(max_bytes)
+        }
+        .R2MultipartComplete { binding, key, upload_id, parts } => {
+            out.u8(21u8); out.str(binding); out.str(key); out.str(upload_id)
+            out.u32(parts.len().to_u32())
+            for i in 0..parts.len() { out.u32(parts[i].0); out.str(parts[i].1) }
+        }
+        .R2MultipartAbort { binding, key, upload_id } => {
+            out.u8(22u8); out.str(binding); out.str(key); out.str(upload_id)
+        }
+        .PipelineSend { binding, records_json } => { out.u8(23u8); out.str(binding); put_strs(mut out, records_json) }
+        .JwtVerifyRs256(o) => {
+            out.u8(24u8); out.str(o.token); out.str(o.jwks_url); out.str(o.issuer); out.str(o.audience)
+            out.u32(o.skew_s); out.u32(o.max_lifetime_s); out.u32(o.jwks_ttl_ms); out.u32(o.jwks_cooldown_ms)
+        }
+        .HmacSha256Sign { key, data } => { out.u8(25u8); out.bytes(key); out.bytes(data) }
+        .HmacSha256Verify { key, data, sig } => { out.u8(26u8); out.bytes(key); out.bytes(data); out.bytes(sig) }
+        .Sha256 { data } => { out.u8(27u8); out.bytes(data) }
+        .Custom { name, payload } => { out.u8(28u8); out.str(name); out.bytes(payload) }
+    }
+}
+
+priv fn take_call_r2(mut src: web.WireIn, tag: u8) -> Call fails { web.WireError } {
+    match tag {
+        10u8 => .R2Get { binding: src.str()?, key: src.str()?, max_bytes: src.u32()? },
+        11u8 => .R2Head { binding: src.str()?, key: src.str()? },
+        12u8 => .R2Put {
+            binding: src.str()?, key: src.str()?, body: src.bytes()?, options: take_r2_put_options(mut src)?,
+        },
+        13u8 => .R2PutRequest {
+            binding: src.str()?, key: src.str()?, max_bytes: src.u64()?, options: take_r2_put_options(mut src)?,
+        },
+        14u8 => .R2PutBlob {
+            binding: src.str()?, key: src.str()?, handle: src.u32()?, options: take_r2_put_options(mut src)?,
+        },
+        15u8 => .R2Copy {
+            binding: src.str()?, src_key: src.str()?, dst_key: src.str()?, options: take_r2_put_options(mut src)?,
+        },
+        16u8 => .R2Sha256 { binding: src.str()?, key: src.str()? },
+        17u8 => .R2Delete { binding: src.str()?, keys: take_strs(mut src)? },
+        18u8 => .R2List {
+            binding: src.str()?,
+            options: R2ListOptions { prefix: src.str()?, cursor: src.str()?, limit: src.u32()?, delimiter: src.str()? },
+        },
+        19u8 => .R2MultipartCreate { binding: src.str()?, key: src.str()?, options: take_r2_put_options(mut src)? },
+        20u8 => .R2MultipartUploadPart {
+            binding: src.str()?, key: src.str()?, upload_id: src.str()?,
+            part_number: src.u32()?, max_bytes: src.u64()?,
+        },
+        21u8 => {
+            let binding = src.str()?
+            let key = src.str()?
+            let upload_id = src.str()?
+            let n = src.u32()?.to_u64()
+            let parts = Vec.with_capacity<(u32, str)>(cap_hint(n))
+            for _i in 0..n { parts.push((src.u32()?, src.str()?)) }
+            .R2MultipartComplete { binding, key, upload_id, parts: move parts }
+        }
+        22u8 => .R2MultipartAbort { binding: src.str()?, key: src.str()?, upload_id: src.str()? },
+        _ => fail .BadTag,
+    }
+}
+
+priv fn take_call(mut src: web.WireIn) -> Call fails { web.WireError } {
+    let tag = src.u8()?
+    if tag >= 10u8 && tag <= 22u8 { return take_call_r2(mut src, tag)? }
+    match tag {
+        1u8 => .ReadBody { max_bytes: src.u32()? },
+        2u8 => .ReadFormData { max_bytes: src.u64()? },
+        3u8 => .EnvGet { names: take_strs(mut src)? },
+        4u8 => .Fetch(FetchOptions {
+            method: src.str()?, url: src.str()?, headers: take_headers(mut src)?, body: src.bytes()?,
+            timeout_ms: src.u32()?, max_bytes: src.u32()?, cache_ttl_s: src.u32()?,
+        }),
+        5u8 => .Sleep { ms: src.u32()? },
+        6u8 => .Now,
+        7u8 => .RandomUuid,
+        8u8 => .D1Exec { binding: src.str()?, stmt: take_d1_stmt(mut src)? },
+        9u8 => {
+            let binding = src.str()?
+            let n = src.u32()?.to_u64()
+            let stmts = Vec.with_capacity<D1Stmt>(cap_hint(n))
+            for _i in 0..n { stmts.push(take_d1_stmt(mut src)?) }
+            .D1Batch { binding, stmts: move stmts }
+        }
+        23u8 => .PipelineSend { binding: src.str()?, records_json: take_strs(mut src)? },
+        24u8 => .JwtVerifyRs256(JwtVerifyOptions {
+            token: src.str()?, jwks_url: src.str()?, issuer: src.str()?, audience: src.str()?,
+            skew_s: src.u32()?, max_lifetime_s: src.u32()?,
+            jwks_ttl_ms: src.u32()?, jwks_cooldown_ms: src.u32()?,
+        }),
+        25u8 => .HmacSha256Sign { key: src.bytes()?, data: src.bytes()? },
+        26u8 => .HmacSha256Verify { key: src.bytes()?, data: src.bytes()?, sig: src.bytes()? },
+        27u8 => .Sha256 { data: src.bytes()? },
+        28u8 => .Custom { name: src.str()?, payload: src.bytes()? },
+        _ => fail .BadTag,
+    }
+}
+
+priv fn put_body_error(mut out: web.WireOut, e: BodyError) {
+    match e {
+        .TooLarge => out.u8(0u8),
+        .AlreadyUsed => out.u8(1u8),
+        .Failed(msg) => { out.u8(2u8); out.str(msg) },
+    }
+}
+
+priv fn take_body_error(mut src: web.WireIn) -> BodyError fails { web.WireError } {
+    match src.u8()? { 0u8 => .TooLarge, 1u8 => .AlreadyUsed, 2u8 => .Failed(src.str()?), _ => fail .BadTag }
+}
+
+priv fn take_res_tag(mut src: web.WireIn) -> bool fails { web.WireError } {
+    match src.u8()? { 0u8 => true, 1u8 => false, _ => fail .BadTag }
+}
+
+/// Encodes a `FetchEvent` as a `BWW2` frame.
+pub fn encode_fetch_event(e: FetchEvent) -> Vec<u8> {
+    let out = web.WireOut.new()
+    put_frame_head(mut out, MSG_FETCH)
+    out.str(e.method); out.str(e.url); out.str(e.host); out.str(e.path); out.str(e.query)
+    put_headers(mut out, e.headers)
+    out.bool(e.has_body)
+    match e.content_length { .None => out.u8(0u8), .Some(n) => { out.u8(1u8); out.u64(n) } }
+    out.i64(e.now_ms); out.u64(e.seed.0); out.u64(e.seed.1); out.str(e.cf_json)
+    put_pairs(mut out, e.env)
+    out.into_vec()
+}
+
+/// Decodes a `FetchEvent` from a `BWW2` frame.
+pub fn decode_fetch_event(raw: [u8]) -> FetchEvent fails { web.WireError } {
+    let src = web.WireIn.new(raw)
+    take_frame_head(mut src, MSG_FETCH)?
+    let method = src.str()?
+    let url = src.str()?
+    let host = src.str()?
+    let path = src.str()?
+    let query = src.str()?
+    let headers = take_headers(mut src)?
+    let has_body = src.bool()?
+    let content_length: Option<u64> = match src.u8()? { 0u8 => .None, 1u8 => .Some(src.u64()?), _ => fail .BadTag }
+    let now_ms = src.i64()?
+    let seed = (src.u64()?, src.u64()?)
+    let cf_json = src.str()?
+    let env = take_pairs(mut src)?
+    FetchEvent {
+        method, url, host, path, query, headers: move headers,
+        has_body, content_length, now_ms, seed, cf_json, env: move env,
+    }
+}
+
+/// Encodes a `ScheduledEvent` as a `BWW2` frame.
+pub fn encode_scheduled_event(e: ScheduledEvent) -> Vec<u8> {
+    let out = web.WireOut.new()
+    put_frame_head(mut out, MSG_SCHEDULED)
+    out.str(e.cron); out.i64(e.scheduled_time_ms); out.i64(e.now_ms)
+    out.u64(e.seed.0); out.u64(e.seed.1); put_pairs(mut out, e.env)
+    out.into_vec()
+}
+
+/// Decodes a `ScheduledEvent` from a `BWW2` frame.
+pub fn decode_scheduled_event(raw: [u8]) -> ScheduledEvent fails { web.WireError } {
+    let src = web.WireIn.new(raw)
+    take_frame_head(mut src, MSG_SCHEDULED)?
+    ScheduledEvent {
+        cron: src.str()?, scheduled_time_ms: src.i64()?, now_ms: src.i64()?,
+        seed: (src.u64()?, src.u64()?), env: take_pairs(mut src)?,
+    }
+}
+
+/// Encodes a `Step` as a `BWW2` frame.
+pub fn encode_step(s: Step) -> Vec<u8> {
+    let out = web.WireOut.new()
+    put_frame_head(mut out, MSG_STEP)
+    out.u32(s.effects.len().to_u32())
+    for i in 0..s.effects.len() { put_effect(mut out, s.effects[i]) }
+    match s.kind {
+        .Call(c) => { out.u8(0u8); put_call(mut out, c) },
+        .Reply(r) => { out.u8(1u8); put_reply(mut out, r) },
+    }
+    out.into_vec()
+}
+
+/// Decodes a `Step` from a `BWW2` frame.
+pub fn decode_step(raw: [u8]) -> Step fails { web.WireError } {
+    let src = web.WireIn.new(raw)
+    take_frame_head(mut src, MSG_STEP)?
+    let n = src.u32()?.to_u64()
+    let effects = Vec.with_capacity<Effect>(cap_hint(n))
+    for _i in 0..n { effects.push(take_effect(mut src)?) }
+    let kind: StepKind = match src.u8()? {
+        0u8 => .Call(take_call(mut src)?),
+        1u8 => .Reply(take_reply(mut src)?),
+        _ => fail .BadTag,
+    }
+    Step { effects: move effects, kind: move kind }
+}
+
+/// Encodes an `Outcome` as a `BWW2` frame.
+pub fn encode_outcome(o: Outcome) -> Vec<u8> {
+    let out = web.WireOut.new()
+    put_frame_head(mut out, MSG_OUTCOME)
+    match o {
+        .Body(r) => {
+            out.u8(1u8)
+            match r { .Ok(b) => { out.u8(0u8); out.bytes(b) }, .Err(e) => { out.u8(1u8); put_body_error(mut out, e) } }
+        }
+        .FormData(r) => {
+            out.u8(2u8)
+            match r {
+                .Ok(fd) => {
+                    out.u8(0u8); put_pairs(mut out, fd.fields); out.u32(fd.files.len().to_u32())
+                    for i in 0..fd.files.len() {
+                        let f = fd.files[i]
+                        out.str(f.field); out.str(f.name); out.str(f.content_type); out.u64(f.size); out.u32(f.handle)
+                    }
+                }
+                .Err(e) => { out.u8(1u8); put_body_error(mut out, e) },
+            }
+        }
+        .Env(items) => {
+            out.u8(3u8); out.u32(items.len().to_u32())
+            for i in 0..items.len() { out.str(items[i].0); put_opt_str(mut out, items[i].1) }
+        }
+        .Fetch(fr) => {
+            out.u8(4u8); out.u16(fr.status); put_headers(mut out, fr.headers); out.bytes(fr.body); out.str(fr.error)
+        }
+        .Now(ms) => { out.u8(5u8); out.i64(ms) }
+        .Text(s) => { out.u8(6u8); out.str(s) }
+        .D1(r) => { out.u8(7u8); put_d1_result(mut out, r) }
+        .D1Batch(rs) => {
+            out.u8(8u8); out.u32(rs.len().to_u32())
+            for i in 0..rs.len() { put_d1_result(mut out, rs[i]) }
+        }
+        .R2Object(r) => {
+            out.u8(9u8)
+            match r {
+                .Ok(.None) => { out.u8(0u8); out.u8(0u8) },
+                .Ok(.Some(pair)) => { out.u8(0u8); out.u8(1u8); put_r2_meta(mut out, pair.0); out.bytes(pair.1) },
+                .Err(e) => { out.u8(1u8); out.str(e) },
+            }
+        }
+        .R2Meta(r) => {
+            out.u8(10u8)
+            match r {
+                .Ok(.None) => { out.u8(0u8); out.u8(0u8) },
+                .Ok(.Some(m)) => { out.u8(0u8); out.u8(1u8); put_r2_meta(mut out, m) },
+                .Err(e) => { out.u8(1u8); out.str(e) },
+            }
+        }
+        .R2Hash(r) => {
+            out.u8(11u8)
+            match r { .Ok(opt) => { out.u8(0u8); put_opt_str(mut out, opt) }, .Err(e) => { out.u8(1u8); out.str(e) } }
+        }
+        .R2List(r) => {
+            out.u8(12u8)
+            match r {
+                .Ok(lr) => {
+                    out.u8(0u8); out.u32(lr.objects.len().to_u32())
+                    for i in 0..lr.objects.len() { put_r2_meta(mut out, lr.objects[i]) }
+                    out.bool(lr.truncated); out.str(lr.cursor); put_strs(mut out, lr.delimited_prefixes)
+                }
+                .Err(e) => { out.u8(1u8); out.str(e) },
+            }
+        }
+        .Unit(r) => { out.u8(13u8); match r { .Ok(_) => out.u8(0u8), .Err(e) => { out.u8(1u8); out.str(e) } } }
+        .TextResult(r) => { out.u8(14u8); match r { .Ok(s) => { out.u8(0u8); out.str(s) }, .Err(e) => { out.u8(1u8); out.str(e) } } }
+        .BoolResult(r) => { out.u8(15u8); match r { .Ok(b) => { out.u8(0u8); out.bool(b) }, .Err(e) => { out.u8(1u8); out.str(e) } } }
+        .BytesResult(r) => { out.u8(16u8); match r { .Ok(b) => { out.u8(0u8); out.bytes(b) }, .Err(e) => { out.u8(1u8); out.str(e) } } }
+    }
+    out.into_vec()
+}
+
+priv fn take_outcome_r2(mut src: web.WireIn, tag: u8) -> Outcome fails { web.WireError } {
+    match tag {
+        9u8 => {
+            if !take_res_tag(mut src)? { return .R2Object(.Err(src.str()?)) }
+            match src.u8()? {
+                0u8 => .R2Object(.Ok(.None)),
+                1u8 => .R2Object(.Ok(.Some((take_r2_meta(mut src)?, src.bytes()?)))),
+                _ => fail .BadTag,
+            }
+        }
+        10u8 => {
+            if !take_res_tag(mut src)? { return .R2Meta(.Err(src.str()?)) }
+            match src.u8()? {
+                0u8 => .R2Meta(.Ok(.None)),
+                1u8 => .R2Meta(.Ok(.Some(take_r2_meta(mut src)?))),
+                _ => fail .BadTag,
+            }
+        }
+        11u8 => if take_res_tag(mut src)? { .R2Hash(.Ok(take_opt_str(mut src)?)) } else { .R2Hash(.Err(src.str()?)) },
+        12u8 => {
+            if !take_res_tag(mut src)? { return .R2List(.Err(src.str()?)) }
+            let n = src.u32()?.to_u64()
+            let objects = Vec.with_capacity<R2Meta>(cap_hint(n))
+            for _i in 0..n { objects.push(take_r2_meta(mut src)?) }
+            .R2List(.Ok(R2ListResult {
+                objects: move objects, truncated: src.bool()?,
+                cursor: src.str()?, delimited_prefixes: take_strs(mut src)?,
+            }))
+        }
+        _ => fail .BadTag,
+    }
+}
+
+/// Decodes an `Outcome` from a `BWW2` frame.
+pub fn decode_outcome(raw: [u8]) -> Outcome fails { web.WireError } {
+    let src = web.WireIn.new(raw)
+    take_frame_head(mut src, MSG_OUTCOME)?
+    let tag = src.u8()?
+    if tag >= 9u8 && tag <= 12u8 { return take_outcome_r2(mut src, tag)? }
+    match tag {
+        1u8 => if take_res_tag(mut src)? { .Body(.Ok(src.bytes()?)) } else { .Body(.Err(take_body_error(mut src)?)) },
+        2u8 => {
+            if !take_res_tag(mut src)? { return .FormData(.Err(take_body_error(mut src)?)) }
+            let fields = take_pairs(mut src)?
+            let n = src.u32()?.to_u64()
+            let files = Vec.with_capacity<FormFile>(cap_hint(n))
+            for _i in 0..n {
+                files.push(FormFile {
+                    field: src.str()?, name: src.str()?, content_type: src.str()?,
+                    size: src.u64()?, handle: src.u32()?,
+                })
+            }
+            .FormData(.Ok(FormDataResult { fields: move fields, files: move files }))
+        }
+        3u8 => {
+            let n = src.u32()?.to_u64()
+            let items = Vec.with_capacity<(str, Option<str>)>(cap_hint(n))
+            for _i in 0..n { items.push((src.str()?, take_opt_str(mut src)?)) }
+            .Env(move items)
+        }
+        4u8 => .Fetch(FetchReply {
+            status: src.u16()?, headers: take_headers(mut src)?, body: src.bytes()?, error: src.str()?,
+        }),
+        5u8 => .Now(src.i64()?),
+        6u8 => .Text(src.str()?),
+        7u8 => .D1(take_d1_result(mut src)?),
+        8u8 => {
+            let n = src.u32()?.to_u64()
+            let rs = Vec.with_capacity<D1Result>(cap_hint(n))
+            for _i in 0..n { rs.push(take_d1_result(mut src)?) }
+            .D1Batch(move rs)
+        }
+        13u8 => if take_res_tag(mut src)? { .Unit(.Ok(())) } else { .Unit(.Err(src.str()?)) },
+        14u8 => if take_res_tag(mut src)? { .TextResult(.Ok(src.str()?)) } else { .TextResult(.Err(src.str()?)) },
+        15u8 => if take_res_tag(mut src)? { .BoolResult(.Ok(src.bool()?)) } else { .BoolResult(.Err(src.str()?)) },
+        16u8 => if take_res_tag(mut src)? { .BytesResult(.Ok(src.bytes()?)) } else { .BytesResult(.Err(src.str()?)) },
+        _ => fail .BadTag,
+    }
+}

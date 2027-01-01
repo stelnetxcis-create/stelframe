@@ -1,0 +1,612 @@
+/// Typed RPC endpoint descriptors, JSON and `web.Wire` request/response codecs, `RpcError<E>`,
+/// and `Mutation<T, E>` (companion to `Query<T, E>`).
+/// Pure (`caps: []`), zero `unsafe`, zero FFI, and zero `fn` pointers in stored structs so
+/// `Mutation` stays `std.Storable` and `Wire` for `std.hot`. Adds zero bytes when unused.
+namespace web
+
+/// MIME type for binary `web.Wire` RPC payloads (8-byte schema fingerprint + encoded body).
+pub const WIRE_CONTENT_TYPE: str = "application/x-stelc-wire"
+
+/// Prefix for hex-encoded `web.Wire` domain errors on non-2xx HTTP responses.
+/// `Subs.response` decodes non-2xx bodies via lossy UTF-8 into `NetError.Status(u16, str)`,
+/// so encoding `4xx` domain errors as `"bww:" + hex(encode(err))` preserves real HTTP status
+/// codes without corrupting binary bytes; `2xx` responses carry raw `web.encode(out)`.
+pub const WIRE_ERROR_PREFIX: str = "bww:"
+
+/// Wire format used by an RPC `Endpoint`.
+@derive(Copy, Eq, Show)
+pub enum RpcCodec {
+    Json
+    Wire
+}
+
+/// Structured error returned by `decode_json` / `decode_wire`.
+@derive(Eq, Show, Wire)
+pub enum RpcError<E> {
+    /// Server-returned structured domain error (typically 400, 409, or 422).
+    Domain(u16, E)
+    /// HTTP 401.
+    Unauthorized(str)
+    /// HTTP 403.
+    Forbidden(str)
+    /// HTTP 404.
+    NotFound(str)
+    /// HTTP 409 when not decoded as `Domain`.
+    Conflict(str)
+    /// HTTP 429.
+    RateLimited(str)
+    /// HTTP 400, 413, 415, or 422 when not decoded as `Domain`.
+    BadRequest(u16, str)
+    /// HTTP 5xx.
+    Server(u16, str)
+    /// Transport failure (offline, timeout, aborted, decode, or other HTTP status).
+    Net(NetError)
+}
+
+/// True for authentication or authorization failures (401 or 403, including `Domain`).
+pub fn RpcError.is_auth<E>(e: RpcError<E>) -> bool {
+    match e {
+        .Unauthorized(_) | .Forbidden(_) => true,
+        .Domain(code, _) => code == 401u16 || code == 403u16,
+        _ => false,
+    }
+}
+
+/// True for transient errors (429, 502, 503, 504, offline, or timeout); retry only idempotent
+/// requests, or use an idempotency key, since `Offline`, `Timeout`, 502, and 504 can follow a
+/// committed write.
+pub fn RpcError.is_retryable<E>(e: RpcError<E>) -> bool {
+    match e {
+        .RateLimited(_) => true,
+        .Domain(code, _) => code == 429u16,
+        .Server(code, _) => code == 502u16 || code == 503u16 || code == 504u16,
+        .Net(.Offline) | .Net(.Timeout) => true,
+        _ => false,
+    }
+}
+
+/// Returns the HTTP status code when the error originated from an HTTP response.
+pub fn RpcError.status<E>(e: RpcError<E>) -> Option<u16> {
+    match e {
+        .Domain(code, _) => .Some(code),
+        .Unauthorized(_) => .Some(401u16),
+        .Forbidden(_) => .Some(403u16),
+        .NotFound(_) => .Some(404u16),
+        .Conflict(_) => .Some(409u16),
+        .RateLimited(_) => .Some(429u16),
+        .BadRequest(code, _) => .Some(code),
+        .Server(code, _) => .Some(code),
+        .Net(.Status(code, _)) => .Some(code),
+        .Net(_) => .None,
+    }
+}
+
+priv fn map_status_error<E>(code: u16, body: str) -> RpcError<E> {
+    if code == 401u16 { return .Unauthorized(body.clone()) }
+    if code == 403u16 { return .Forbidden(body.clone()) }
+    if code == 404u16 { return .NotFound(body.clone()) }
+    if code == 409u16 { return .Conflict(body.clone()) }
+    if code == 429u16 { return .RateLimited(body.clone()) }
+    if code == 400u16 || code == 413u16 || code == 415u16 || code == 422u16 {
+        return .BadRequest(code, body.clone())
+    }
+    if code >= 500u16 && code < 600u16 {
+        return .Server(code, body.clone())
+    }
+    .Net(.Status(code, body.clone()))
+}
+
+/// Per-call overrides for `Endpoint.request_*`.
+/// Header values are redacted in `Show` output.
+@derive(Eq)
+pub struct RpcOptions {
+    pub headers: Vec<(str, str)> = []
+    /// Overrides `Endpoint.timeout_ms` when non-zero.
+    pub timeout_ms: u32 = 0u32
+}
+
+impl std.Show for RpcOptions {
+    fn show(x: Self, mut s: str) {
+        s.push("RpcOptions { headers: ")
+        show_redacted_headers(x.headers, mut s)
+        s.push(", timeout_ms: ")
+        std.Show.show(x.timeout_ms, mut s)
+        s.push(" }")
+    }
+}
+
+/// Typed RPC endpoint descriptor with phantom `In`, `Out`, and `Err` contract types.
+/// Contains zero `fn` pointers so it can live in a shared `caps: []` contract package.
+@derive(Eq, Show)
+pub struct Endpoint<In, Out, Err = str> {
+    pub method: Method
+    pub path: str
+    pub codec: RpcCodec = .Json
+    pub timeout_ms: u32 = 0u32
+}
+
+pub fn Endpoint.get<Out, Err>(path: str) -> Endpoint<(), Out, Err> {
+    Endpoint { method: .Get, path: path.clone() }
+}
+
+pub fn Endpoint.post<In, Out, Err>(path: str) -> Endpoint<In, Out, Err> {
+    Endpoint { method: .Post, path: path.clone() }
+}
+
+pub fn Endpoint.put<In, Out, Err>(path: str) -> Endpoint<In, Out, Err> {
+    Endpoint { method: .Put, path: path.clone() }
+}
+
+pub fn Endpoint.patch<In, Out, Err>(path: str) -> Endpoint<In, Out, Err> {
+    Endpoint { method: .Patch, path: path.clone() }
+}
+
+pub fn Endpoint.delete<Out, Err>(path: str) -> Endpoint<(), Out, Err> {
+    Endpoint { method: .Delete, path: path.clone() }
+}
+
+/// Switches an endpoint descriptor to the binary `web.Wire` codec.
+pub fn Endpoint.wire<In, Out, Err>(move ep: Endpoint<In, Out, Err>) -> Endpoint<In, Out, Err> {
+    ep.codec = .Wire
+    ep
+}
+
+/// Sets the default per-request timeout in milliseconds (`0` disables it).
+pub fn Endpoint.with_timeout_ms<In, Out, Err>(
+    move ep: Endpoint<In, Out, Err>,
+    timeout_ms: u32,
+) -> Endpoint<In, Out, Err> {
+    ep.timeout_ms = timeout_ms
+    ep
+}
+
+priv fn effective_timeout(ep_ms: u32, opt_ms: u32) -> u32 {
+    if opt_ms > 0u32 { opt_ms } else { ep_ms }
+}
+
+priv fn has_header_ci(headers: [(str, str)], name: str) -> bool {
+    for i in 0..headers.len() {
+        if eq_ci(headers[i].0, name) { return true }
+    }
+    false
+}
+
+priv fn build_rpc_headers(default_ct: str, default_accept: str, extra: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    // Use exact `"Content-Type"` casing so `stelc-net.js` replaces `Body.Bytes`'s default
+    // `application/octet-stream` entry on its plain-object header map instead of duplicating it.
+    if !default_ct.is_empty() && !has_header_ci(extra, "content-type") {
+        out.push(("Content-Type", default_ct.clone()))
+    }
+    if !default_accept.is_empty() && !has_header_ci(extra, "accept") {
+        out.push(("Accept", default_accept.clone()))
+    }
+    for i in 0..extra.len() {
+        if eq_ci(extra[i].0, "content-type") {
+            out.push(("Content-Type", extra[i].1.clone()))
+        } else {
+            out.push((extra[i].0.clone(), extra[i].1.clone()))
+        }
+    }
+    out
+}
+
+priv fn accept_for(codec: RpcCodec) -> str {
+    match codec {
+        .Json => "application/json",
+        .Wire => WIRE_CONTENT_TYPE,
+    }
+}
+
+priv fn encode_query_url(path: str, pairs: [(str, str)]) -> str {
+    let hash = path.find("#") ?? path.len()
+    let base = path[0u64..hash]
+    if pairs.is_empty() { return base.clone() }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 32u64)
+    out.push_str(base)
+    out.push_byte(if base.contains("?") { '&' } else { '?' })
+    for i in 0..pairs.len() {
+        if i > 0u64 { out.push_byte('&') }
+        push_form_encoded(mut out, pairs[i].0)
+        out.push_byte('=')
+        push_form_encoded(mut out, pairs[i].1)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Builds a bodyless `Request` for `ep` (e.g. `GET`, `HEAD`, or `DELETE`).
+pub fn Endpoint.request_empty<In, Out, Err>(
+    ep: Endpoint<In, Out, Err>,
+    o: RpcOptions = RpcOptions {},
+) -> Request {
+    Request {
+        method: ep.method,
+        url: ep.path.clone(),
+        body: .None,
+        headers: build_rpc_headers("", accept_for(ep.codec), o.headers.view_of()),
+        timeout_ms: effective_timeout(ep.timeout_ms, o.timeout_ms),
+    }
+}
+
+/// Builds a bodyless `Request` appending form-urlencoded query `pairs` to `ep.path`,
+/// stripping any `#fragment` before checking for `?` and appending pairs.
+pub fn Endpoint.request_query<In, Out, Err>(
+    ep: Endpoint<In, Out, Err>,
+    pairs: [(str, str)],
+    o: RpcOptions = RpcOptions {},
+) -> Request {
+    Request {
+        method: ep.method,
+        url: encode_query_url(ep.path, pairs),
+        body: .None,
+        headers: build_rpc_headers("", accept_for(ep.codec), o.headers.view_of()),
+        timeout_ms: effective_timeout(ep.timeout_ms, o.timeout_ms),
+    }
+}
+
+/// Builds a JSON-encoded `Request` for `ep`.
+pub fn Endpoint.request_json<In: std.Json, Out, Err>(
+    ep: Endpoint<In, Out, Err>,
+    input: In,
+    o: RpcOptions = RpcOptions {},
+) -> Request {
+    Request {
+        method: ep.method,
+        url: ep.path.clone(),
+        body: .Json(std.json.encode(input)),
+        headers: build_rpc_headers("", "application/json", o.headers.view_of()),
+        timeout_ms: effective_timeout(ep.timeout_ms, o.timeout_ms),
+    }
+}
+
+/// Builds a binary `web.Wire` `Request` for `ep` with `Content-Type: application/x-stelc-wire`.
+pub fn Endpoint.request_wire<In: Wire, Out, Err>(
+    ep: Endpoint<In, Out, Err>,
+    input: In,
+    o: RpcOptions = RpcOptions {},
+) -> Request {
+    Request {
+        method: ep.method,
+        url: ep.path.clone(),
+        body: .Bytes(encode<In>(input)),
+        headers: build_rpc_headers(WIRE_CONTENT_TYPE, WIRE_CONTENT_TYPE, o.headers.view_of()),
+        timeout_ms: effective_timeout(ep.timeout_ms, o.timeout_ms),
+    }
+}
+
+/// Encodes a `web.Wire` domain error into the UTF-8-safe `"bww:<hex>"` body used on `4xx` replies.
+pub fn encode_wire_error<Err: Wire>(err: Err) -> str {
+    "${WIRE_ERROR_PREFIX}${hex_encode(encode<Err>(err))}"
+}
+
+@derive(std.Json)
+priv struct GuardEnvelope {
+    pub rpc: str
+}
+
+priv fn decode_json_status<Err: std.Json>(code: u16, body: str) -> RpcError<Err> {
+    if code >= 400u16 && code < 500u16 {
+        let is_guard = if try { std.json.decode<GuardEnvelope>(body)? } is .Ok(g) {
+            g.rpc == "guard"
+        } else {
+            false
+        }
+        if !is_guard {
+            if try { std.json.decode<Err>(body)? } is .Ok(e) {
+                return .Domain(code, move e)
+            }
+        }
+    }
+    map_status_error<Err>(code, body)
+}
+
+priv fn decode_wire_status<Err: Wire>(code: u16, body: str) -> RpcError<Err> {
+    if code >= 400u16 && code < 500u16 && body.starts_with(WIRE_ERROR_PREFIX) {
+        let hex = body[WIRE_ERROR_PREFIX.len()..body.len()]
+        if hex_decode(hex) is .Some(raw) {
+            if try { decode<Err>(raw)? } is .Ok(e) {
+                return .Domain(code, move e)
+            }
+        }
+    }
+    map_status_error<Err>(code, body)
+}
+
+priv fn decode_wire_ok_body<Out: Wire, Err>(body: [u8]) -> Result<Out, RpcError<Err>> {
+    let v = decode<Out>(body) catch {
+        WireError.SchemaMismatch { expected, got } =>
+            return .Err(.Net(.Decode("wire schema mismatch: expected ${expected}, got ${got}"))),
+        e => return .Err(.Net(.Decode("invalid wire payload: ${e}"))),
+    }
+    .Ok(move v)
+}
+
+/// Decodes a JSON RPC response, parsing `4xx` bodies as `RpcError.Domain(code, Err)` when valid
+/// and otherwise mapping HTTP status codes to `RpcError` variants. JSON objects carrying
+/// `"rpc":"guard"` (emitted by `web.http.rpc_error_response`) skip `Domain` decoding and fall
+/// straight through to standard status mapping.
+pub fn decode_json<Out: std.Json, Err: std.Json>(
+    res: Result<Response, NetError>,
+) -> Result<Out, RpcError<Err>> {
+    match res {
+        .Ok(resp) => {
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                match resp.json<Out>() {
+                    .Ok(v) => .Ok(move v),
+                    .Err(e) => .Err(.Net(move e)),
+                }
+            } else {
+                .Err(decode_json_status<Err>(resp.status, resp.text()))
+            }
+        },
+        .Err(.Status(code, body)) => .Err(decode_json_status<Err>(code, body)),
+        .Err(e) => .Err(.Net(e.clone())),
+    }
+}
+
+/// Decodes a JSON RPC response without attempting structured `Domain` error decoding.
+pub fn decode_json_ok<Out: std.Json>(
+    res: Result<Response, NetError>,
+) -> Result<Out, RpcError<str>> {
+    match res {
+        .Ok(resp) => {
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                match resp.json<Out>() {
+                    .Ok(v) => .Ok(move v),
+                    .Err(e) => .Err(.Net(move e)),
+                }
+            } else {
+                .Err(map_status_error<str>(resp.status, resp.text()))
+            }
+        },
+        .Err(.Status(code, body)) => .Err(map_status_error<str>(code, body)),
+        .Err(e) => .Err(.Net(e.clone())),
+    }
+}
+
+/// Decodes a binary `web.Wire` RPC response (`2xx` raw `web.encode(out)`; `4xx` `"bww:<hex>"`
+/// decoded as `RpcError.Domain(code, Err)` when valid, otherwise mapped by HTTP status).
+pub fn decode_wire<Out: Wire, Err: Wire>(
+    res: Result<Response, NetError>,
+) -> Result<Out, RpcError<Err>> {
+    match res {
+        .Ok(resp) => {
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                decode_wire_ok_body<Out, Err>(resp.body)
+            } else {
+                .Err(decode_wire_status<Err>(resp.status, resp.text()))
+            }
+        },
+        .Err(.Status(code, body)) => .Err(decode_wire_status<Err>(code, body)),
+        .Err(e) => .Err(.Net(e.clone())),
+    }
+}
+
+/// Decodes a binary `web.Wire` RPC response without attempting structured `Domain` error decoding.
+pub fn decode_wire_ok<Out: Wire>(
+    res: Result<Response, NetError>,
+) -> Result<Out, RpcError<str>> {
+    match res {
+        .Ok(resp) => {
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                decode_wire_ok_body<Out, str>(resp.body)
+            } else {
+                .Err(map_status_error<str>(resp.status, resp.text()))
+            }
+        },
+        .Err(.Status(code, body)) => .Err(map_status_error<str>(code, body)),
+        .Err(e) => .Err(.Net(e.clone())),
+    }
+}
+
+/// Decodes a JSON response using `ep`'s `Out` and `Err` contract types.
+pub fn Endpoint.decode_json<In, Out: std.Json, Err: std.Json>(
+    _ep: Endpoint<In, Out, Err>,
+    res: Result<Response, NetError>,
+) -> Result<Out, RpcError<Err>> {
+    decode_json<Out, Err>(res)
+}
+
+/// Decodes a JSON response using `ep`'s `Out` type without structured `Domain` error decoding.
+pub fn Endpoint.decode_json_ok<In, Out: std.Json, Err>(
+    _ep: Endpoint<In, Out, Err>,
+    res: Result<Response, NetError>,
+) -> Result<Out, RpcError<str>> {
+    decode_json_ok<Out>(res)
+}
+
+/// Decodes a binary `web.Wire` response using `ep`'s `Out` and `Err` contract types.
+pub fn Endpoint.decode_wire<In, Out: Wire, Err: Wire>(
+    _ep: Endpoint<In, Out, Err>,
+    res: Result<Response, NetError>,
+) -> Result<Out, RpcError<Err>> {
+    decode_wire<Out, Err>(res)
+}
+
+/// Decodes a binary `web.Wire` response using `ep`'s `Out` type without `Domain` error decoding.
+pub fn Endpoint.decode_wire_ok<In, Out: Wire, Err>(
+    _ep: Endpoint<In, Out, Err>,
+    res: Result<Response, NetError>,
+) -> Result<Out, RpcError<str>> {
+    decode_wire_ok<Out>(res)
+}
+
+/// Options for `Mutation.run`.
+@derive(Copy, Eq, Show)
+pub struct MutationOptions {
+    /// When `true` (default), `run` ignores a duplicate call while already in flight and returns
+    /// `.None`. When `false`, `run` aborts the in-flight request and starts the new one.
+    pub single_flight: bool = true
+}
+
+/// An HTTP reply tagged with the `RequestId` that produced it.
+/// Emitted by `Mutation.listen` and checked by `Mutation.receive` / `Mutation.receive_with` / `Mutation.receive_json`
+/// so stale replies from replaced or cancelled mutations are ignored.
+@derive(Eq, Show)
+pub struct Mutation.Reply {
+    pub id: RequestId
+    pub result: Result<Response, NetError>
+}
+
+pub fn Mutation.Reply.new(id: RequestId, move result: Result<Response, NetError>) -> Mutation.Reply {
+    Mutation.Reply { id, result: move result }
+}
+
+/// Single-slot typed async mutation (companion to `Query<T, E>`).
+/// Supports single-flight dedup (default) or abort-and-replace, stale-reply rejection,
+/// `cancel`, `reset`, and `Mutation.listen`. Pure, `std.Storable`, and `Wire`.
+@derive(Copy, Eq, Show, Wire)
+pub struct Mutation<T, E = NetError> {
+    priv state: Remote<T, E>
+    priv active: Option<RequestId>
+    priv seq: u64
+}
+
+impl<T, E> Default for Mutation<T, E> {
+    fn default() -> Self { Mutation.idle<T, E>() }
+}
+
+pub fn Mutation.idle<T, E>() -> Mutation<T, E> {
+    Mutation { state: Remote.idle<T, E>(), active: .None, seq: 0u64 }
+}
+
+/// Starts `req` as the active mutation.
+/// Returns `.None` when `single_flight` is `true` and a mutation is already in flight;
+/// otherwise returns `.Some(id)` (aborting any previous in-flight request when `single_flight`
+/// is `false`).
+pub fn Mutation.run<T: Storable, E: Storable, M>(
+    mut m: Mutation<T, E>,
+    mut c: Cmds<M>,
+    move req: Request,
+    o: MutationOptions = MutationOptions {},
+) -> Option<RequestId> {
+    if m.active is .Some(old) {
+        if o.single_flight { return .None }
+        c.abort(old)
+    }
+    let id = c.fetch(move req)
+    m.active = .Some(id)
+    m.seq = m.seq.wrapping_add(1u64)
+    m.state.begin()
+    .Some(id)
+}
+
+/// Aborts the active request (if any) and clears `waiting`, keeping the last value or error.
+pub fn Mutation.cancel<T: Storable, E: Storable, M>(mut m: Mutation<T, E>, mut c: Cmds<M>) {
+    if m.active is .Some(id) {
+        c.abort(id)
+        m.active = .None
+    }
+    m.state.stop()
+}
+
+/// Aborts the active request (if any) and resets state back to idle (`Initial { waiting: false }`).
+pub fn Mutation.reset<T, E, M>(mut m: Mutation<T, E>, mut c: Cmds<M>) {
+    if m.active is .Some(id) {
+        c.abort(id)
+        m.active = .None
+    }
+    m.state = Remote.idle<T, E>()
+}
+
+/// Subscribes to the active mutation's HTTP reply, taking precedence over any catch-all
+/// `Subs.responses` regardless of call order. Also marks the app as needing the net runtime
+/// during SSR so `data-bw-feat="net"` is emitted before `on_mount` runs.
+pub fn Mutation.listen<T, E, M>(m: Mutation<T, E>, mut sub: Subs<M>, f: (move Mutation.Reply) -> M) {
+    if !sub.core.is_route {
+        sub.core.wants_net = true
+        return
+    }
+    if m.active is .Some(id) {
+        if sub.core.target is .Fetch { id: got } && got == id {
+            sub.core.fetch_claimed = true
+            let res = decode_fetch_payload(sub.core.payload)
+            sub.routed.push(f(Mutation.Reply { id, result: move res }))
+        }
+    }
+}
+
+/// Applies `reply` when its `RequestId` matches the active mutation using `decode`.
+/// Returns `.None` if stale or unmatched, `.Some(true)` on `Ok`, and `.Some(false)` on `Err`.
+pub fn Mutation.receive_with<T: Storable, E: Storable>(
+    mut m: Mutation<T, E>,
+    move reply: Mutation.Reply,
+    decode: (move Result<Response, NetError>) -> Result<T, E>,
+) -> Option<bool> {
+    let Mutation.Reply { id, result } = reply
+    if m.active != .Some(id) { return .None }
+    m.active = .None
+    match decode(move result) {
+        .Ok(v) => {
+            m.state.succeed(move v)
+            .Some(true)
+        },
+        .Err(e) => {
+            m.state.fail(move e)
+            .Some(false)
+        },
+    }
+}
+
+/// Applies `reply` when its `RequestId` matches the active mutation, decoding a JSON
+/// response with `ep`'s `Out` and `Err` contract types.
+/// Returns `true` when `reply` matched and decoded to `.Ok`, and `false` when stale,
+/// unmatched, or `.Err` (inspect `Mutation.error` / `Mutation.is_failed` for failures).
+pub fn Mutation.receive<In, T: std.Json + Storable, E: std.Json + Storable>(
+    mut m: Mutation<T, RpcError<E>>,
+    ep: Endpoint<In, T, E>,
+    move reply: Mutation.Reply,
+) -> bool {
+    m.receive_with(move reply, { move r => ep.decode_json(r) }) == .Some(true)
+}
+
+/// Applies `reply` when its `RequestId` matches the active mutation, decoding JSON into `T`.
+/// Returns `.None` if stale or unmatched, `.Some(true)` on `Ok`, and `.Some(false)` on `Err`.
+pub fn Mutation.receive_json<T: std.Json + Storable>(
+    mut m: Mutation<T, NetError>,
+    move reply: Mutation.Reply,
+) -> Option<bool> {
+    m.receive_with(move reply) { move res =>
+        match move res {
+            .Ok(resp) => resp.json<T>(),
+            .Err(e) => .Err(move e),
+        }
+    }
+}
+
+pub fn Mutation.state<T, E>(m: Mutation<T, E>) -> view Remote<T, E> from { m } {
+    m.state
+}
+
+pub fn Mutation.value<T, E>(m: Mutation<T, E>) -> Option<view T> from { m } {
+    m.state.value()
+}
+
+pub fn Mutation.error<T, E>(m: Mutation<T, E>) -> Option<view E> from { m } {
+    m.state.error()
+}
+
+pub fn Mutation.is_idle<T, E>(m: Mutation<T, E>) -> bool {
+    m.state is .Initial { waiting: false }
+}
+
+pub fn Mutation.is_running<T, E>(m: Mutation<T, E>) -> bool {
+    m.state.is_waiting()
+}
+
+pub fn Mutation.is_ready<T, E>(m: Mutation<T, E>) -> bool {
+    m.state is .Ready { waiting: false, .. }
+}
+
+pub fn Mutation.is_failed<T, E>(m: Mutation<T, E>) -> bool {
+    m.state is .Failed { waiting: false, .. }
+}
+
+pub fn Mutation.active_request<T, E>(m: Mutation<T, E>) -> Option<RequestId> {
+    m.active
+}
+
+/// Monotonic count of mutations started on this slot (wrapping on `u64` overflow).
+pub fn Mutation.seq<T, E>(m: Mutation<T, E>) -> u64 {
+    m.seq
+}

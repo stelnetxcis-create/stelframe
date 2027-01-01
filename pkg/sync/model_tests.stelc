@@ -1,0 +1,455 @@
+/// `OverlayModel`, `PrivacyModel`, and `pkg/verify` safety/liveness/conformance/mutation tests.
+namespace sync
+
+// ============================================================================
+// 4. Overlay & Create/Privacy mini-models (for M5, M7, M9 + exhaustive proofs)
+// ============================================================================
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv struct OState {
+    priv base: u8,
+    priv next_id: u8,
+    priv alive: u8,
+    priv acked: u8,
+    priv folded: u8,
+    priv created_val: u8,
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv enum OAct {
+    PushRename,
+    Confirm { id: u8 },
+    Reject { id: u8 },
+    CreateRow { val: u8 },
+}
+
+@derive(Copy, Eq, std.Show)
+priv struct OverlayModel {
+    priv bug_fold_ooo: bool = false,
+    priv bug_create_overwrite: bool = false,
+}
+
+impl verify.Model<OState, OAct> for OverlayModel {
+    fn init(_m: Self, mut out: Vec<OState>) {
+        out.push(OState { base: 0u8, next_id: 1u8, alive: 0u8, acked: 0u8, folded: 0u8, created_val: 0u8 })
+    }
+    fn actions(_m: Self, s: OState, mut out: Vec<OAct>) {
+        if s.next_id <= 3u8 {
+            out.push(.PushRename)
+        }
+        for id in 1u8..s.next_id {
+            let b: u8 = bit_u8(id)
+            if (s.alive & b) != 0u8 && (s.folded & b) == 0u8 {
+                if (s.acked & b) == 0u8 {
+                    out.push(.Confirm { id })
+                    out.push(.Reject { id })
+                }
+            }
+        }
+        if s.created_val == 0u8 {
+            out.push(.CreateRow { val: 1u8 })
+        } else if s.created_val == 1u8 {
+            out.push(.CreateRow { val: 2u8 })
+        }
+    }
+    fn step(m: Self, s0: OState, a: OAct) -> Option<OState> {
+        let s: OState = s0
+        match a {
+            .PushRename => {
+                let id: u8 = s.next_id
+                s.next_id += 1u8
+                s.alive = s.alive | bit_u8(id)
+                .Some(s)
+            },
+            .Confirm { id } => {
+                let b: u8 = bit_u8(id)
+                s.acked = s.acked | b
+                if m.bug_fold_ooo {
+                    // BUG (M5): fold immediately out of order!
+                    s.base = id
+                    s.folded = s.folded | b
+                } else {
+                    for j in 1u8..s.next_id {
+                        let bj: u8 = bit_u8(j)
+                        if (s.alive & bj) == 0u8 || (s.folded & bj) != 0u8 { continue }
+                        if (s.acked & bj) != 0u8 {
+                            s.base = j
+                            s.folded = s.folded | bj
+                        } else {
+                            break
+                        }
+                    }
+                }
+                .Some(s)
+            },
+            .Reject { id } => {
+                let b: u8 = bit_u8(id)
+                s.alive = s.alive & (255u8 ^ b)
+                if !m.bug_fold_ooo {
+                    for j in 1u8..s.next_id {
+                        let bj: u8 = bit_u8(j)
+                        if (s.alive & bj) == 0u8 || (s.folded & bj) != 0u8 { continue }
+                        if (s.acked & bj) != 0u8 {
+                            s.base = j
+                            s.folded = s.folded | bj
+                        } else {
+                            break
+                        }
+                    }
+                }
+                .Some(s)
+            },
+            .CreateRow { val } => {
+                if s.created_val == 0u8 || m.bug_create_overwrite {
+                    s.created_val = val
+                }
+                .Some(s)
+            },
+        }
+    }
+    fn check(_m: Self, s: OState, mut broken: Vec<verify.FailureId>) {
+        // Expected base = last op in contiguous acked prefix of alive ops.
+        let want: u8 = 0u8
+        for j in 1u8..s.next_id {
+            let bj: u8 = bit_u8(j)
+            if (s.alive & bj) == 0u8 { continue }
+            if (s.acked & bj) != 0u8 {
+                want = j
+            } else {
+                break
+            }
+        }
+        if s.base != want {
+            broken.push(verify.FailureId.invariant("overlay", .Custom("overlay_prefix_order")))
+        }
+        if s.created_val == 2u8 {
+            broken.push(verify.FailureId.invariant("overlay", .Custom("create_insert_only")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv struct PState {
+    priv srv_seq: u8,
+    priv srv_pub: u8,
+    priv srv_priv_a: u8,
+    priv srv_tail_from: u8,
+    priv b_seq: u8,
+    priv b_pub: u8,
+    priv b_saw_priv_a: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv enum PAct {
+    APushPublic,
+    APushPrivate,
+    Truncate,
+    BPull,
+}
+
+@derive(Copy, Eq, std.Show)
+priv struct PrivacyModel {
+    priv bug_leak_changes: bool = false,
+}
+
+impl verify.Model<PState, PAct> for PrivacyModel {
+    fn init(_m: Self, mut out: Vec<PState>) {
+        out.push(PState {
+            srv_seq: 0u8, srv_pub: 0u8, srv_priv_a: 0u8, srv_tail_from: 0u8,
+            b_seq: 0u8, b_pub: 0u8, b_saw_priv_a: false,
+        })
+    }
+    fn actions(_m: Self, s: PState, mut out: Vec<PAct>) {
+        if s.srv_seq < 3u8 {
+            out.push(.APushPublic)
+            out.push(.APushPrivate)
+        }
+        if s.srv_tail_from < s.srv_seq {
+            out.push(.Truncate)
+        }
+        if s.b_seq < s.srv_seq {
+            out.push(.BPull)
+        }
+    }
+    fn step(m: Self, s0: PState, a: PAct) -> Option<PState> {
+        let s: PState = s0
+        match a {
+            .APushPublic => {
+                s.srv_seq += 1u8
+                s.srv_pub = s.srv_seq
+                .Some(s)
+            },
+            .APushPrivate => {
+                s.srv_seq += 1u8
+                s.srv_priv_a = s.srv_seq
+                .Some(s)
+            },
+            .Truncate => {
+                s.srv_tail_from = s.srv_seq
+                .Some(s)
+            },
+            .BPull => {
+                let is_snap: bool = s.b_seq < s.srv_tail_from
+                if !is_snap && m.bug_leak_changes && s.srv_priv_a > s.b_seq {
+                    s.b_saw_priv_a = true
+                }
+                s.b_pub = s.srv_pub
+                s.b_seq = s.srv_seq
+                .Some(s)
+            },
+        }
+    }
+    fn check(_m: Self, s: PState, mut broken: Vec<verify.FailureId>) {
+        if s.b_saw_priv_a {
+            broken.push(verify.FailureId.invariant("privacy", .Custom("no_private_leak")))
+        }
+        if s.b_seq == s.srv_seq && s.b_pub != s.srv_pub {
+            broken.push(verify.FailureId.invariant("privacy", .Custom("public_converged")))
+        }
+    }
+}
+
+// ============================================================================
+// 5. Helpers & Tests
+// ============================================================================
+
+priv fn fmt_stats<A>(label: str, p: verify.Proof<A>) -> str {
+    match p {
+        .Proved { stats: .Graph { states, edges, depth, folded, sccs, fair } } =>
+            "${label}: PROVED states=${states} edges=${edges} depth=${depth} folded=${folded} sccs=${sccs} fair=${fair}",
+        .Bounded { states, edges, depth, .. } =>
+            "${label}: BOUNDED states=${states} edges=${edges} depth=${depth}",
+        .Violated { id, detail, .. } =>
+            "${label}: VIOLATED ${id.text()} (${detail})",
+        .Unknown { detail, .. } =>
+            "${label}: UNKNOWN (${detail})",
+        _ => "${label}: OTHER",
+    }
+}
+
+@timeout(ms: 120000)
+test "model: exhaustive safety (exact + symmetry-folded) and liveness with dead SSE" {
+    provide { std.sys.Host } {
+        // A. Symmetric 2-client, 1 op each, 1 fault (429/401/truncate/HMR/dup), folded vs exact.
+        let sym_m: SyncModel = SyncModel {
+            max_ops_0: 1u8,
+            max_ops_1: 1u8,
+            max_faults: 1u8,
+            allow_bad: false,
+            allow_401: true,
+            allow_429: true,
+            allow_truncate: true,
+            allow_hmr: true,
+            allow_dup: true,
+            sse_alive: true,
+            allow_fallback: false,
+        }
+        let sp_sym = verify.spec<SyncModel, MState, MAct>(sym_m)
+        let folded = sp_sym.fold().try_explore(.{ name: "sync_2c_sym_folded", max_states: .Some(100_000u64) })
+        std.sys.Stdio.eprintln(fmt_stats("sync_2c_sym_folded", folded.verdict))
+        folded.verdict.assert_proved()
+
+        // B. Exact (unfolded) 2-client, 1 op each, SSE PERMANENTLY DEAD -> safety + liveness!
+        let dead_m: SyncModel = SyncModel {
+            max_ops_0: 1u8,
+            max_ops_1: 1u8,
+            max_faults: 1u8,
+            allow_bad: true,
+            allow_401: true,
+            allow_429: true,
+            allow_pull_500: true,
+            allow_truncate: true,
+            allow_hmr: true,
+            sse_alive: false,
+            allow_fallback: true,
+        }
+        let sp_dead = verify.spec<SyncModel, MState, MAct>(dead_m)
+        let ex_dead = sp_dead.try_explore(.{ name: "sync_2c_dead_sse", max_states: .Some(250_000u64) })
+        std.sys.Stdio.eprintln(fmt_stats("sync_2c_dead_sse_safety", ex_dead.verdict))
+        ex_dead.verdict.assert_proved()
+
+        let live_dead = sp_dead.try_liveness(ex_dead.space, .{ name: "sync_2c_dead_sse_live" })
+        std.sys.Stdio.eprintln(fmt_stats("sync_2c_dead_sse_liveness", live_dead))
+        live_dead.assert_proved()
+
+        // C. 2-client, 2 ops on c0 + 2 ops on c1 (4 total ops, multi-op batching + ordering + truncation + 429)!
+        let big_m: SyncModel = SyncModel {
+            max_ops_0: 2u8,
+            max_ops_1: 2u8,
+            max_faults: 0u8,
+            allow_bad: false,
+            sse_alive: true,
+            allow_fallback: false,
+        }
+        let sp_big = verify.spec<SyncModel, MState, MAct>(big_m)
+        let ex_big = sp_big.try_explore(.{ name: "sync_2c_2op", max_states: .Some(500_000u64) })
+        std.sys.Stdio.eprintln(fmt_stats("sync_2c_2op_safety", ex_big.verdict))
+        ex_big.verdict.assert_proved()
+
+        // D. 2-client (1 op each, up to 2 epochs via reset) with ALL faults + SSE + fallback.
+        let fault_m: SyncModel = SyncModel {
+            max_ops_0: 1u8,
+            max_ops_1: 1u8,
+            max_faults: 1u8,
+            allow_bad: true,
+            allow_401: true,
+            allow_429: true,
+            allow_pull_500: true,
+            allow_schema: true,
+            allow_truncate: true,
+            allow_hmr: true,
+            allow_reset: true,
+            allow_dup: true,
+            sse_alive: true,
+            allow_fallback: true,
+        }
+        let sp_fault = verify.spec<SyncModel, MState, MAct>(fault_m)
+        let ex_fault = sp_fault.try_explore(.{ name: "sync_2c_all_faults", max_states: .Some(2_000_000u64) })
+        std.sys.Stdio.eprintln(fmt_stats("sync_2c_all_faults", ex_fault.verdict))
+        ex_fault.verdict.assert_proved()
+
+        // E. Overlay & Privacy exhaustive proofs.
+        let ex_ov = verify.spec<OverlayModel, OState, OAct>(OverlayModel {})
+            .try_explore(.{ name: "overlay_3op" })
+        std.sys.Stdio.eprintln(fmt_stats("overlay_3op", ex_ov.verdict))
+        ex_ov.verdict.assert_proved()
+
+        let ex_pr = verify.spec<PrivacyModel, PState, PAct>(PrivacyModel {})
+            .try_explore(.{ name: "privacy_2u" })
+        std.sys.Stdio.eprintln(fmt_stats("privacy_2u", ex_pr.verdict))
+        ex_pr.verdict.assert_proved()
+    }
+}
+
+@timeout(ms: 120000)
+test "model: conformance against real Room + Overlay + ServerCore" {
+    provide { std.sys.Host } {
+        // 1. 2-client interleaving + SSE poke + fallback + reject + truncate + 401/429/500 + HMR + dup.
+        let cm: SyncModel = SyncModel {
+            max_ops_0: 1u8,
+            max_ops_1: 1u8,
+            max_faults: 1u8,
+            allow_bad: true,
+            allow_401: true,
+            allow_429: true,
+            allow_pull_500: true,
+            allow_truncate: true,
+            allow_hmr: true,
+            allow_dup: true,
+            sse_alive: false,
+            allow_fallback: true,
+        }
+        let sp = verify.spec<SyncModel, MState, MAct>(cm)
+        let ex = sp.try_explore(.{ name: "sync_conform_2c_space", max_states: .Some(250_000u64) })
+        std.sys.Stdio.eprintln(fmt_stats("sync_conform_2c_space", ex.verdict))
+        ex.verdict.assert_proved()
+
+        let sut: RealSyncSut = real_sync_sut_new(1u8)
+        let cp = sp.try_conform(ex.space, mut sut, .{ name: "sync_conform_2c" })
+        std.sys.Stdio.eprintln(fmt_stats("sync_conform_2c", cp))
+        cp.assert_proved()
+
+        // 2. Multi-op batching (2 ops) + SSE poke + schema mismatch + reset + reject + all faults.
+        let bm: SyncModel = SyncModel {
+            max_ops_0: 2u8,
+            max_ops_1: 0u8,
+            max_faults: 1u8,
+            allow_bad: true,
+            allow_401: true,
+            allow_429: true,
+            allow_pull_500: true,
+            allow_schema: true,
+            allow_truncate: true,
+            allow_hmr: true,
+            allow_reset: true,
+            allow_dup: true,
+            sse_alive: true,
+            allow_fallback: true,
+        }
+        let spb = verify.spec<SyncModel, MState, MAct>(bm)
+        let exb = spb.try_explore(.{ name: "sync_conform_batch_space", max_states: .Some(250_000u64) })
+        std.sys.Stdio.eprintln(fmt_stats("sync_conform_batch_space", exb.verdict))
+        exb.verdict.assert_proved()
+
+        let sutb: RealSyncSut = real_sync_sut_new(1u8)
+        let cpb = spb.try_conform(exb.space, mut sutb, .{ name: "sync_conform_batch" })
+        std.sys.Stdio.eprintln(fmt_stats("sync_conform_batch", cpb))
+        cpb.assert_proved()
+    }
+}
+
+test "model: verify.breaks kills all 10 planted mutants" {
+    // M1: Snapshot omits `through`.
+    let p1 = verify.spec<SyncModel, MState, MAct>(SyncModel {
+        max_ops_0: 1u8, max_ops_1: 0u8, max_faults: 1u8,
+        allow_truncate: true, mutant: .SnapshotOmitsThrough,
+    }).try_explore(.{ name: "m1" }).verdict
+
+    // M2: Drop head op on 401/429.
+    let p2 = verify.spec<SyncModel, MState, MAct>(SyncModel {
+        max_ops_0: 1u8, max_ops_1: 0u8, max_faults: 1u8,
+        allow_401: true, allow_429: true, mutant: .DropHeadOnError,
+    }).try_explore(.{ name: "m2" }).verdict
+
+    // M3: Apply Push 200 directly to `base` before `Pull`.
+    let p3 = verify.spec<SyncModel, MState, MAct>(SyncModel {
+        max_ops_0: 1u8, max_ops_1: 1u8, mutant: .ApplyPushToBase,
+    }).try_explore(.{ name: "m3" }).verdict
+
+    // M4: Reuse ClientId on `reset`.
+    let p4 = verify.spec<SyncModel, MState, MAct>(SyncModel {
+        max_ops_0: 1u8, max_ops_1: 0u8, max_faults: 1u8,
+        allow_reset: true, mutant: .ReuseClientIdOnReset,
+    }).try_explore(.{ name: "m4" }).verdict
+
+    // M5: Overlay folds out-of-order confirm B before A.
+    let p5 = verify.spec<OverlayModel, OState, OAct>(OverlayModel { bug_fold_ooo: true })
+        .try_explore(.{ name: "m5" }).verdict
+
+    // M6: No fallback pull when SSE is permanently dead (liveness violation!).
+    let sp6 = verify.spec<SyncModel, MState, MAct>(SyncModel {
+        max_ops_0: 1u8, max_ops_1: 0u8,
+        sse_alive: false, allow_fallback: true, mutant: .NoFallbackPull,
+    })
+    let ex6 = sp6.try_explore(.{ name: "m6_space" })
+    ex6.verdict.assert_proved()
+    let p6 = sp6.try_liveness(ex6.space, .{ name: "m6_live" })
+
+    // M7: Create overwrites existing row.
+    let p7 = verify.spec<OverlayModel, OState, OAct>(OverlayModel { bug_create_overwrite: true })
+        .try_explore(.{ name: "m7" }).verdict
+
+    // M8: Ignore SchemaMismatch instead of pausing.
+    let p8 = verify.spec<SyncModel, MState, MAct>(SyncModel {
+        max_ops_0: 1u8, max_ops_1: 0u8, max_faults: 1u8,
+        allow_schema: true, mutant: .IgnoreSchemaMismatch,
+    }).try_explore(.{ name: "m8" }).verdict
+
+    // M9: Server leaks user A's private event to user B in Changes.
+    let p9 = verify.spec<PrivacyModel, PState, PAct>(PrivacyModel { bug_leak_changes: true })
+        .try_explore(.{ name: "m9" }).verdict
+
+    // M10: Drop accepted op on Push 200 before Pull (flicker).
+    let p10 = verify.spec<SyncModel, MState, MAct>(SyncModel {
+        max_ops_0: 1u8, max_ops_1: 0u8, mutant: .DropAcceptedOnPush,
+    }).try_explore(.{ name: "m10" }).verdict
+
+    let verdicts: Vec<verify.BreakVerdict> = [
+        verify.breaks("m1_snapshot_omits_through", p1, .{ kind: .Some(.Custom("snapshot_through_missing")) }),
+        verify.breaks("m2_drop_head_on_401_429", p2, .{ kind: .Some(.Custom("no_lost_edit")) }),
+        verify.breaks("m3_apply_push_200_to_base", p3, .{ kind: .Some(.Custom("base_matches_server_prefix")) }),
+        verify.breaks("m4_reuse_client_id_on_reset", p4, .{ kind: .Some(.Custom("no_dropped_post_reset_op")) }),
+        verify.breaks("m5_overlay_fold_ooo_confirm", p5, .{ kind: .Some(.Custom("overlay_prefix_order")) }),
+        verify.breaks("m6_no_fallback_pull_dead_sse", p6, .{ kind: .Some(.Liveness) }),
+        verify.breaks("m7_create_overwrites_existing", p7, .{ kind: .Some(.Custom("create_insert_only")) }),
+        verify.breaks("m8_ignore_schema_mismatch", p8, .{ kind: .Some(.Custom("schema_mismatch_pauses")) }),
+        verify.breaks("m9_leak_private_event", p9, .{ kind: .Some(.Custom("no_private_leak")) }),
+        verify.breaks("m10_drop_accepted_on_push_flicker", p10, .{ kind: .Some(.Custom("no_flicker")) }),
+    ]
+    provide { std.sys.Host } {
+        for i in 0u64..verdicts.len() {
+            std.sys.Stdio.eprintln(verdicts[i].render())
+        }
+    }
+    verify.assert_all_break(verdicts)
+}

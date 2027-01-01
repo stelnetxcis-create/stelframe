@@ -1,0 +1,112 @@
+/// `Keyed<K, V>` — small insertion-ordered collection keyed by `K`.
+/// Preserves order on `upsert` (in-place update) and `remove`, and supports bounded
+/// caches via `evict_oldest`. Pure, `std.Storable`, and `Wire`.
+namespace web
+
+@derive(Copy, Eq, Show, Wire)
+pub struct Keyed.Entry<K, V> {
+    pub key: K
+    pub value: V
+}
+
+@derive(Eq, Show, Wire)
+pub struct Keyed<K, V> {
+    priv entries: Vec<Keyed.Entry<K, V>>
+}
+
+impl<K, V> Default for Keyed<K, V> {
+    fn default() -> Self { Keyed { entries: [] } }
+}
+
+pub fn Keyed.new<K, V>() -> Keyed<K, V> {
+    Keyed { entries: [] }
+}
+
+pub fn Keyed.len<K, V>(m: Keyed<K, V>) -> u64 { m.entries.len() }
+pub fn Keyed.is_empty<K, V>(m: Keyed<K, V>) -> bool { m.entries.is_empty() }
+
+pub fn Keyed.contains<K: Eq, V>(m: Keyed<K, V>, key: K) -> bool {
+    for i in 0..m.entries.len() {
+        if m.entries[i].key == key { return true }
+    }
+    false
+}
+
+/// Borrows the value for `key`, or `.None` if absent.
+pub fn Keyed.get<K: Eq, V>(m: Keyed<K, V>, key: K) -> Option<view V> from { m } {
+    for i in 0..m.entries.len() {
+        if m.entries[i].key == key { return .Some(m.entries[i].value) }
+    }
+    .None
+}
+
+/// Returns a cloned value for `key`, or `.None` if absent.
+pub fn Keyed.get_cloned<K: Eq, V: std.Clone>(m: Keyed<K, V>, key: K) -> Option<V> {
+    for i in 0..m.entries.len() {
+        if m.entries[i].key == key { return .Some(m.entries[i].value.clone()) }
+    }
+    .None
+}
+
+/// Replaces the value in place if `key` exists (keeping its position), otherwise appends.
+pub fn Keyed.upsert<K: Eq, V>(mut m: Keyed<K, V>, move key: K, move value: V) {
+    for i in 0..m.entries.len() {
+        if m.entries[i].key == key {
+            m.entries[i].value = move value
+            return
+        }
+    }
+    m.entries.push(Keyed.Entry { key: move key, value: move value })
+}
+
+/// Mutates the value for `key` in place; returns `true` if found.
+pub fn Keyed.edit<K: Eq, V>(mut m: Keyed<K, V>, key: K, f: (mut V) -> ()) -> bool {
+    for i in 0..m.entries.len() {
+        if m.entries[i].key == key {
+            f(mut m.entries[i].value)
+            return true
+        }
+    }
+    false
+}
+
+/// Removes `key` while preserving the order of remaining entries.
+pub fn Keyed.remove<K: Eq, V>(mut m: Keyed<K, V>, key: K) -> Option<V> {
+    for i in 0..m.entries.len() {
+        if m.entries[i].key == key {
+            let entry = m.entries.remove(i) catch { NotFound => return .None }
+            return .Some(move entry.value)
+        }
+    }
+    .None
+}
+
+/// Keeps only entries for which `keep(key, value)` returns `true`, preserving order.
+pub fn Keyed.retain<K, V>(mut m: Keyed<K, V>, keep: (K, V) -> bool) {
+    m.entries.retain({ e => keep(e.key, e.value) })
+}
+
+pub fn Keyed.clear<K, V>(mut m: Keyed<K, V>) {
+    m.entries.clear()
+}
+
+/// Drops the oldest (front) entries until `len() <= max`, preserving the order of survivors.
+pub fn Keyed.evict_oldest<K: Storable, V: Storable>(mut m: Keyed<K, V>, max: u64) {
+    let n = m.entries.len()
+    if n <= max { return }
+    if max == 0u64 {
+        m.entries.clear()
+        return
+    }
+    let drop_n = n - max
+    let old = std.mem.replace(mut m.entries, Vec.with_capacity<Keyed.Entry<K, V>>(max))
+    let idx: u64 = 0u64
+    for e in move old {
+        if idx >= drop_n { m.entries.push(move e) }
+        idx += 1u64
+    }
+}
+
+pub fn Keyed.as_slice<K, V>(m: Keyed<K, V>) -> [Keyed.Entry<K, V>] {
+    m.entries.view_of()
+}

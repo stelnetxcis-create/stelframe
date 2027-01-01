@@ -1,0 +1,800 @@
+/// Unit tests for the minimal `stelframe` v4 core.
+namespace web
+
+// Proves reusable widget authors write plain `<M>` with NO `Storable` bound.
+priv fn badge<M>(mut v: View<M>, label: str) {
+    v.span(class: "badge") { v =>
+        v.text(label)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum CMsg {
+    Inc
+    Dec
+    SetNote(i64)
+}
+
+@derive(Eq, Show, Default)
+priv struct CState {
+    pub count: i64 = 0i64
+    pub label: str = "init"
+}
+
+impl Wire for CState {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "test.CState:v1:count,label") }
+    fn put(x: Self, mut out: WireOut) {
+        out.i64(x.count)
+        out.str(x.label)
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        CState { count: src.i64()?, label: src.str()? }
+    }
+}
+
+@derive(Eq, Show, Default)
+priv struct CStateV2 {
+    pub count: i64 = 0i64
+    pub label: str = "v2"
+    pub extra: u32 = 99u32
+}
+
+impl Wire for CStateV2 {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "test.CState:v2:count,label,extra") }
+    fn put(x: Self, mut out: WireOut) {
+        out.i64(x.count)
+        out.str(x.label)
+        out.u32(x.extra)
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        CStateV2 { count: src.i64()?, label: src.str()?, extra: src.u32()? }
+    }
+}
+
+priv fn c_on(mut s: CState, move m: CMsg, mut _c: Cmds<CMsg>) {
+    match m {
+        .Inc => s.count += 1i64,
+        .Dec => s.count -= 1i64,
+        .SetNote(n) => s.count = n,
+    }
+}
+
+priv fn c_draw(s: CState, mut v: View<CMsg>) {
+    v.div(class: "box") { v =>
+        badge(mut v, s.label)
+        let loc: Local<str> = v.local("draft", "hello")
+        v.span(class: "draft") { v => v.text(loc.value) }
+        v.button("dec", "-", .Dec)
+        v.span(class: "val") { v => v.text("${s.count}") }
+        v.button("inc", "+", .Inc)
+        let sp = v.spring("x", if s.count > 0i64 { 100.0 } else { 0.0 }, token: motion.GLIDE)
+        v.span(class: "ind") { v => v.bind(.X(.Px), sp) }
+    }
+}
+
+priv fn c_draw_v2(s: CStateV2, mut v: View<CMsg>) {
+    v.div(class: "box") { v =>
+        v.span(class: "val") { v => v.text("${s.count}:${s.extra}") }
+    }
+}
+
+priv fn c_on_v2(mut s: CStateV2, move m: CMsg, mut _c: Cmds<CMsg>) {
+    match m {
+        .Inc => s.count += 1i64,
+        .Dec => s.count -= 1i64,
+        .SetNote(n) => s.count = n,
+    }
+}
+
+priv fn c_migrate(old_ver: u32, move bytes: Vec<u8>) -> Option<CStateV2> {
+    if old_ver != 1u32 { return .None }
+    let old_res: Result<CState, WireError> = try { decode_raw<CState>(bytes)? }
+    let .Ok(old) = old_res else { return .None }
+    .Some(CStateV2 { count: old.count * 10i64, label: old.label, extra: 7u32 })
+}
+
+priv fn islands_v1(mut b: Mounts) {
+    b.mount(App.new("counter", c_draw, c_on))
+}
+
+priv fn islands_v2_reset(mut b: Mounts) {
+    b.mount(App.new("counter", c_draw_v2, c_on_v2))
+}
+
+priv fn islands_v2_mig(mut b: Mounts) {
+    b.mount(App.new("counter", c_draw_v2, c_on_v2).migrate(2u32, c_migrate))
+}
+
+priv fn skip_var(mut r: WireIn) {
+    while (r.u8() ?? 0u8) >= 128u8 {}
+}
+
+priv fn skip_sref(mut r: WireIn) {
+    skip_var(mut r)
+    skip_var(mut r)
+}
+
+priv fn count_op(patch: [u8], want: u8) -> u32 {
+    let removed: Vec<u32> = []
+    scan_ops(patch, want, mut removed)
+}
+
+/// Counts `want` ops and collects every `OP_REMOVE` handle.
+priv fn scan_ops(patch: [u8], want: u8, mut removed: Vec<u32>) -> u32 {
+    if patch.len() < web.internal.BWOP_HEADER_LEN { return 0u32 }
+    let r = WireIn.new(patch)
+    let _magic = r.u32() ?? 0u32
+    let _ver = r.u16() ?? 0u16
+    let _flags = r.u16() ?? 0u16
+    let _epoch = r.u32() ?? 0u32
+    let total = r.u32() ?? 0u32
+    let _ops_len = r.u32() ?? 0u32
+    let _str_len = r.u32() ?? 0u32
+    let hits: u32 = 0u32
+    for _i in 0..total.to_u64() {
+        let op = r.u8() ?? 255u8
+        if op == want { hits += 1u32 }
+        if op == web.internal.OP_CREATE_EL { let _ = r.u32() ?? 0u32; skip_sref(mut r); let _ = r.u64() ?? 0u64 }
+        else if op == web.internal.OP_CREATE_EL_NS { let _ = r.u32() ?? 0u32; let _ = r.u8() ?? 0u8; skip_sref(mut r); let _ = r.u64() ?? 0u64 }
+        else if op == web.internal.OP_CREATE_TEXT || op == web.internal.OP_CREATE_HTML || op == web.internal.OP_SET_TEXT || op == web.internal.OP_DEL_ATTR || op == web.internal.OP_DEF_TEMPLATE {
+            let _ = r.u32() ?? 0u32; skip_sref(mut r)
+        }
+        else if op == web.internal.OP_CLONE_SEQ { let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u64() ?? 0u64 }
+        else if op == web.internal.OP_APPEND { let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32 }
+        else if op == web.internal.OP_INSERT_BEFORE { let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32 }
+        else if op == web.internal.OP_REMOVE { removed.push(r.u32() ?? 0u32) }
+        else if op == web.internal.OP_CLEAR_CHILDREN { let _ = r.u32() ?? 0u32 }
+        else if op == web.internal.OP_SET_ATTR || op == web.internal.OP_SET_PROP_STR || op == web.internal.OP_SET_STYLE {
+            let _ = r.u32() ?? 0u32; skip_sref(mut r); skip_sref(mut r)
+        }
+        else if op == web.internal.OP_SET_PROP_BOOL { let _ = r.u32() ?? 0u32; skip_sref(mut r); let _ = r.u8() ?? 0u8 }
+        else if op == web.internal.OP_SET_HANDLERS {
+            let _ = r.u32() ?? 0u32
+            let n = (r.u16() ?? 0u16).to_u64()
+            for _j in 0..n { let _ = r.u8() ?? 0u8; let _ = r.u8() ?? 0u8; let _ = r.u64() ?? 0u64 }
+        }
+        else if op == web.internal.OP_ADOPT_EL {
+            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
+            skip_sref(mut r); let _ = r.u64() ?? 0u64
+        }
+        else if op == web.internal.OP_ADOPT_TEXT { let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; skip_sref(mut r) }
+        else if op == web.internal.OP_MEASURE_AIM {
+            let _ = r.u64() ?? 0u64; let _ = r.u64() ?? 0u64; let _ = r.u64() ?? 0u64; let _ = r.u8() ?? 0u8
+        }
+        else if op == web.internal.OP_NEED_FRAME || op == web.internal.OP_CMD_ROUTE_SUB { let _ = r.u8() ?? 0u8 }
+        else if op == web.internal.OP_CLEAR_ROOT || op == web.internal.OP_NEED_COMMIT {}
+        else if op == web.internal.OP_SET_COLLAPSE { let _ = r.u32() ?? 0u32; let _ = r.f32() ?? 0.0 }
+        else if op == web.internal.OP_META_RESTORE { let _ = r.u8() ?? 0u8; skip_sref(mut r) }
+        else { break }
+    }
+    hits
+}
+
+priv fn call_abi(islands: fn(mut Mounts) -> (), op: u32, h: u64, arg: u32, input: [u8]) -> Vec<u8> {
+    let buf: [u8; 8192] = [0u8; 8192]
+    let n = web.host.dispatch_all(islands, op, h, arg, input, mut buf)
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n { out.push(buf[i]) }
+    out
+}
+
+test "wire round-trip and schema mismatch" {
+    let s = CState { count: -42i64, label: "stelc" }
+    let bytes = encode(s)
+    let got = decode<CState>(bytes)?
+    assert got == CState { count: -42i64, label: "stelc" }
+    let bad: Result<CStateV2, WireError> = try { decode<CStateV2>(bytes)? }
+    assert bad is .Err(.SchemaMismatch { .. })
+}
+
+test "ssr html escapes text, drops unsafe urls, emits zero comment markers" {
+    let html = page(Head { title: "Hi <script>" }) { v =>
+        v.div(class: "root") { v =>
+            v.text("<b>raw</b>")
+            v.link("javascript:alert(1)") { v => v.text("bad") }
+            v.link("/ok") { v => v.text("good") }
+            v.mount(App.new("counter", c_draw, c_on), src: "/assets/c.wasm")
+        }
+    }
+    assert html.contains("&lt;script&gt;")
+    assert html.contains("&lt;b&gt;raw&lt;/b&gt;")
+    assert !html.contains("javascript:")
+    assert html.contains("href=\"/ok\"")
+    assert html.contains("data-bw-island=\"counter\"")
+    assert !html.contains("<!--")
+}
+
+test "adopt emits zero create ops and snapshot/restore preserves state and diffs in place" {
+    let empty: [u8; 0] = []
+    let scratch: [u8; 16] = [0u8; 16]
+    let h1 = web.host.dispatch_all(islands_v1, web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
+
+    let ow = WireOut.new()
+    ow.str("counter")
+    ow.u8(0u8)
+    ow.bytes(empty)
+    let _ = call_abi(islands_v1, web.internal.HOST_OPEN, h1, 1u32, ow.into_vec())
+
+    let adopt = call_abi(islands_v1, web.internal.HOST_ADOPT, h1, 1u32, empty)
+    assert count_op(adopt, web.internal.OP_CREATE_EL) == 0u32
+    assert count_op(adopt, web.internal.OP_CREATE_TEXT) == 0u32
+    assert count_op(adopt, web.internal.OP_ADOPT_EL) > 0u32
+
+    // Click "inc" button by its deterministic keyed handler_id (root -> "inc", ordinal 0, EV_CLICK).
+    let inc_id = Id.root().child("inc").raw()
+    let hid = wire_mix(wire_mix(inc_id, 0u64), EV_CLICK.to_u64())
+    let ew = WireOut.new()
+    ew.u8(web.internal.IN_DOM)
+    ew.u32(2u32)
+    ew.u8(EV_CLICK)
+    ew.u64(hid)
+    ew.bytes(empty)
+    let click_patch = call_abi(islands_v1, web.internal.HOST_EVENT, h1, 1u32, ew.into_vec())
+    assert count_op(click_patch, web.internal.OP_SET_TEXT) == 1u32
+    assert count_op(click_patch, web.internal.OP_NEED_FRAME) == 1u32
+
+    // Step spring one frame (bounce: 0)
+    let fw = WireOut.new()
+    fw.f32(0.016)
+    let frame_patch = call_abi(islands_v1, web.internal.HOST_FRAME, h1, 1u32, fw.into_vec())
+    assert count_op(frame_patch, web.internal.OP_SET_STYLE) == 1u32
+
+    // Snapshot from instance 1 -> restore into fresh instance 2 (same schema: status 0, 0 creates!)
+    let snap = call_abi(islands_v1, web.internal.HOST_SNAPSHOT, h1, 1u32, empty)
+    assert snap.len() > 32u64
+
+    let h2 = web.host.dispatch_all(islands_v1, web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
+    let rw = WireOut.new()
+    rw.str("counter")
+    rw.u8(0u8)
+    rw.bytes(empty)
+    rw.bytes(snap)
+    let r_in = rw.into_vec()
+    let r_out = call_abi(islands_v1, web.internal.HOST_RESTORE, h2, 1u32, r_in)
+    assert r_out[0u64] == 0u8 // state preserved
+    let c_patch = call_abi(islands_v1, web.internal.HOST_COMMIT, h2, 1u32, empty)
+    assert count_op(c_patch, web.internal.OP_CREATE_EL) == 0u32
+    assert count_op(c_patch, web.internal.OP_CLEAR_ROOT) == 0u32
+
+    // Restore into v2 without migrate -> status 2 (clean reset)
+    let h3 = web.host.dispatch_all(islands_v2_reset, web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
+    let r3 = call_abi(islands_v2_reset, web.internal.HOST_RESTORE, h3, 1u32, r_in)
+    assert r3[0u64] == 2u8
+
+    // Restore into v2 with migrate -> status 1 (migrated)
+    let h4 = web.host.dispatch_all(islands_v2_mig, web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
+    let r4 = call_abi(islands_v2_mig, web.internal.HOST_RESTORE, h4, 1u32, r_in)
+    assert r4[0u64] == 1u8
+}
+
+test "csrf check and local_path" {
+    assert check_csrf("https://example.com", "same-origin", "https://example.com")
+    assert !check_csrf("https://evil.com", "cross-site", "https://example.com")
+    assert !check_csrf("", "", "https://example.com")
+    assert local_path("/active?nojs=1", "/") == "/active?nojs=1"
+    assert local_path("//evil.com", "/") == "/"
+    assert local_path("https://evil.com", "/") == "/"
+    assert query("nojs=1&src=server", "src") == .Some("server")
+    assert query("/?next=/done", "next") == .Some("/done")
+}
+
+@derive(Copy, Eq, Show, web.Wire)
+priv struct WId {
+    priv raw: i64
+}
+
+@derive(Eq, Show, web.Wire)
+priv enum WKind {
+    Empty
+    Tag(str)
+    Pair { a: u32, b: bool }
+}
+
+@derive(Eq, Show, web.Wire)
+priv struct WRec {
+    pub id: WId
+    pub items: Vec<str>
+    pub note: Option<WKind>
+}
+
+@derive(Eq, Show, web.Wire)
+priv struct WRecRenamed {
+    pub id: WId
+    pub items: Vec<str>
+    pub note: Option<WKind>
+}
+
+@derive(Eq, Show, web.Wire)
+priv struct WRecField {
+    pub id: WId
+    pub items: Vec<str>
+    pub memo: Option<WKind>
+}
+
+test "@derive(web.Wire) structs, priv fields, enums, and schema hashes" {
+    let r1 = WRec {
+        id: WId { raw: 42i64 },
+        items: ["alpha", "beta"],
+        note: .Some(.Pair { a: 7u32, b: true }),
+    }
+    let b1 = encode(r1)
+    let g1 = decode<WRec>(b1)?
+    assert g1 == WRec {
+        id: WId { raw: 42i64 },
+        items: ["alpha", "beta"],
+        note: .Some(.Pair { a: 7u32, b: true }),
+    }
+
+    let r2 = WRec { id: WId { raw: -1i64 }, items: [], note: .Some(.Tag("hi")) }
+    assert decode<WRec>(encode(r2))? == WRec { id: WId { raw: -1i64 }, items: [], note: .Some(.Tag("hi")) }
+
+    let r3 = WRec { id: WId { raw: 0i64 }, items: [], note: .Some(.Empty) }
+    assert decode<WRec>(encode(r3))? == WRec { id: WId { raw: 0i64 }, items: [], note: .Some(.Empty) }
+
+    assert WRec.schema() != WRecRenamed.schema()
+    assert WRec.schema() != WRecField.schema()
+    let bad: Result<WRecRenamed, WireError> = try { decode<WRecRenamed>(b1)? }
+    assert bad is .Err(.SchemaMismatch { .. })
+}
+test "SSR skips spring, follow, show-spring, and binding storage" {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), true))
+    v.div(class: "root") { v =>
+        let sp = v.spring("a", 50.0)
+        let fl = v.follow("b", Id.root().child("t").edge(.Left))
+        v.span { v =>
+            v.bind(.X(.Px), sp)
+            v.bind(.Width(.Px), fl)
+        }
+        v.show("vis", true) { move _p, v => v.text("shown") }
+        v.show("hid", false) { move _p, v => v.text("hidden") }
+    }
+    assert v.core.store.springs.is_empty()
+    assert v.core.store.spring_idx.is_empty()
+    assert v.core.tree.bound_nodes.is_empty()
+    assert v.core.aims.is_empty()
+}
+
+priv fn build_ten_springs(move st: Store, active: u64) -> (Tree, Store) {
+    let v = view_from_core<()>(ViewCore.new_render(move st, false))
+    v.div { v =>
+        for i in 0..10u64 {
+            let to: f32 = if i == active { 100.0 } else { 0.0 }
+            let sp = v.spring("s-${i}", to)
+            let ks = "k-${i}"
+            v.div(key: ks) { v => v.bind(.X(.Px), sp) }
+        }
+    }
+    let View { core, routed: _ } = v
+    let ViewCore { tree, store, .. } = core
+    (tree, store)
+}
+
+test "dirty-spring emit writes only the moving spring and skips unchanged commits" {
+    let (t0, s0) = build_ten_springs(Store.new(), 99u64)
+    let rec = Reconciler.new()
+    let o0 = OpBuffer.new()
+    Reconciler.commit(mut rec, move t0, mut o0)
+    emit_bindings(rec.current, mut s0, mut o0, true)
+    assert count_op(o0.encode(), web.internal.OP_SET_STYLE) == 10u32
+
+    // Retarget only spring 3: commit has unchanged x values and unchanged binding specs -> 0 styles.
+    let (t1, s1) = build_ten_springs(move s0, 3u64)
+    Store.sweep(mut s1)
+    let o1 = OpBuffer.new()
+    Reconciler.commit(mut rec, move t1, mut o1)
+    emit_bindings(rec.current, mut s1, mut o1, true)
+    assert count_op(o1.encode(), web.internal.OP_SET_STYLE) == 0u32
+
+    // One rAF frame advances only spring 3 -> exactly 1 OP_SET_STYLE (not 10).
+    let frame = step_springs_frame(mut s1, rec.current, rec.epoch, 0.016)
+    assert count_op(frame, web.internal.OP_SET_STYLE) == 1u32
+}
+
+priv fn mk_keyed_list(keys: [str]) -> Tree {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.ul { v =>
+        for i in 0..keys.len() {
+            let k = keys[i]
+            v.li(key: k) { v => v.text(k) }
+        }
+    }
+    v.core.tree
+}
+
+test "keyed diff handles unchanged, reorder, insert, and delete in O(N)" {
+    let rec = Reconciler.new()
+    let o0 = OpBuffer.new()
+    Reconciler.commit(mut rec, mk_keyed_list(["a", "b", "c", "d"]), mut o0)
+
+    // Unchanged -> 0 ops
+    let o1 = OpBuffer.new()
+    Reconciler.commit(mut rec, mk_keyed_list(["a", "b", "c", "d"]), mut o1)
+    assert o1.count == 0u32
+
+    // Reorder -> 0 creates, 0 removes
+    let o2 = OpBuffer.new()
+    Reconciler.commit(mut rec, mk_keyed_list(["d", "b", "a", "c"]), mut o2)
+    let p2 = o2.encode()
+    assert count_op(p2, web.internal.OP_CREATE_EL) == 0u32
+    assert count_op(p2, web.internal.OP_REMOVE) == 0u32
+
+    // Insert "e" and delete "b" -> 1 create_el, 1 remove
+    let o3 = OpBuffer.new()
+    Reconciler.commit(mut rec, mk_keyed_list(["d", "e", "a", "c"]), mut o3)
+    let p3 = o3.encode()
+    assert count_op(p3, web.internal.OP_CREATE_EL) == 1u32
+    assert count_op(p3, web.internal.OP_REMOVE) == 1u32
+}
+
+test "Num.sub and Num.add preserve 3+ distinct springs and cancel matching terms" {
+    let st = Store.new()
+    Store.touch_spring(mut st, 1u64, 100.0, motion.SETTLE.enter, .Geometry, .None)
+    Store.touch_spring(mut st, 2u64, 30.0, motion.SETTLE.enter, .Geometry, .None)
+    Store.touch_spring(mut st, 3u64, 12.0, motion.SETTLE.enter, .Geometry, .None)
+    Store.touch_spring(mut st, 4u64, 5.0, motion.SETTLE.enter, .Geometry, .None)
+
+    let a = Num.spring(1u64)
+    let b = Num.spring(2u64)
+    let c = Num.spring(3u64)
+    let d = Num.spring(4u64)
+    let expr = a.sub(b).sub(c).add(d)
+    assert expr.term_count() == 4u64
+    assert Store.spring_value(st, expr) == .Some(63.0)
+
+    // Dirty tracking inspects overflow terms too.
+    Store.clear_dirty_springs(mut st)
+    assert !Store.num_is_dirty(st, expr)
+    Store.mark_spring_dirty(mut st, 2u64) // spring 3 (index 2)
+    assert Store.num_is_dirty(st, expr)
+
+    // Cancelling a term removes it cleanly.
+    let cancelled = a.sub(b).add(b)
+    assert cancelled.term_count() == 1u64
+    assert Store.spring_value(st, cancelled) == .Some(100.0)
+}
+
+test "Subs.events encodes default and custom SSE event names" {
+    let sub = subs_collect<()>(false)
+    sub.events("def", "/e1") { move _ev => () }
+    sub.events("custom", "/e2", events: ["delta", "done"]) { move _ev => () }
+    assert sub.core.sse_decls.len() == 2u64
+    assert sub.core.sse_decls[0u64].events == ["message"]
+    assert sub.core.sse_decls[1u64].events == ["delta", "done"]
+
+    let ops = OpBuffer.new()
+    ops.clear(1u32)
+    ops.cmd_sse_open("custom", "/e2", ["delta", "done"])
+    let raw = ops.encode()
+    assert raw.len() > web.internal.BWOP_HEADER_LEN
+    assert (ops.flags & web.internal.FLAG_UTF16_OFFSETS) != 0u16
+    assert ops.body.byte(0u64) == web.internal.OP_CMD_SSE_OPEN
+    assert std.text.from_utf8_lossy(ops.strs.view_of()) == "custom/e2deltadone"
+    assert ops.count == 1u32
+}
+
+test "pointer event descriptors route PointerEvent coordinates" {
+    let pad_id = Id.root().child("pad").raw()
+    let hid = wire_mix(wire_mix(pad_id, 0u64), EV_POINTER_MOVE.to_u64())
+    let pw = WireOut.new()
+    pw.u8(0u8)
+    pw.f32(12.5)
+    pw.f32(34.0)
+    let v = view_from_core<PointerEvent>(ViewCore.new_route(
+        Store.new(),
+        .Dom { handler_id: hid, ev_code: EV_POINTER_MOVE },
+        pw.into_vec(),
+    ))
+    v.div(key: "pad") { v =>
+        v.on(POINTER_MOVE) { ev => .Some(ev) }
+    }
+    assert v.routed.len() == 1u64
+    assert v.routed[0u64] == PointerEvent { button: 0u8, x: 12.5, y: 34.0 }
+    assert POINTER_DOWN.code == EV_POINTER_DOWN
+    assert POINTER_UP.code == EV_POINTER_UP
+    assert POINTER_CANCEL.code == EV_POINTER_CANCEL
+}
+
+test "Cmds.fetch assigns monotonic RequestId, forwards Request.headers, and View.button supports stop: true" {
+    let c = Cmds.new<()>()
+    let id1 = c.fetch(
+        Request.post("/api/ping")
+            .with_header("Content-Type", "application/json")
+            .with_header("X-Req", "1"),
+    )
+    assert id1 == RequestId { raw: 1u64 }
+    assert c.host.len() == 1u64
+    assert c.host[0u64].headers.len() == 2u64
+
+    let ops = OpBuffer.new()
+    ops.clear(1u32)
+    let st = Store.new()
+    let no_aims: [AimReq; 0] = []
+    let no_sse: [SseDecl; 0] = []
+    let no_tm: [TimerDecl; 0] = []
+    let no_sc: [ShortcutDecl; 0] = []
+    emit_effects(mut st, no_aims, no_sse, no_tm, no_sc, false, c.host, mut ops)
+    let raw = ops.encode()
+    assert raw.len() > web.internal.BWOP_HEADER_LEN
+    assert ops.body.byte(0u64) == web.internal.OP_CMD_FETCH
+    assert ops.body.byte(1u64) == 1u8
+    assert ops.bins.is_empty()
+    let arena = std.text.from_utf8_lossy(ops.strs.view_of())
+    assert arena == "POST/api/pingContent-Typeapplication/jsonX-Req1"
+
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.button("b1", "Normal", ())
+    v.button("b2", "Stop", (), stop: true)
+    let h0 = v.core.tree.nodes[0u64].handler_off.to_u64()
+    let h2 = v.core.tree.nodes[2u64].handler_off.to_u64()
+    assert v.core.tree.handlers[h0].flags == 0u8
+    assert v.core.tree.handlers[h2].flags == 2u8
+}
+
+test "global shortcuts encode, diff, skip SSR, and route through Subs" {
+    let ssr = subs_collect<str>(true)
+    ssr.shortcut("/", "find")
+    assert ssr.core.shortcut_decls.is_empty()
+    assert ssr.core.wants_net
+
+    let sub = subs_collect<str>(false)
+    sub.shortcut("/", "find")
+    sub.shortcut("k", "pal", meta: true, shift: true, ignore_inputs: false)
+    assert sub.core.shortcut_decls.len() == 2u64
+    // Default: prevent (16) | ignore_inputs (32) = 48
+    assert sub.core.shortcut_decls[0u64].flags == 48u8
+    // shift (1) | meta (8) | prevent (16) = 25
+    assert sub.core.shortcut_decls[1u64].flags == 25u8
+    let pal_id = sub.core.shortcut_decls[1u64].id.clone()
+
+    let st = Store.new()
+    let no_aims: [AimReq; 0] = []
+    let no_sse: [SseDecl; 0] = []
+    let no_tm: [TimerDecl; 0] = []
+    let no_cmd: [HostCmd; 0] = []
+    let o1 = OpBuffer.new()
+    o1.clear(1u32)
+    emit_effects(mut st, no_aims, no_sse, no_tm, sub.core.shortcut_decls, false, no_cmd, mut o1)
+    assert o1.count == 1u32
+
+    // Unchanged list emits nothing on the next commit.
+    let o2 = OpBuffer.new()
+    o2.clear(2u32)
+    emit_effects(mut st, no_aims, no_sse, no_tm, sub.core.shortcut_decls, false, no_cmd, mut o2)
+    assert o2.count == 0u32
+
+    // Clearing shortcuts emits OP_CMD_SHORTCUTS with count 0.
+    let no_sc: [ShortcutDecl; 0] = []
+    let o3 = OpBuffer.new()
+    o3.clear(3u32)
+    emit_effects(mut st, no_aims, no_sse, no_tm, no_sc, false, no_cmd, mut o3)
+    assert o3.count == 1u32
+
+    // Routing IN_SHORTCUT matches by derived key+flags id.
+    let rs = subs_route<str>(.Shortcut { id: pal_id }, [])
+    rs.shortcut("/", "find")
+    rs.shortcut("k", "pal-ok", meta: true, shift: true, ignore_inputs: false)
+    assert rs.routed == ["pal-ok"]
+}
+
+test "KeyEvent and InputEvent preserve IME composing and View.field ignores composing input" {
+    let ke = KeyEvent { key: "Enter", composing: true, repeat: true }
+    assert decode<KeyEvent>(encode(ke))? == KeyEvent { key: "Enter", composing: true, repeat: true }
+    assert KEY_UP.code == EV_KEY_UP
+
+    let ie = InputEvent { value: "に", checked: false, composing: true }
+    assert decode<InputEvent>(encode(ie))? == InputEvent { value: "に", checked: false, composing: true }
+
+    let fid = Id.root().child("title").raw()
+    let hid = wire_mix(wire_mix(fid, 0u64), EV_INPUT.to_u64())
+    let v1 = view_from_core<str>(ViewCore.new_route(
+        Store.new(),
+        .Dom { handler_id: hid, ev_code: EV_INPUT },
+        encode_raw(InputEvent { value: "に", composing: true }),
+    ))
+    v1.field("title", "Title", "") { move s => s }
+    assert v1.routed.is_empty()
+
+    let v2 = view_from_core<str>(ViewCore.new_route(
+        Store.new(),
+        .Dom { handler_id: hid, ev_code: EV_INPUT },
+        encode_raw(InputEvent { value: "日本", composing: false }),
+    ))
+    v2.field("title", "Title", "") { move s => s }
+    assert v2.routed == ["日本"]
+}
+
+test "SSR renders textarea (including FieldKind.Area and leading LF) and select/optgroup selected option" {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), true))
+    v.field("bio", "Bio", "\n<b>hi</b>", kind: .Area) { move _s => () }
+    v.el("select") { v =>
+        v.value("b")
+        v.el("option") { v => v.attr("value", "a"); v.text("Alpha") }
+        v.el("optgroup") { v =>
+            v.attr("label", "More")
+            v.el("option") { v => v.attr("value", "b"); v.text("Beta") }
+        }
+    }
+    v.el("select") { v =>
+        v.value("Gamma")
+        v.el("option") { v => v.text("Gamma") }
+    }
+    assert v.core.tree.nodes.is_empty()
+    let View { core, routed: _ } = v
+    let html = ViewCore.into_ssr_html(move core)
+    assert html.contains("<textarea ")
+    assert !html.contains("type=\"text\"")
+    assert !html.contains("<textarea value=")
+    assert html.contains(">\n\n&lt;b&gt;hi&lt;/b&gt;</textarea>")
+    assert !html.contains("<select value=")
+    assert html.contains("<option value=\"a\">Alpha</option>")
+    assert html.contains("<option value=\"b\" selected>Beta</option>")
+    assert html.contains("<option selected>Gamma</option>")
+}
+
+test "direct SSR matches render_tree_html for add_class, attr overwrite, void tags, and escaping" {
+    let ssr_html = render_html { v =>
+        v.div(id: "a", class: "tab", role: "tab") { v =>
+            v.class("is-active")
+            v.attr("data-x", "1")
+            v.attr("id", "b")
+            v.class("wide")
+            v.leaf("br")
+            v.el("input") { v =>
+                v.attr("type", "checkbox")
+                ViewCore.set_bool_prop(mut v.core, "checked", true)
+                ViewCore.set_bool_prop(mut v.core, "disabled", false)
+            }
+            v.text("a & <b> \"c\" 'd' — 日本")
+            v.el("textarea") { v =>
+                v.value("override")
+                v.text("ignored child")
+            }
+        }
+    }
+    assert ssr_html.contains("class=\"tab is-active wide\"")
+    assert ssr_html.contains("id=\"b\"")
+    assert !ssr_html.contains("id=\"a\"")
+    assert ssr_html.contains("<br>")
+    assert !ssr_html.contains("</br>")
+    assert ssr_html.contains("<input type=\"checkbox\" checked>")
+    assert ssr_html.contains("a &amp; &lt;b&gt; &quot;c&quot; &#39;d&#39; — 日本")
+    assert ssr_html.contains("<textarea>override</textarea>")
+    assert !ssr_html.contains("ignored child")
+
+    // Exact parity with render_tree_html when attributes are not overwritten out-of-order.
+    let draw_exact: fn(mut View<()>) -> () = { v =>
+        v.div(class: "card", role: "region") { v =>
+            v.class("open")
+            v.attr("data-k", "v&1")
+            v.el("select") { v =>
+                v.value("Two")
+                v.el("option") { v => v.attr("value", "1"); v.text("One") }
+                v.el("option") { v => v.text("Two") }
+            }
+            v.el("textarea") { v => v.value("\nline") }
+        }
+    }
+    let direct = render_html { v => draw_exact(mut v) }
+    let tv = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    draw_exact(mut tv)
+    let tb = std.bytes.Bytes.new()
+    render_tree_html(tv.core.tree, mut tb)
+    assert direct == std.text.from_utf8_lossy(tb.view_of())
+}
+
+test "Head emits escaped canonical link and configurable viewport" {
+    let def = page(Head { title: "Home", canonical: "https://example.com/a?x=1&y=2" }) { _v => () }
+    assert def.contains("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    assert def.contains("<link rel=\"canonical\" href=\"https://example.com/a?x=1&amp;y=2\">")
+
+    let custom = page(Head {
+        title: "App",
+        viewport: "width=device-width, initial-scale=1, viewport-fit=cover",
+        canonical: "javascript:alert(1)",
+    }) { _v => () }
+    assert custom.contains("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">")
+    assert !custom.contains("rel=\"canonical\"")
+}
+
+test "web.host.dispatch handles a single App without Mounts" {
+    let empty: [u8; 0] = []
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let h = web.host.dispatch(App.new("counter", c_draw, c_on), web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
+    let ow = WireOut.new()
+    ow.str("counter")
+    ow.u8(0u8)
+    ow.bytes(empty)
+    assert web.host.dispatch(App.new("counter", c_draw, c_on), web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut scratch) == 1u64
+    let n = web.host.dispatch(App.new("counter", c_draw, c_on), web.internal.HOST_ADOPT, h, 1u32, empty, mut scratch)
+    assert n > web.internal.BWOP_HEADER_LEN
+    let _ = web.host.dispatch(App.new("counter", c_draw, c_on), web.internal.HOST_CLOSE, h, 1u32, empty, mut scratch)
+}
+
+@derive(Copy, Default)
+priv struct BareState { pub n: i32 = 0 }
+@derive(Copy)
+priv enum BareMsg { Bump, Chain }
+priv fn bare_mount(mut s: BareState, _env: Env, mut c: Cmds<BareMsg>) {
+    s.n = 10
+    c.send(.Chain)
+    c.focus(Id.root().child("box"))
+}
+priv fn bare_on(mut s: BareState, move m: BareMsg, mut c: Cmds<BareMsg>) {
+    match move m {
+        .Bump => { s.n += 1; c.send(.Chain) },
+        .Chain => { s.n += 5 },
+    }
+}
+priv fn bare_draw(s: BareState, mut v: View<BareMsg>) {
+    v.span { v => v.text("n=${s.n}") }
+}
+
+test "web.host.dispatch_bare runs on_mount, drains Cmds.send, and emits Cmds.focus" {
+    let empty: [u8; 0] = []
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let app = App.new("bare", bare_draw, bare_on).on_mount(bare_mount)
+    let h = web.host.dispatch_bare(app, web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
+    let ow = WireOut.new()
+    ow.str("bare"); ow.u8(0u8); ow.bytes(empty)
+    assert web.host.dispatch_bare(app, web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut scratch) == 1u64
+    let n = web.host.dispatch_bare(app, web.internal.HOST_COMMIT, h, 1u32, empty, mut scratch)
+    assert n > web.internal.BWOP_HEADER_LEN
+    let patch = scratch[0u64..n].to_vec()
+    let text = std.text.from_utf8_lossy(patch)
+    assert text.contains("n=15")
+    // Trailing OP_CMD_FOCUS is emitted inside the ops body (last 9 bytes of body: opcode + u64).
+    let r = WireIn.new(patch)
+    let _magic = r.u32()?; let _ver = r.u16()?; let _fl = r.u16()?
+    let _ep = r.u32()?; let _cnt = r.u32()?; let body_len = r.u32()?.to_u64()
+    let body_end = web.internal.BWOP_HEADER_LEN + body_len
+    assert patch[body_end - 9u64] == web.internal.OP_CMD_FOCUS
+    let _ = web.host.dispatch_bare(app, web.internal.HOST_CLOSE, h, 1u32, empty, mut scratch)
+}
+
+priv fn focus_draw(s: u32, mut v: View<bool>) {
+    v.button("go", "Go $s", false)
+    v.button("quiet", "Quiet", true)
+    v.leaf("textarea", key: "target", label: "Target")
+}
+
+priv fn focus_on(mut s: u32, move quiet: bool, mut c: Cmds<bool>) {
+    s += 1u32
+    if quiet { c.skip_draw() }
+    c.focus(Id.root().child("target"))
+}
+
+priv fn focus_call(bare: bool, op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    let app = App.new("focus", focus_draw, focus_on)
+    if bare { web.host.dispatch_bare(app, op, h, arg, input, mut out) }
+    else { web.host.dispatch(app, op, h, arg, input, mut out) }
+}
+
+test "dispatch and dispatch_bare forward Cmds.focus after DOM ops, even with skip_draw" {
+    let empty: [u8; 0] = []
+    let buf: [u8; 1024] = [0u8; 1024]
+    for bare in [true, false] {
+        let h = focus_call(bare, web.internal.HOST_INIT, 0u64, 0u32, empty, mut buf)
+        let ow = WireOut.new()
+        ow.str("focus"); ow.u8(0u8); ow.bytes(empty)
+        let _ = focus_call(bare, web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut buf)
+        let _ = focus_call(bare, web.internal.HOST_COMMIT, h, 1u32, empty, mut buf)
+        for key in ["go", "quiet"] {
+            let ew = WireOut.new()
+            ew.u8(web.internal.IN_DOM); ew.u32(1u32); ew.u8(EV_CLICK)
+            ew.u64(wire_mix(wire_mix(Id.root().child(key).raw(), 0u64), EV_CLICK.to_u64()))
+            ew.bytes(empty)
+            let n = focus_call(bare, web.internal.HOST_EVENT, h, 1u32, ew.into_vec(), mut buf)
+            assert n > web.internal.BWOP_HEADER_LEN
+            let want_text = if !bare && key == "quiet" { 0u32 } else { 1u32 }
+            assert count_op(buf[0u64..n], web.internal.OP_SET_TEXT) == want_text
+            // The focus op (u8 opcode + u64 key id) is the last one in the body.
+            let head = WireIn.new(buf[16u64..20u64])
+            let ops_len = (head.u32() ?? 0u32).to_u64()
+            let end = web.internal.BWOP_HEADER_LEN + ops_len
+            let tail = WireIn.new(buf[end - 9u64..end])
+            assert (tail.u8() ?? 0u8) == web.internal.OP_CMD_FOCUS
+            assert (tail.u64() ?? 0u64) == Id.root().child("target").raw()
+        }
+        let _ = focus_call(bare, web.internal.HOST_CLOSE, h, 1u32, empty, mut buf)
+    }
+}

@@ -1,0 +1,316 @@
+/// Tests for `pkg/web/idb.stelc`: `HC_IDB` command encoding, validation, and strict `HK_IDB_REPLY` decoding.
+namespace web
+
+priv fn route_idb(key: str, move payload: Vec<u8>) -> Vec<Result<IdbReply, IdbError>> {
+    let sub = subs_route<Result<IdbReply, IdbError>>(
+        .Host { kind: HK_IDB_REPLY, key: key.clone() },
+        move payload,
+    )
+    sub.idb("rk") { move res => res }
+    subs_finish_route(move sub)
+}
+
+priv fn repeat_a(n: u64) -> str {
+    let s = ""
+    for _i in 0..n { s.push("a") }
+    s
+}
+
+test "Cmds.idb_* encodes get, put, delete, batch, keys, and clear over HC_IDB" {
+    let c = Cmds.new<()>()
+    let raw: [u8; 5] = [0x00u8, 0x01u8, 0x7fu8, 0x80u8, 0xffu8]
+    c.idb_get("g", "app", "room:1")
+    c.idb_put("p", "app", "room:1", raw, IdbOptions { store: "docs", max_bytes: 1024u64 })
+    c.idb_delete("d", "app", "room:1")
+    c.idb_batch("b", "app", [
+        .Put("snap", [0x00u8, 0xffu8]),
+        .Put("empty", []),
+        .Delete("old"),
+    ])
+    c.idb_keys("k", "app", "room:", IdbKeysOptions { store: "kv", limit: 9999u32 })
+    c.idb_keys("k0", "app")
+    c.idb_clear("cl", "app")
+
+    let ops = emit_single_host_ops(c)
+    assert ops.len() == 7u64
+    for i in 0..7u64 { assert ops[i].0 == HC_IDB }
+
+    // 0: get (default store "kv", max_bytes 16 MiB)
+    let r0 = WireIn.new(ops[0u64].1)
+    assert r0.str()? == "g"
+    assert r0.u8()? == IDB_OP_GET
+    assert r0.str()? == "app"
+    assert r0.str()? == "kv"
+    assert r0.str()? == "room:1"
+    assert r0.u32()? == MAX_IDB_VALUE_BYTES.to_u32()
+    assert r0.remaining() == 0u64
+
+    // 1: put (raw binary including 0x00 and 0xff, custom store)
+    let r1 = WireIn.new(ops[1u64].1)
+    assert r1.str()? == "p"
+    assert r1.u8()? == IDB_OP_PUT
+    assert r1.str()? == "app"
+    assert r1.str()? == "docs"
+    assert r1.str()? == "room:1"
+    assert r1.bytes()? == [0x00u8, 0x01u8, 0x7fu8, 0x80u8, 0xffu8]
+    assert r1.remaining() == 0u64
+
+    // 2: delete
+    let r2 = WireIn.new(ops[2u64].1)
+    assert r2.str()? == "d"
+    assert r2.u8()? == IDB_OP_DELETE
+    assert r2.str()? == "app"
+    assert r2.str()? == "kv"
+    assert r2.str()? == "room:1"
+    assert r2.remaining() == 0u64
+
+    // 3: batch
+    let r3 = WireIn.new(ops[3u64].1)
+    assert r3.str()? == "b"
+    assert r3.u8()? == IDB_OP_BATCH
+    assert r3.str()? == "app"
+    assert r3.str()? == "kv"
+    assert r3.u32()? == 3u32
+    assert r3.u8()? == 0u8
+    assert r3.str()? == "snap"
+    assert r3.bytes()? == [0x00u8, 0xffu8]
+    assert r3.u8()? == 0u8
+    assert r3.str()? == "empty"
+    assert r3.bytes()? == []
+    assert r3.u8()? == 1u8
+    assert r3.str()? == "old"
+    assert r3.remaining() == 0u64
+
+    // 4: keys with prefix and clamped limit
+    let r4 = WireIn.new(ops[4u64].1)
+    assert r4.str()? == "k"
+    assert r4.u8()? == IDB_OP_KEYS
+    assert r4.str()? == "app"
+    assert r4.str()? == "kv"
+    assert r4.str()? == "room:"
+    assert r4.u32()? == MAX_IDB_KEYS
+    assert r4.remaining() == 0u64
+
+    // 5: keys default (empty prefix, MAX_IDB_KEYS)
+    let r5 = WireIn.new(ops[5u64].1)
+    assert r5.str()? == "k0"
+    assert r5.u8()? == IDB_OP_KEYS
+    assert r5.str()? == "app"
+    assert r5.str()? == "kv"
+    assert r5.str()? == ""
+    assert r5.u32()? == MAX_IDB_KEYS
+    assert r5.remaining() == 0u64
+
+    // 6: clear
+    let r6 = WireIn.new(ops[6u64].1)
+    assert r6.str()? == "cl"
+    assert r6.u8()? == IDB_OP_CLEAR
+    assert r6.str()? == "app"
+    assert r6.str()? == "kv"
+    assert r6.remaining() == 0u64
+}
+
+test "Cmds.idb_* rejects invalid names, keys, values, and batches without dropping replies" {
+    let c = Cmds.new<()>()
+    let long_name = repeat_a(MAX_IDB_NAME_BYTES + 1u64)
+    let long_key = repeat_a(MAX_IDB_KEY_BYTES + 1u64)
+
+    c.idb_get("e1", "", "k")
+    c.idb_get("e2", long_name, "k")
+    c.idb_get("e3", "app", "", IdbOptions {})
+    c.idb_get("e4", "app", "k", IdbOptions { store: "" })
+    c.idb_put("e5", "app", long_key, [1u8])
+    c.idb_put("e6", "app", "k", [1u8, 2u8, 3u8], IdbOptions { max_bytes: 2u64 })
+    c.idb_delete("e7", "app", "")
+    c.idb_batch("e8", "app", [.Put("a", [1u8, 2u8]), .Put("b", [3u8])], IdbOptions { max_bytes: 2u64 })
+    c.idb_batch("e9", "app", [.Delete("")])
+    c.idb_keys("e10", "app", long_key)
+    c.idb_clear("e11", "app", IdbOptions { store: long_name })
+    // Fire-and-forget invalid call emits nothing (no reply expected).
+    c.idb_put("", "app", "", [1u8])
+
+    let ops = emit_single_host_ops(c)
+    assert ops.len() == 11u64
+    for i in 0..11u64 {
+        assert ops[i].0 == HC_IDB
+        let r = WireIn.new(ops[i].1)
+        let _rk = r.str()?
+        assert r.u8()? == IDB_OP_INVALID
+        assert r.remaining() == 0u64
+    }
+
+    // Batch count exceeding MAX_IDB_BATCH_OPS also emits IDB_OP_INVALID.
+    let big = Vec.with_capacity<IdbOp>(MAX_IDB_BATCH_OPS + 1u64)
+    for _i in 0..(MAX_IDB_BATCH_OPS + 1u64) {
+        big.push(.Delete("k"))
+    }
+    let cb = Cmds.new<()>()
+    cb.idb_batch("ebig", "app", big)
+    let bops = emit_single_host_ops(cb)
+    assert bops.len() == 1u64
+    let rb = WireIn.new(bops[0u64].1)
+    assert rb.str()? == "ebig"
+    assert rb.u8()? == IDB_OP_INVALID
+    assert rb.remaining() == 0u64
+
+    // max_bytes above MAX_IDB_VALUE_BYTES clamps on get.
+    let cg = Cmds.new<()>()
+    cg.idb_get("gc", "app", "k", IdbOptions { max_bytes: 0xffff_ffff_ffff_ffffu64 })
+    let gops = emit_single_host_ops(cg)
+    let rg = WireIn.new(gops[0u64].1)
+    let _ = rg.str()?; let _ = rg.u8()?; let _ = rg.str()?; let _ = rg.str()?; let _ = rg.str()?
+    assert rg.u32()? == MAX_IDB_VALUE_BYTES.to_u32()
+}
+
+test "Subs.idb sets wants_host and strictly decodes all HK_IDB_REPLY variants" {
+    let sc = subs_collect<Result<IdbReply, IdbError>>(false)
+    sc.idb("rk") { move res => res }
+    assert sc.core.wants_host
+    assert sc.core.host_decls.is_empty()
+
+    // Missing key vs empty 0-byte value vs raw binary with 0x00 and 0xff.
+    assert route_idb("rk", [IDB_REP_NONE]) == [.Ok(.Value(.None))]
+
+    let we = WireOut.new()
+    we.u8(IDB_REP_SOME); we.bytes([])
+    assert route_idb("rk", we.into_vec()) == [.Ok(.Value(.Some([])))]
+
+    let wb = WireOut.new()
+    wb.u8(IDB_REP_SOME); wb.bytes([0x00u8, 0xfeu8, 0xffu8, 0x00u8])
+    let bin_frame = wb.into_vec()
+    assert route_idb("rk", bin_frame.clone()) == [.Ok(.Value(.Some([0x00u8, 0xfeu8, 0xffu8, 0x00u8])))]
+
+    // Wrong reply_key is ignored.
+    assert route_idb("other", bin_frame.clone()).is_empty()
+
+    // Ok
+    assert route_idb("rk", [IDB_REP_OK]) == [.Ok(.Ok)]
+
+    // Keys (empty and non-empty)
+    let wk0 = WireOut.new()
+    wk0.u8(IDB_REP_KEYS); wk0.u32(0u32)
+    assert route_idb("rk", wk0.into_vec()) == [.Ok(.Keys([]))]
+
+    let wk = WireOut.new()
+    wk.u8(IDB_REP_KEYS); wk.u32(2u32); wk.str("room:a"); wk.str("room:b")
+    assert route_idb("rk", wk.into_vec()) == [.Ok(.Keys(["room:a", "room:b"]))]
+
+    // All IdbError variants.
+    assert route_idb("rk", [IDB_ERR_UNAVAILABLE]) == [.Err(.Unavailable)]
+    assert route_idb("rk", [IDB_ERR_QUOTA]) == [.Err(.QuotaExceeded)]
+    assert route_idb("rk", [IDB_ERR_BLOCKED]) == [.Err(.Blocked)]
+    assert route_idb("rk", [IDB_ERR_ABORTED]) == [.Err(.Aborted)]
+    assert route_idb("rk", [IDB_ERR_INVALID]) == [.Err(.Invalid)]
+
+    let wf = WireOut.new()
+    wf.u8(IDB_ERR_FAILED); wf.str("disk error")
+    assert route_idb("rk", wf.into_vec()) == [.Err(.Failed("disk error"))]
+
+    // Reject empty, unknown tags, truncated, trailing, OOM-count, over-cap keys, and bad UTF-8.
+    assert route_idb("rk", []).is_empty()
+    assert route_idb("rk", [10u8]).is_empty()
+    assert route_idb("rk", [255u8]).is_empty()
+    assert route_idb("rk", [IDB_REP_NONE, 0u8]).is_empty()
+    assert route_idb("rk", [IDB_REP_OK, 1u8]).is_empty()
+    assert route_idb("rk", [IDB_ERR_QUOTA, 0u8]).is_empty()
+    assert route_idb("rk", [IDB_REP_SOME, 4u8, 0u8, 0u8]).is_empty()
+    assert route_idb("rk", [IDB_REP_SOME, 4u8, 0u8, 0u8, 0u8, 1u8, 2u8]).is_empty()
+
+    let trail = bin_frame.clone()
+    trail.push(0u8)
+    assert route_idb("rk", move trail).is_empty()
+
+    let w_oom = WireOut.new()
+    w_oom.u8(IDB_REP_KEYS); w_oom.u32(100u32)
+    assert route_idb("rk", w_oom.into_vec()).is_empty()
+
+    let w_cap = WireOut.new()
+    w_cap.u8(IDB_REP_KEYS); w_cap.u32(MAX_IDB_KEYS + 1u32)
+    for _i in 0..(MAX_IDB_KEYS.to_u64() + 1u64) { w_cap.str("") }
+    assert route_idb("rk", w_cap.into_vec()).is_empty()
+
+    let w_bad_key = WireOut.new()
+    w_bad_key.u8(IDB_REP_KEYS); w_bad_key.u32(1u32); w_bad_key.bytes([0xffu8, 0xfeu8])
+    assert route_idb("rk", w_bad_key.into_vec()).is_empty()
+
+    let w_bad_err = WireOut.new()
+    w_bad_err.u8(IDB_ERR_FAILED); w_bad_err.bytes([0x80u8])
+    assert route_idb("rk", w_bad_err.into_vec()).is_empty()
+}
+
+priv fn make_seed_idb_reply(kind: u64) -> Vec<u8> {
+    let w = WireOut.new()
+    match kind % 6u64 {
+        0u64 => w.u8(IDB_REP_NONE),
+        1u64 => { w.u8(IDB_REP_SOME); w.bytes([0x00u8, 0x42u8, 0xffu8]) },
+        2u64 => w.u8(IDB_REP_OK),
+        3u64 => { w.u8(IDB_REP_KEYS); w.u32(2u32); w.str("a"); w.str("room:1") },
+        4u64 => w.u8(IDB_ERR_QUOTA),
+        _ => { w.u8(IDB_ERR_FAILED); w.str("disk full") },
+    }
+    w.into_vec()
+}
+
+priv fn fuzz_one_idb_reply(mut t: std.Tape) -> bool {
+    let buf: Vec<u8> = match t.pick(5u64) {
+        0u64 => t.bytes(128u64),
+        1u64 => {
+            let s = make_seed_idb_reply(t.pick(6u64))
+            let n = t.uint_span(0u64, s.len())
+            s[0u64..n].to_vec()
+        },
+        2u64 => {
+            let s = make_seed_idb_reply(t.pick(6u64))
+            let extra = t.uint_span(1u64, 8u64)
+            for _i in 0..extra { s.push(t.pick(256u64).to_u8()) }
+            s
+        },
+        3u64 => {
+            let s = make_seed_idb_reply(t.pick(6u64))
+            if !s.is_empty() {
+                let idx = t.pick(s.len())
+                s[idx] = s[idx] ^ (1u8 << t.pick(8u64).to_u8())
+            }
+            s
+        },
+        _ => {
+            let w = WireOut.new()
+            let tag = match t.pick(4u64) {
+                0u64 => IDB_REP_SOME,
+                1u64 => IDB_REP_KEYS,
+                2u64 => IDB_ERR_FAILED,
+                _ => t.pick(256u64).to_u8(),
+            }
+            w.u8(tag)
+            let len_val: u32 = match t.pick(5u64) {
+                0u64 => 0u32,
+                1u64 => 1u32,
+                2u64 => MAX_IDB_KEYS + 1u32,
+                3u64 => 0x7fff_ffffu32,
+                _ => 0xffff_ffffu32,
+            }
+            w.u32(len_val)
+            let tail = t.bytes(16u64)
+            let out = w.into_vec()
+            for i in 0..tail.len() { out.push(tail[i]) }
+            out
+        },
+    }
+    let decoded = try { decode_idb_reply(buf)? }
+    match decoded {
+        .Ok(.Ok(.Value(.Some(v)))) => v.len() <= MAX_IDB_VALUE_BYTES,
+        .Ok(.Ok(.Keys(ks))) => ks.len() <= MAX_IDB_KEYS.to_u64(),
+        _ => true,
+    }
+}
+
+test "HK_IDB_REPLY decoder handles arbitrary and mutated binary payloads safely" {
+    verify.property(.{ name: "idb_reply_fuzz", seed: 20261230u64, trials: 500u64, shrink_replays: 64u64 }) { mut t =>
+        fuzz_one_idb_reply(mut t)
+    }
+}
+
+test "HK_IDB_REPLY binary fuzzes a single mutated payload" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    assert fuzz_one_idb_reply(mut t)
+}

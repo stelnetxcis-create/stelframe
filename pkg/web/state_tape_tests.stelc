@@ -1,0 +1,339 @@
+/// `std.Tape` property-based and fuzz tests for `Wire`, `Subs.scope`, `Subs.response`, and `TestApp`.
+namespace web
+
+// ── 2. std.Tape PBT / fuzz tests ─────────────────────────────────────────────
+
+priv fn draw_net_err(mut t: std.Tape) -> NetError {
+    match t.pick(7u64) {
+        0u64 => .Offline,
+        1u64 => .Timeout,
+        2u64 => .Aborted,
+        3u64 => .TooLarge,
+        4u64 => .NoContent,
+        5u64 => .Status(t.uint_span(400u64, 599u64).to_u16(), t.ascii(12u64)),
+        _ => .Decode(t.ascii(12u64)),
+    }
+}
+
+priv fn draw_request(mut t: std.Tape) -> Request {
+    let method: Method = match t.pick(7u64) {
+        0u64 => .Get, 1u64 => .Head, 2u64 => .Post, 3u64 => .Put,
+        4u64 => .Patch, 5u64 => .Delete, _ => .Options,
+    }
+    let body: Body = match t.pick(5u64) {
+        0u64 => .None,
+        1u64 => .Text(t.utf8(16u64)),
+        2u64 => .Bytes(t.bytes(16u64)),
+        3u64 => .Json(t.ascii(16u64)),
+        _ => .Form(Form.from_urlencoded(t.ascii(16u64))),
+    }
+    let req = Request { method, url: t.ascii(20u64), body: move body, headers: [], timeout_ms: if t.bool() { t.pick(60000u64).to_u32() } else { 0u32 } }
+    let nh = t.pick(4u64)
+    for _i in 0..nh {
+        req = req.with_header(t.ascii(8u64), t.ascii(8u64))
+    }
+    req
+}
+
+priv fn fuzz_corrupt_decode<T: Wire>(valid: [u8], mut t: std.Tape) {
+    // Truncation of valid bytes must never trap.
+    let cut = t.pick(valid.len() + 1u64)
+    let _ = try { decode<T>(valid[0u64..cut])? }
+    let _ = try { decode_raw<T>(valid[0u64..cut])? }
+    // Bit-flipped valid bytes must never trap.
+    if !valid.is_empty() {
+        let mut_b = valid.to_vec()
+        let idx = t.pick(mut_b.len())
+        mut_b[idx] = mut_b[idx] ^ (t.uint_span(1u64, 255u64).to_u8())
+        let _ = try { decode<T>(mut_b)? }
+        let _ = try { decode_raw<T>(mut_b)? }
+    }
+    // Completely arbitrary bytes must never trap.
+    let junk = t.bytes(48u64)
+    let _ = try { decode<T>(junk)? }
+    let _ = try { decode_raw<T>(junk)? }
+}
+
+test "tape: Wire round-trip and corrupted/truncated decode never traps" (_seed: u64, mut t: std.Tape) {
+    let rem: Remote<str, NetError> = match t.pick(3u64) {
+        0u64 => .Initial { waiting: t.bool() },
+        1u64 => .Ready { value: t.utf8(16u64), waiting: t.bool() },
+        _ => .Failed {
+            error: draw_net_err(mut t),
+            prev: if t.bool() { .Some(t.utf8(12u64)) } else { .None },
+            waiting: t.bool(),
+        },
+    }
+    let rem_b = encode(rem)
+    assert decode<Remote<str, NetError>>(rem_b)? == rem
+    fuzz_corrupt_decode<Remote<str, NetError>>(rem_b, mut t)
+
+    let req = draw_request(mut t)
+    let req_b = encode(req)
+    assert decode<Request>(req_b)? == req
+    fuzz_corrupt_decode<Request>(req_b, mut t)
+
+    let c = Cmds.new<()>()
+    let q: Query<u64, NetError> = if t.bool() {
+        Query.seeded<u64, NetError>(t.pick_any(), req.clone())
+    } else {
+        Query.idle<u64, NetError>()
+    }
+    if t.bool() { q.load(draw_request(mut t), mut c, keep_previous: t.bool()) }
+    let q_b = encode(q)
+    assert decode<Query<u64, NetError>>(q_b)? == q
+    fuzz_corrupt_decode<Query<u64, NetError>>(q_b, mut t)
+
+    let km = Keyed.new<u64, str>()
+    let om = std.OrderedMap.new<u64, str>()
+    let n = t.pick(6u64)
+    for _i in 0..n {
+        let k = t.pick(8u64)
+        let v = t.utf8(8u64)
+        km.upsert(k, v.clone())
+        om.insert(k, move v)
+    }
+    let km_b = encode(km)
+    assert decode<Keyed<u64, str>>(km_b)? == km
+    fuzz_corrupt_decode<Keyed<u64, str>>(km_b, mut t)
+
+    let om_b = encode(om)
+    assert decode<std.OrderedMap<u64, str>>(om_b)?.entries() == om.entries()
+    fuzz_corrupt_decode<std.OrderedMap<u64, str>>(om_b, mut t)
+
+    let fp: std.FieldPatch<str> = match t.pick(3u64) {
+        0u64 => .Unchanged,
+        1u64 => .Clear,
+        _ => .Set { value: t.utf8(12u64) },
+    }
+    let fp_b = encode(fp)
+    let fp2 = decode<std.FieldPatch<str>>(fp_b)?
+    assert fp2.into_option() == fp.into_option()
+    fuzz_corrupt_decode<std.FieldPatch<str>>(fp_b, mut t)
+}
+
+priv fn draw_seg(mut t: std.Tape) -> str {
+    let pool: [str; 10] = ["", ":", "/", "\0", "0", "1", "a", "b", "1:a", "0:"]
+    let parts = t.pick(3u64)
+    let out = ""
+    for _i in 0..parts {
+        out.push(pool[t.pick(10u64)])
+    }
+    out
+}
+
+priv fn draw_path(mut t: std.Tape) -> Vec<str> {
+    let len = t.uint_span(1u64, 4u64)
+    let p: Vec<str> = []
+    for _i in 0..len { p.push(draw_seg(mut t)) }
+    p
+}
+
+priv fn encode_path(p: [str]) -> str {
+    let acc = ""
+    for i in 0..p.len() { acc = scoped_key(acc, p[i]) }
+    acc
+}
+
+priv fn register_leaf(mut sub: Subs<str>, id: RequestId, targeted: bool, tag: str) {
+    if targeted {
+        sub.response(id) { move _r => tag.clone() }
+    } else {
+        sub.responses { _id, move _r => tag.clone() }
+    }
+}
+
+priv fn register_at_depth(mut sub: Subs<str>, depth: u64, key: str, id: RequestId, targeted: bool, tag: str) {
+    if depth == 0u64 {
+        register_leaf(mut sub, id, targeted, tag)
+    } else if depth == 1u64 {
+        sub.scope<str, str>(key, { move m => m }) { cs =>
+            register_leaf(mut cs, id, targeted, tag)
+        }
+    } else {
+        sub.scope<str, str>(key, { move m => m }) { cs =>
+            cs.scope<str, str>(key, { move m => m }) { ds =>
+                register_leaf(mut ds, id, targeted, tag)
+            }
+        }
+    }
+}
+
+test "tape: Subs.scope keys are collision-free and Subs.response beats Subs.responses in any order" (_seed: u64, mut t: std.Tape) {
+    for _i in 0..24u64 {
+        let p1 = draw_path(mut t)
+        let p2 = draw_path(mut t)
+        assert (encode_path(p1) == encode_path(p2)) == (p1 == p2)
+    }
+
+    // Order-independence of Subs.response vs Subs.responses across nested scopes (depth 0..2).
+    let target = RequestId { raw: t.uint_span(1u64, 4u64) }
+    let pl = encode_fetch_result(.Ok(Response { status: 200u16, body: [] }))
+    let sub = subs_route<str>(.Fetch { id: target }, move pl)
+    let count = t.uint_span(1u64, 6u64)
+    let want_exact = 0u64
+    let want_all = 0u64
+    for i in 0..count {
+        let depth = t.pick(3u64)
+        let targeted = t.bool()
+        let rid = RequestId { raw: t.uint_span(1u64, 4u64) }
+        if targeted {
+            if rid == target { want_exact += 1u64 }
+            register_at_depth(mut sub, depth, "s${i}", rid, true, "exact")
+        } else {
+            want_all += 1u64
+            register_at_depth(mut sub, depth, "s${i}", rid, false, "all")
+        }
+    }
+    let got = subs_finish_route(move sub)
+    if want_exact > 0u64 {
+        assert got.len() == want_exact
+        for i in 0..got.len() { assert got[i] == "exact" }
+    } else {
+        assert got.len() == want_all
+        for i in 0..got.len() { assert got[i] == "all" }
+    }
+}
+
+// ── 3. TestApp randomized interleaving campaign ──────────────────────────────
+
+@derive(Eq, Show, Default, Wire)
+priv struct FuzzState {
+    pub a: Query<u64, NetError>
+    pub b: Query<u64, NetError>
+    pub a_want: u64 = 0u64
+    pub b_want: u64 = 0u64
+    pub ticks: u32 = 0u32
+    pub sse_n: u32 = 0u32
+}
+
+priv enum FuzzMsg {
+    LoadA(u64, u64, bool)
+    LoadB(u64, u64, bool)
+    RefreshA
+    CancelA
+    SetA
+    ReplyA(Query.Reply)
+    ReplyB(Query.Reply)
+    Tick
+    Sse(StreamEvent)
+}
+
+priv fn fuzz_mount(mut s: FuzzState, _env: Env, mut c: Cmds<FuzzMsg>) {
+    s.a_want = 1u64
+    s.a.load(Request.get("/a/1"), mut c)
+}
+
+priv fn fuzz_on(mut s: FuzzState, move m: FuzzMsg, mut c: Cmds<FuzzMsg>) {
+    match move m {
+        .LoadA(id, h, keep) => {
+            s.a_want = id
+            s.a.load(Request.get("/a/${id}").with_header("X-Tok", "${h}"), mut c, keep_previous: keep)
+        },
+        .LoadB(id, h, keep) => {
+            s.b_want = id
+            s.b.load(Request.get("/b/${id}").with_header("X-Tok", "${h}"), mut c, keep_previous: keep)
+        },
+        .RefreshA => s.a.refresh(mut c),
+        .CancelA => s.a.cancel(mut c),
+        .SetA => s.a.set(s.a_want, mut c),
+        .ReplyA(r) => { let _ = s.a.receive(r) },
+        .ReplyB(r) => { let _ = s.b.receive(r) },
+        .Tick => { s.ticks += 1u32 },
+        .Sse(_) => { s.sse_n += 1u32 },
+    }
+}
+
+priv fn fuzz_listen(s: FuzzState, mut sub: Subs<FuzzMsg>) {
+    s.a.listen(mut sub) { move r => .ReplyA(move r) }
+    s.b.listen(mut sub) { move r => .ReplyB(move r) }
+    sub.every("t", std.time.seconds(1), .Tick)
+    sub.events("e", "/ev") { move ev => .Sse(move ev) }
+}
+
+priv fn fuzz_draw(_s: FuzzState, mut v: View<FuzzMsg>) {
+    v.div { _v => () }
+}
+
+priv fn fuzz_app() -> App<FuzzState, FuzzMsg> {
+    App.new("fuzz", fuzz_draw, fuzz_on).on_mount(fuzz_mount).listen(fuzz_listen)
+}
+
+priv fn url_tag(url: str) -> u64 {
+    if url.ends_with("/1") { 1u64 } else if url.ends_with("/2") { 2u64 } else { 3u64 }
+}
+
+test "tape: TestApp randomized multi-Query interleaving, restore, and reset" (_seed: u64, mut t: std.Tape) {
+    let app = TestApp.new(fuzz_app(), ())?
+    let steps = t.uint_span(20u64, 60u64)
+    for _s in 0..steps {
+        match t.pick(11u64) {
+            0u64 => app.send(.LoadA(t.uint_span(1u64, 3u64), t.pick(2u64), t.bool())),
+            1u64 => app.send(.LoadB(t.uint_span(1u64, 3u64), t.pick(2u64), t.bool())),
+            2u64 => app.send(.RefreshA),
+            3u64 => app.send(.CancelA),
+            4u64 => app.send(.SetA),
+            5u64 | 6u64 => {
+                // Reply to a random historical fetch (including stale / out-of-order IDs!).
+                let fs = app.fetches()
+                if !fs.is_empty() {
+                    let idx = t.pick(fs.len())
+                    let id = fs[idx].0
+                    let tag = url_tag(fs[idx].1.url)
+                    match t.pick(3u64) {
+                        0u64 => app.reply_json(id, 200u16, tag),
+                        1u64 => app.reply_error(id, .Offline),
+                        _ => app.reply_error(id, .Aborted),
+                    }
+                }
+            },
+            7u64 => app.tick("t"),
+            8u64 => app.emit_event("e", .Open),
+            9u64 => {
+                let pend = app.pending_fetches()
+                let keep: Vec<RequestId> = []
+                for i in 0..pend.len() {
+                    if t.bool() { keep.push(pend[i].0) }
+                }
+                app.restore(keep)
+            },
+            _ => { app.reset(fuzz_app(), ())? },
+        }
+        let st = app.state()
+        assert st.a.is_waiting() == st.a.active_request().is_some()
+        assert st.b.is_waiting() == st.b.active_request().is_some()
+        if !st.a.is_previous() {
+            if st.a.value() is .Some(v) { assert v == st.a_want }
+        }
+        if !st.b.is_previous() {
+            if st.b.value() is .Some(v) { assert v == st.b_want }
+        }
+    }
+}
+
+test "tape: malformed Env and fetch-header payloads never trap" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(96u64)
+    let r = WireIn.new(raw)
+    let env = decode_env(mut r, t.bool())
+    assert !env.path.is_empty()
+
+    let res = decode_fetch_payload(raw)
+    if res is .Ok(resp) {
+        assert resp.headers.len() <= MAX_RESP_HEADERS
+        let total = 0u64
+        for i in 0..resp.headers.len() {
+            total += resp.headers[i].0.len() + resp.headers[i].1.len()
+        }
+        assert total <= MAX_RESP_HEADER_BYTES
+    }
+
+    // Valid prefix (ok=1, status=200, empty body) + arbitrary trailing header bytes.
+    let w = WireOut.new()
+    let empty: [u8; 0] = []
+    w.u8(1u8); w.u16(200u16); w.bytes(empty)
+    w.raw(t.bytes(64u64))
+    let res2 = decode_fetch_payload(w.into_vec())
+    if res2 is .Ok(resp2) {
+        assert resp2.headers.len() <= MAX_RESP_HEADERS
+    }
+}

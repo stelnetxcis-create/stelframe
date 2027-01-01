@@ -1,0 +1,250 @@
+/// Headless, `std.Storable` wrapper around the native HTML `<dialog>` element and
+/// `web.Cmds.{show_modal, show_dialog, close_dialog}`.
+///
+/// Modal dialogs deliberately omit the static HTML `open` attribute so the browser's
+/// `showModal()` promotes the element into the top layer with its native `::backdrop`,
+/// focus trap, `Escape` handling, and focus restoration.
+namespace web.ui
+
+/// ARIA role for a `Dialog`.
+@derive(Copy, Eq, Hash, Show, web.Wire)
+pub enum Dialog.Role {
+    Dialog
+    AlertDialog
+}
+
+impl Default for Dialog.Role {
+    fn default() -> Self { .Dialog }
+}
+
+pub fn Dialog.Role.as_str(r: Dialog.Role) -> str {
+    match r {
+        .Dialog => "dialog",
+        .AlertDialog => "alertdialog",
+    }
+}
+
+/// Whether a `Dialog` advertises modal semantics (`aria-modal="true"`).
+@derive(Copy, Eq, Hash, Show, web.Wire)
+pub enum Dialog.Modality {
+    Modal
+    NonModal
+}
+
+impl Default for Dialog.Modality {
+    fn default() -> Self { .Modal }
+}
+
+/// Open/closed state for a native `<dialog>`.
+/// Contains no `fn` pointers so it stays `std.Storable` across `std.hot` reloads.
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub struct Dialog {
+    pub open: bool = false
+    priv id_bits: u64 = 0u64
+}
+
+/// Presentation and accessibility options for `Dialog`.
+pub struct Dialog.Options {
+    pub title: view str = ""
+    pub description: view str = ""
+    /// Fallback `aria-label` used when `title` is empty.
+    pub label: view str = ""
+    pub class: view str = ""
+    pub role: Dialog.Role = .Dialog
+    pub modality: Dialog.Modality = .Modal
+    pub close_label: view str = "Close dialog"
+    pub show_close: bool = true
+}
+
+/// Events emitted by `Dialog.draw` / `Dialog.draw_slots` and consumed by `Dialog.step`.
+@derive(Eq, Show)
+pub enum Dialog.Event {
+    /// Fired when the native `<dialog>` closes (e.g. `Escape` or `close()`).
+    Close { return_value: str }
+    /// Fired when the user clicks the built-in close button, carrying the dialog's `web.Id`.
+    RequestClose(web.Id)
+}
+
+@derive(Copy, Eq, Show)
+priv enum ShellSlots {
+    BodyOnly
+    HeaderBodyFooter
+}
+
+pub fn Dialog.new() -> Dialog {
+    Dialog { open: false, id_bits: 0u64 }
+}
+
+pub fn Dialog.is_open(d: Dialog) -> bool { d.open }
+
+pub fn Dialog.id(d: Dialog) -> Option<web.Id> {
+    if d.id_bits == 0u64 { .None } else { .Some(web.Id.from_bits(d.id_bits)) }
+}
+
+/// Opens the keyed `<dialog>` modally via `Cmds.show_modal`.
+pub fn Dialog.show_modal<M>(mut d: Dialog, id: web.Id, mut c: web.Cmds<M>) {
+    d.open = true
+    d.id_bits = id.raw()
+    c.show_modal(id)
+}
+
+/// Opens the keyed `<dialog>` non-modally via `Cmds.show_dialog`.
+pub fn Dialog.show<M>(mut d: Dialog, id: web.Id, mut c: web.Cmds<M>) {
+    d.open = true
+    d.id_bits = id.raw()
+    c.show_dialog(id)
+}
+
+/// Closes the dialog using the `web.Id` stored by the most recent `show_modal`/`show`.
+pub fn Dialog.close<M>(mut d: Dialog, mut c: web.Cmds<M>, return_value: str = "") {
+    d.open = false
+    if d.id_bits != 0u64 {
+        c.close_dialog(web.Id.from_bits(d.id_bits), return_value)
+    }
+}
+
+/// Closes the dialog for an explicit `id` (useful when opened externally or after reload).
+pub fn Dialog.close_id<M>(mut d: Dialog, id: web.Id, mut c: web.Cmds<M>, return_value: str = "") {
+    d.open = false
+    d.id_bits = id.raw()
+    c.close_dialog(id, return_value)
+}
+
+/// Synchronizes `open = false` after a native `close` event without re-issuing `close_dialog`.
+pub fn Dialog.mark_closed(mut d: Dialog) {
+    d.open = false
+}
+
+/// Advances `Dialog` state for one `Dialog.Event`.
+/// Returns `true` only on an actual open-to-closed transition, so `RequestClose` followed by the
+/// browser's resulting native `Close` returns `true` once and then `false`. `RequestClose(id)`
+/// still issues `close_dialog` when `id` is non-empty so dialogs opened externally also close.
+pub fn Dialog.step<M>(mut d: Dialog, move event: Dialog.Event, mut c: web.Cmds<M>) -> bool {
+    let was_open = d.open
+    match move event {
+        .Close => {
+            d.mark_closed()
+            was_open
+        },
+        .RequestClose(id) => {
+            if !id.is_none() {
+                d.close_id(id, mut c)
+            } else {
+                d.close(mut c)
+            }
+            was_open
+        },
+    }
+}
+
+priv fn draw_dialog_shell<M: std.Storable>(
+    d: Dialog,
+    mut v: web.View<M>,
+    key: str,
+    options: Dialog.Options,
+    slots: ShellSlots,
+    send: (move Dialog.Event) -> M,
+    header: (mut web.View<M>) -> (),
+    body: (mut web.View<M>) -> (),
+    footer: (mut web.View<M>) -> (),
+) -> web.Id {
+    let dlg_id = v.child_id(key)
+    let dlg_dom = dom_id(dlg_id)
+    let role_str = options.role.as_str()
+    let has_slots = slots is .HeaderBodyFooter
+    v.el("dialog", key: key, id: dlg_dom, class: "bw-dialog", role: role_str) { v =>
+        if !options.class.is_empty() { v.class(options.class) }
+        v.attr("data-state", if d.open { "open" } else { "closed" })
+        if options.modality is .Modal { v.attr("aria-modal", "true") }
+        let title_id = v.child_id("title")
+        let desc_id = v.child_id("desc")
+        if !options.title.is_empty() {
+            v.aria(.LabelledBy(title_id))
+        } else if !options.label.is_empty() {
+            v.aria(.Label(options.label.to_owned()))
+        }
+        if !options.description.is_empty() {
+            v.aria(.DescribedBy(desc_id))
+        }
+        v.on(web.CLOSE) { ev =>
+            .Some(send(.Close { return_value: ev.return_value.clone() }))
+        }
+        if has_slots {
+            v.header(class: "bw-dialog__header") { v =>
+                if !options.title.is_empty() {
+                    let title_dom = dom_id(title_id)
+                    v.h2(key: "title", id: title_dom, class: "bw-dialog__title") { v =>
+                        v.text(options.title)
+                    }
+                }
+                header(mut v)
+                if options.show_close {
+                    v.el("button", key: "close", class: "bw-dialog__close", label: options.close_label) { v =>
+                        v.attr("type", "button")
+                        v.on(web.CLICK) { _ev => .Some(send(.RequestClose(dlg_id))) }
+                        v.text("×")
+                    }
+                }
+            }
+        } else if !options.title.is_empty() || options.show_close {
+            v.header(class: "bw-dialog__header") { v =>
+                if !options.title.is_empty() {
+                    let title_dom = dom_id(title_id)
+                    v.h2(key: "title", id: title_dom, class: "bw-dialog__title") { v =>
+                        v.text(options.title)
+                    }
+                }
+                if options.show_close {
+                    v.el("button", key: "close", class: "bw-dialog__close", label: options.close_label) { v =>
+                        v.attr("type", "button")
+                        v.on(web.CLICK) { _ev => .Some(send(.RequestClose(dlg_id))) }
+                        v.text("×")
+                    }
+                }
+            }
+        }
+        if !options.description.is_empty() {
+            let desc_dom = dom_id(desc_id)
+            v.p(key: "desc", id: desc_dom, class: "bw-dialog__description") { v =>
+                v.text(options.description)
+            }
+        }
+        v.div(class: "bw-dialog__body") { v =>
+            body(mut v)
+        }
+        if has_slots {
+            v.footer(class: "bw-dialog__footer") { v =>
+                footer(mut v)
+            }
+        }
+    }
+    dlg_id
+}
+
+/// Renders a native `<dialog>` with optional title, description, close button, and body slot.
+/// Returns the dialog's `web.Id` for `Dialog.show_modal` / `Dialog.close_id`.
+pub fn Dialog.draw<M: std.Storable>(
+    d: Dialog,
+    mut v: web.View<M>,
+    key: str,
+    send: (move Dialog.Event) -> M,
+    options: Dialog.Options = Dialog.Options {},
+    body: (mut web.View<M>) -> (),
+) -> web.Id {
+    draw_dialog_shell(d, mut v, key, options, .BodyOnly, send, { _v => () }, body, { _v => () })
+}
+
+/// Renders a native `<dialog>` with explicit `header`, `body`, and `footer` slots.
+/// Returns the dialog's `web.Id` for `Dialog.show_modal` / `Dialog.close_id`.
+pub fn Dialog.draw_slots<M: std.Storable>(
+    d: Dialog,
+    mut v: web.View<M>,
+    key: str,
+    send: (move Dialog.Event) -> M,
+    options: Dialog.Options,
+    header: (mut web.View<M>) -> (),
+    body: (mut web.View<M>) -> (),
+    footer: (mut web.View<M>) -> (),
+) -> web.Id {
+    draw_dialog_shell(d, mut v, key, options, .HeaderBodyFooter, send, header, body, footer)
+}

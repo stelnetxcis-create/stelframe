@@ -1,0 +1,85 @@
+/// Large host replies (`Cmds.fetch`, `Cmds.read_files`) must not be copied once per decode layer:
+/// Wasm memory never shrinks, so every extra live copy stays reserved until the page closes.
+namespace web
+
+@derive(Eq, Show, Default, Wire)
+priv struct RmState {
+    pub len: u64 = 0u64
+    pub first: u8 = 0u8
+    pub last: u8 = 0u8
+    pub note: str = ""
+}
+
+priv enum RmMsg {
+    Reply(Result<Response, NetError>)
+    Files(Result<Vec<FileData>, FileError>)
+}
+
+priv const RM_BODY: u64 = 1_000_000u64
+
+priv fn rm_note(mut s: RmState, body: [u8], note: str) {
+    s.len = body.len()
+    s.first = body[0u64]
+    s.last = body[body.len() - 1u64]
+    s.note = note.clone()
+}
+
+priv fn rm_on(mut s: RmState, move m: RmMsg, mut _c: Cmds<RmMsg>) {
+    match move m {
+        .Reply(r) => if r is .Ok(resp) { rm_note(mut s, resp.body, resp.header("x-tag") ?? "") },
+        .Files(r) => if r is .Ok(fs) { rm_note(mut s, fs[0u64].bytes, fs[0u64].name) },
+    }
+}
+
+priv fn rm_draw(s: RmState, mut v: View<RmMsg>) {
+    v.text("${s.len}:${s.first}:${s.last}:${s.note}")
+}
+
+priv fn rm_listen(_s: RmState, mut sub: Subs<RmMsg>) {
+    sub.responses { _id, move r => .Reply(move r) }
+    sub.files("pick") { move r => .Files(move r) }
+}
+
+priv fn rm_body() -> Vec<u8> {
+    let body = Vec.filled<u8>(RM_BODY, 0u8)
+    body[0u64] = 7u8
+    body[RM_BODY - 1u64] = 9u8
+    body
+}
+
+/// Delivers `frame` to a fresh island; returns its patch as text and the heap bytes it allocated.
+priv fn rm_deliver(frame: [u8]) -> (str, u64) {
+    let app: App<RmState, RmMsg> = App.new("rm", rm_draw, rm_on).listen(rm_listen)
+    let out = Vec.filled<u8>(4096u64, 0u8)
+    let h = web.host.dispatch_prod(app, web.internal.HOST_INIT, 0u64, 0u32, [], mut out)
+    let open = WireOut.new()
+    open.str("rm"); open.u8(0u8); open.bytes([])
+    let _ = web.host.dispatch_prod(app, web.internal.HOST_OPEN, h, 1u32, open.view_of(), mut out)
+    let _ = web.host.dispatch_prod(app, web.internal.HOST_COMMIT, h, 1u32, [], mut out)
+    let before = std.perf.heap_bytes()
+    let n = web.host.dispatch_prod(app, web.internal.HOST_EVENT, h, 1u32, frame, mut out)
+    let used = std.perf.heap_bytes() - before
+    (std.text.from_utf8_lossy(out.view_of()[0u64..n]), used)
+}
+
+test "fetch and file replies allocate the event and the app's body, not a copy per decode layer" {
+    let reply = WireOut.new()
+    reply.u8(1u8); reply.u16(200u16); reply.bytes(rm_body())
+    reply.u16(1u16); reply.str("x-tag"); reply.str("tagged")
+    let fetch = WireOut.new()
+    fetch.u8(web.internal.IN_FETCH); fetch.u64(1u64); fetch.bytes(reply.view_of())
+
+    let picked = WireOut.new()
+    picked.u8(0u8); picked.u32(1u32)
+    picked.str("a.bin"); picked.str(""); picked.u64(RM_BODY); picked.i64(0i64); picked.bytes(rm_body())
+    let files = WireOut.new()
+    files.u8(web.internal.IN_HOST); files.u8(HK_FILES_REPLY); files.str("pick"); files.bytes(picked.view_of())
+
+    let (fetch_patch, fetch_used) = rm_deliver(fetch.view_of())
+    assert fetch_patch.contains("1000000:7:9:tagged")
+    assert fetch_used < RM_BODY * 5u64 / 2u64
+
+    let (files_patch, files_used) = rm_deliver(files.view_of())
+    assert files_patch.contains("1000000:7:9:a.bin")
+    assert files_used < RM_BODY * 5u64 / 2u64
+}

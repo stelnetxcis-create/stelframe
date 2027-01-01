@@ -1,0 +1,20 @@
+/// Native full-stack To-Do server: pkg/http, pkg/sync + sql.sqlite WAL, SSE poke/ping, and SSR.
+Package {
+    name: "todo.server"
+    src: "."
+    entry: "todo.server.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "sync" }
+        Dep { name: "sync.sql", caps: [.Clock] }
+        Dep { name: "web.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "todo" }
+        Dep { name: "todo.ui" }
+        Dep { name: "http", source: .Stelc, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Stelc, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Stelc, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "syntax", source: .Stelc }
+        Dep { name: "brotli", source: .Stelc }
+    ]
+}

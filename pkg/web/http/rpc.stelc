@@ -1,0 +1,266 @@
+/// Server-side JSON and `web.Wire` RPC helpers for `pkg/http`.
+/// Provides two-step `decode_*_req` + `encode_*_reply` (usable with arbitrary `needs` and `fails`
+/// sets) alongside `handle_json` and `handle_wire` for pure handlers.
+namespace web.http
+
+/// Request guard options for `decode_json_req`, `decode_wire_req`, and `check_rpc_query`.
+/// Pass `check_csrf: false` for requests authenticated via `Authorization: Bearer` (or pass
+/// `check_csrf: principal.via_cookie`).
+@derive(Eq, Show)
+pub struct RpcOptions {
+    pub max_body_bytes: u64 = 1_048_576u64
+    pub allowed_origin: str = ""
+    pub trust_forwarded_host: bool = false
+    pub check_csrf: bool = true
+    pub require_content_type: bool = true
+}
+
+/// Typed outcome returned by an RPC handler before HTTP encoding.
+@derive(Copy, Eq, Show)
+pub enum RpcReply<Out, Err> {
+    Ok(Out)
+    OkStatus(u16, Out)
+    Err(u16, Err)
+}
+
+pub fn RpcReply.ok<Out, Err>(move value: Out) -> RpcReply<Out, Err> {
+    .Ok(move value)
+}
+
+pub fn RpcReply.created<Out, Err>(move value: Out) -> RpcReply<Out, Err> {
+    .OkStatus(201u16, move value)
+}
+
+pub fn RpcReply.err<Out, Err>(status: u16, move error: Err) -> RpcReply<Out, Err> {
+    .Err(status, move error)
+}
+
+@derive(std.Json)
+priv struct RpcErrorBody {
+    pub error: str
+    pub rpc: str
+}
+
+/// Builds a JSON `http.Response` with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+pub fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone())
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+/// Builds a binary `web.Wire` `http.Response` with `Cache-Control: no-store` and `nosniff`.
+pub fn wire_response(status: u16, move body: Vec<u8>) -> http.Response {
+    http.Response.bytes(status, move body)
+        .with_content_type(web.WIRE_CONTENT_TYPE)
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+/// Builds a safely escaped `{"error": ...,"rpc":"guard"}` JSON response with `no-store` and
+/// `nosniff`. The `"rpc":"guard"` marker tells `web.decode_json` to skip `RpcError.Domain`
+/// decoding and map the response by HTTP status instead.
+pub fn rpc_error_response(status: u16, message: str) -> http.Response {
+    json_response(status, std.json.encode(RpcErrorBody { error: message.clone(), rpc: "guard" }))
+}
+
+priv fn is_safe_method(m: http.Method) -> bool {
+    match m {
+        .Get | .Head | .Options => true,
+        _ => false,
+    }
+}
+
+priv fn has_media_type(req: http.Request, expected: str) -> bool {
+    let raw = req.header("Content-Type") ?? ""
+    let semi = raw.find(";") ?? raw.len()
+    let media = raw[0u64..semi].trim()
+    web.eq_ci(media, expected)
+}
+
+priv fn check_rpc_guards(req: http.Request, expected_ct: str, o: RpcOptions) -> Option<http.Response> {
+    let safe = is_safe_method(req.method())
+    if o.check_csrf && !safe {
+        if !check_csrf(req, o.allowed_origin, o.trust_forwarded_host) {
+            return .Some(rpc_error_response(403u16, "CSRF check failed"))
+        }
+    }
+    if o.require_content_type && !expected_ct.is_empty() && !safe {
+        if !has_media_type(req, expected_ct) {
+            return .Some(rpc_error_response(415u16, "unsupported content type"))
+        }
+    }
+    if req.body_bytes().len() > o.max_body_bytes {
+        return .Some(rpc_error_response(413u16, "request body too large"))
+    }
+    .None
+}
+
+/// Runs CSRF (for non-safe methods such as `DELETE`) and body-size guards for a bodyless RPC
+/// request (`GET`, `HEAD`, `DELETE`). Returns `.Some(response)` on rejection, or `.None` to proceed.
+pub fn check_rpc_query(req: http.Request, o: RpcOptions = RpcOptions {}) -> Option<http.Response> {
+    check_rpc_guards(req, "", o)
+}
+
+/// Validates CSRF, `Content-Type: application/json`, and `max_body_bytes`, then decodes `In`.
+pub fn decode_json_req<In: std.Json>(
+    req: http.Request,
+    o: RpcOptions = RpcOptions {},
+) -> Result<In, http.Response> {
+    if check_rpc_guards(req, "application/json", o) is .Some(resp) {
+        return .Err(move resp)
+    }
+    let raw = std.text.from_utf8(req.body_bytes().to_vec()) catch {
+        std.Malformed { .. } => return .Err(rpc_error_response(400u16, "invalid UTF-8")),
+    }
+    match try { std.json.decode<In>(raw)? } {
+        .Ok(v) => .Ok(move v),
+        .Err(_) => .Err(rpc_error_response(400u16, "invalid JSON")),
+    }
+}
+
+/// Encodes an `RpcReply` as a JSON `http.Response` with `no-store` and `nosniff`.
+/// Returns a `500` guard error if `OkStatus` is outside `200..=299` or `Err` is outside `400..=599`.
+pub fn encode_json_reply<Out: std.Json, Err: std.Json>(reply: RpcReply<Out, Err>) -> http.Response {
+    match reply {
+        .Ok(v) => json_response(200u16, std.json.encode(v)),
+        .OkStatus(status, v) => {
+            if status < 200u16 || status > 299u16 {
+                return rpc_error_response(500u16, "invalid response status")
+            }
+            json_response(status, std.json.encode(v))
+        },
+        .Err(status, e) => {
+            if status < 400u16 || status > 599u16 {
+                return rpc_error_response(500u16, "invalid error status")
+            }
+            json_response(status, std.json.encode(e))
+        },
+    }
+}
+
+priv fn method_matches(actual: http.Method, expected: web.Method) -> bool {
+    match expected {
+        .Get => actual is .Get,
+        .Head => actual is .Head,
+        .Post => actual is .Post,
+        .Put => actual is .Put,
+        .Patch => actual is .Patch,
+        .Delete => actual is .Delete,
+        .Options => actual is .Options,
+    }
+}
+
+priv fn method_not_allowed(expected: web.Method) -> http.Response {
+    rpc_error_response(405u16, "method not allowed")
+        .with_header("Allow", expected.as_str())
+}
+
+/// Answers one JSON-body `web.Endpoint`: checks `req.method()` against `ep.method` (returning
+/// `405` with `Allow` on mismatch), validates guards and decodes `In` via `decode_json_req`,
+/// calls `answer`, and encodes the `RpcReply` as JSON.
+///
+/// For bodyless endpoints (`GET`, `HEAD`, `DELETE`), use `serve_empty`.
+pub fn serve<In: std.Json + Storable, Out: std.Json, Err: std.Json>(
+    ep: web.Endpoint<In, Out, Err>,
+    req: http.Request,
+    o: RpcOptions = RpcOptions {},
+    answer: (move In) -> RpcReply<Out, Err> fails E,
+) -> http.Response fails { E } {
+    if !method_matches(req.method(), ep.method) {
+        return method_not_allowed(ep.method)
+    }
+    match decode_json_req<In>(req, o) {
+        .Ok(input) => encode_json_reply(answer(move input)?),
+        .Err(refused) => move refused,
+    }
+}
+
+/// Answers one bodyless JSON `web.Endpoint` (such as `GET`, `HEAD`, or `DELETE`): checks
+/// `req.method()` against `ep.method` (returning `405` with `Allow` on mismatch), runs
+/// `check_rpc_query`, calls `answer`, and encodes the `RpcReply` as JSON.
+pub fn serve_empty<Out: std.Json, Err: std.Json>(
+    ep: web.Endpoint<(), Out, Err>,
+    req: http.Request,
+    o: RpcOptions = RpcOptions {},
+    answer: () -> RpcReply<Out, Err> fails E,
+) -> http.Response fails { E } {
+    if !method_matches(req.method(), ep.method) {
+        return method_not_allowed(ep.method)
+    }
+    if check_rpc_query(req, o) is .Some(refused) {
+        return move refused
+    }
+    encode_json_reply(answer()?)
+}
+
+/// Convenience wrapper combining `decode_json_req` and `encode_json_reply` for pure handlers.
+/// For handlers with `needs` or `fails`, call `decode_json_req` and `encode_json_reply` directly.
+pub fn handle_json<In: std.Json + Storable, Out: std.Json, Err: std.Json>(
+    req: http.Request,
+    o: RpcOptions = RpcOptions {},
+    f: (move In) -> RpcReply<Out, Err>,
+) -> http.Response {
+    match decode_json_req<In>(req, o) {
+        .Ok(input) => encode_json_reply(f(move input)),
+        .Err(resp) => move resp,
+    }
+}
+
+/// Validates CSRF, `Content-Type: application/x-stelc-wire`, and `max_body_bytes`, then decodes
+/// `In` via `web.decode`. Returns `426` on `WireError.SchemaMismatch` and `400` on other errors.
+/// Zero-byte `Vec` and `std.OrderedMap` elements are capped at 4,096 total per `WireIn` decode;
+/// for untrusted input, `In` should still avoid `std.OrderedMap` (unseeded hash on untrusted keys).
+pub fn decode_wire_req<In: web.Wire>(
+    req: http.Request,
+    o: RpcOptions = RpcOptions {},
+) -> Result<In, http.Response> {
+    if check_rpc_guards(req, web.WIRE_CONTENT_TYPE, o) is .Some(resp) {
+        return .Err(move resp)
+    }
+    let v = web.decode<In>(req.body_bytes()) catch {
+        web.WireError.SchemaMismatch { .. } => return .Err(rpc_error_response(426u16, "wire schema mismatch")),
+        _ => return .Err(rpc_error_response(400u16, "invalid wire payload")),
+    }
+    .Ok(move v)
+}
+
+/// Encodes an `RpcReply` as a `web.Wire` `http.Response` with `no-store` and `nosniff`.
+/// `Ok`/`OkStatus` carry raw `web.encode(out)`; `Err` carries `"bww:<hex>"` plain text so
+/// binary domain errors survive `NetError.Status(u16, str)` while keeping real HTTP status codes.
+/// Returns a `500` guard error if `OkStatus` is outside `200..=299` or `Err` is outside `400..=599`.
+pub fn encode_wire_reply<Out: web.Wire, Err: web.Wire>(reply: RpcReply<Out, Err>) -> http.Response {
+    match reply {
+        .Ok(v) => wire_response(200u16, web.encode<Out>(v)),
+        .OkStatus(status, v) => {
+            if status < 200u16 || status > 299u16 {
+                return rpc_error_response(500u16, "invalid response status")
+            }
+            wire_response(status, web.encode<Out>(v))
+        },
+        .Err(status, e) => {
+            if status < 400u16 || status > 599u16 {
+                return rpc_error_response(500u16, "invalid error status")
+            }
+            http.Response.text(status, web.encode_wire_error<Err>(e))
+                .with_content_type("text/plain; charset=utf-8")
+                .with_header("Cache-Control", "no-store")
+                .with_header("X-Content-Type-Options", "nosniff")
+        },
+    }
+}
+
+/// Convenience wrapper combining `decode_wire_req` and `encode_wire_reply` for pure handlers.
+/// For handlers with `needs` or `fails`, call `decode_wire_req` and `encode_wire_reply` directly.
+/// Zero-byte `Vec` and `std.OrderedMap` elements are capped at 4,096 total per `WireIn` decode;
+/// for untrusted input, `In` should still avoid `std.OrderedMap` (unseeded hash on untrusted keys).
+pub fn handle_wire<In: web.Wire + Storable, Out: web.Wire, Err: web.Wire>(
+    req: http.Request,
+    o: RpcOptions = RpcOptions {},
+    f: (move In) -> RpcReply<Out, Err>,
+) -> http.Response {
+    match decode_wire_req<In>(req, o) {
+        .Ok(input) => encode_wire_reply(f(move input)),
+        .Err(resp) => move resp,
+    }
+}

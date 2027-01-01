@@ -1,0 +1,87 @@
+/// Typed forms (`FromForm`, `View.typed_form`) and uncontrolled labeled inputs (`View.input`).
+namespace web
+
+/// Builds a typed value from a submitted `Form`.
+pub trait FromForm {
+    fn from_form(form: Form) -> Self
+}
+
+/// Progressive-enhancement POST form that decodes the submitted `Form` into `T` via `FromForm`.
+pub fn View.typed_form<M, T: FromForm + Storable>(
+    mut v: View<M>,
+    key: str,
+    action: str,
+    send: (move T) -> M,
+    body: (mut View<M>) -> (),
+) {
+    v.form(key, action, { move form => send(FromForm.from_form<T>(form)) }, body)
+}
+
+/// Options for an uncontrolled, labeled `View.input`.
+pub struct InputOptions {
+    pub kind: FieldKind = .Text
+    /// Form field `name`; defaults to `key` when empty.
+    pub name: view str = ""
+    /// Initial value attribute (or initial text content when `kind` is `.Area`).
+    /// The browser keeps ownership of edits until the form is submitted.
+    pub value: view str = ""
+    pub placeholder: view str = ""
+    /// CSS class applied to the inner `<input>` (or `<textarea>`), matching `FieldOptions.class`.
+    pub class: view str = ""
+    pub autocomplete: view str = ""
+    pub inputmode: view str = ""
+    pub required: bool = false
+    pub disabled: bool = false
+}
+
+/// Renders an uncontrolled `<label>{label}<input ...></label>` (or `<textarea>` when
+/// `o.kind` is `.Area`). The browser owns the value until the enclosing form submits.
+/// `o.class` and `o.disabled` are placed on the inner control, and `name` defaults to `key`.
+pub fn View.input<M>(mut v: View<M>, key: str, label: str, o: InputOptions = InputOptions {}) {
+    if ViewCore.is_route(v.core) { return }
+    let is_area = o.kind is .Area
+    let tag = if is_area { "textarea" } else { "input" }
+    let outer = ViewCore.open_el(mut v.core, "label", Attrs {})
+    ViewCore.push_text(mut v.core, label)
+    let inner = ViewCore.open_el(mut v.core, tag, Attrs {
+        key,
+        class: o.class,
+        disabled: o.disabled,
+    })
+    if !is_area {
+        let ty = match o.kind {
+            .Text | .Area => "text",
+            .Email => "email",
+            .Password => "password",
+            .Number => "number",
+            .Search => "search",
+            .Tel => "tel",
+            .Url => "url",
+            .Date => "date",
+        }
+        ViewCore.set_attr_known(mut v.core, "type", ty)
+    }
+    if !o.name.is_empty() {
+        ViewCore.set_attr_known(mut v.core, "name", o.name)
+    } else if !key.is_empty() {
+        ViewCore.set_attr_known(mut v.core, "name", key)
+    }
+    if !o.placeholder.is_empty() { ViewCore.set_attr_known(mut v.core, "placeholder", o.placeholder) }
+    if !o.autocomplete.is_empty() { ViewCore.set_attr_known(mut v.core, "autocomplete", o.autocomplete) }
+    if !o.inputmode.is_empty() { ViewCore.set_attr_known(mut v.core, "inputmode", o.inputmode) }
+    if o.required { ViewCore.set_attr_known(mut v.core, "required", "") }
+    if !o.value.is_empty() {
+        if is_area {
+            // HTML parsers strip a single leading LF immediately after `<textarea>`,
+            // so emit an extra LF during SSR only (matching `ssr.stelc` and `snap.stelc`).
+            if ViewCore.is_ssr(v.core) && o.value.byte(0u64) == '\n' {
+                ViewCore.push_text(mut v.core, "\n")
+            }
+            ViewCore.push_text(mut v.core, o.value)
+        } else {
+            ViewCore.set_attr_known(mut v.core, "value", o.value)
+        }
+    }
+    ViewCore.close_el(mut v.core, inner)
+    ViewCore.close_el(mut v.core, outer)
+}

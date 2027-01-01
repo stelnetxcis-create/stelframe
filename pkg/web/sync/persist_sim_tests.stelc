@@ -1,0 +1,531 @@
+/// Chaos simulator driver and `verify.simulate_with` / `std.Tape` entry points.
+namespace web.sync
+
+priv fn run_persist_sim(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let max_batch = t.uint_span(1u64, 3u64)
+    let max_tail = t.uint_span(0u64, 8u64)
+    let save_always = t.bool()
+    let allow_prune = t.pick(5u64) == 0u64
+    let steps = t.uint_span(25u64, 70u64)
+
+    let srv = sync.ServerCore.new<SimDoc, SimOp, SimOp>(
+        SimDoc { applied: [], bad_count: 0u64 },
+        sync.ServerConfig { schema: SIM_SCHEMA, max_tail, max_receipts_per_client: 16u64 },
+    )
+    let u1 = sync.UserId.new(1u64)
+    let u2 = sync.UserId.new(2u64)
+    let clients: Vec<SimClient> = [
+        new_sim_client(u1, "user:1", max_batch, 1u64),
+        new_sim_client(u2, "user:2", max_batch, 1u64),
+        new_sim_client(u1, "user:1", max_batch, 1u64),
+    ]
+    let net: Vec<SimPkt> = []
+    let next_seed: u64 = 1u64
+    let next_uid: u64 = 1u64
+    let save_seq: u64 = 0u64
+    let idb_slot: Option<SavedBlob> = .None
+    let idb_clean: Option<SavedBlob> = .None
+    let rotated_since_save: bool = false
+    let dup_exempt_uids: Vec<u64> = []
+    let pushed_under: Vec<(u64, sync.ClientId)> = []
+    let pruned: Vec<(u64, sync.ClientId)> = []
+    let seen_eids: Vec<sync.EntityId> = []
+
+    for _step in 0..steps {
+        let act = t.pick(22u64)
+        let ci = if t.pick(2u64) == 0u64 { 0u64 } else { t.uint_span(1u64, 2u64) }
+        if act < 3u64 {
+            // Submit (good or bad, including pre-mount and while draining).
+            let uid = next_uid
+            next_uid += 1u64
+            let is_bad = t.pick(5u64) == 0u64
+            let op: SimOp = if is_bad { .Bad { uid } } else { .Add { uid } }
+            if !clients[ci].mounted { rt.reachable("pre_mount_submit") }
+            if clients[ci].room.inner.restored_max_op_id() > 0u64 { rt.reachable("submit_while_draining") }
+            let prev_rev = clients[ci].room.persist_rev()
+            let before = snap_bytes_if_ready(clients[ci].room, clients[ci].scope)
+            let c = web.Cmds.new<()>()
+            let _ = clients[ci].room.submit(op, mut c)
+            if !is_bad { push_unique_u64(mut clients[ci].expected_good, uid) }
+            if check_post_step("submit", ci, mut clients[ci], prev_rev, before, .Strict, mut net, mut pushed_under) is .Some(f) {
+                return f
+            }
+        } else if act == 3u64 {
+            // Seed or mount.
+            if !clients[ci].mounted {
+                let sd = match clients[ci].seeded_env {
+                    .Some(e) => e,
+                    .None => {
+                        let e = fresh_seed(mut next_seed)
+                        clients[ci].seeded_env = .Some(e)
+                        e
+                    },
+                }
+                if t.pick(3u64) == 0u64 {
+                    clients[ci].room.seed(web.Env { seed: sd })
+                    rt.reachable("room_seed")
+                } else {
+                    let prev_rev = clients[ci].room.persist_rev()
+                    let before = snap_bytes_if_ready(clients[ci].room, clients[ci].scope)
+                    let c = web.Cmds.new<()>()
+                    let _ = clients[ci].room.mount(web.Env { seed: sd }, mut c)
+                    clients[ci].mounted = true
+                    if check_post_step("mount", ci, mut clients[ci], prev_rev, before, .Strict, mut net, mut pushed_under) is .Some(f) {
+                        return f
+                    }
+                }
+            }
+        } else if act == 4u64 {
+            // Save client 0 snapshot.
+            let mark_now = t.bool()
+            save_client0(mut clients[0], mut idb_slot, mut idb_clean, mut save_seq, mut rotated_since_save, mark_now)
+            if idb_slot.is_some() { rt.reachable("save_snapshot") }
+        } else if act == 5u64 {
+            // Crash and reload client 0 from last saved snapshot (leaving dead-tab pushes in net!).
+            if idb_slot is .Some(blob) {
+                if rotated_since_save {
+                    // Unsaved rotation before crash: post-restore ops in the stale snapshot may
+                    // already have been pushed under the unsaved fresh client_id.
+                    for i in 0..blob.pending_good.len() {
+                        push_unique_u64(mut dup_exempt_uids, blob.pending_good[i])
+                    }
+                }
+                let next_ep = clients[0].epoch + 1u64
+                clients[0] = new_sim_client(u1, "user:1", max_batch, next_ep)
+                rotated_since_save = false
+                rt.reachable("crash_and_reload")
+                if t.bool() {
+                    // Async IDB load races with mount / pre-mount submit!
+                    clients[0].pending_idb_load = .Some(blob.clone())
+                    rt.reachable("async_idb_race")
+                } else {
+                    if apply_restore(0u64, mut clients[0], blob, mut net, mut pushed_under, mut rt) is .Some(f) {
+                        return f
+                    }
+                }
+            }
+        } else if act == 6u64 {
+            // Complete pending async IDB load, or duplicate restore_bytes.
+            if clients[0].pending_idb_load is .Some(blob) {
+                let b = blob.clone()
+                clients[0].pending_idb_load = .None
+                if apply_restore(0u64, mut clients[0], b, mut net, mut pushed_under, mut rt) is .Some(f) {
+                    return f
+                }
+            } else if idb_slot is .Some(blob) {
+                rt.reachable("duplicate_restore")
+                if apply_restore(0u64, mut clients[0], blob, mut net, mut pushed_under, mut rt) is .Some(f) {
+                    return f
+                }
+            }
+        } else if act == 7u64 {
+            // Two tabs restoring the same clean snapshot (client 2).
+            if idb_clean is .Some(blob) {
+                let next_ep = clients[2].epoch + 1u64
+                clients[2] = new_sim_client(u1, "user:1", max_batch, next_ep)
+                rt.reachable("two_tab_clean_restore")
+                if apply_restore(2u64, mut clients[2], blob, mut net, mut pushed_under, mut rt) is .Some(f) {
+                    return f
+                }
+                let sd = fresh_seed(mut next_seed)
+                clients[2].seeded_env = .Some(sd)
+                let c = web.Cmds.new<()>()
+                let _ = clients[2].room.mount(web.Env { seed: sd }, mut c)
+                clients[2].mounted = true
+                if check_post_step("mount_tab2", 2u64, mut clients[2], clients[2].room.persist_rev(), .None, .Strict, mut net, mut pushed_under) is .Some(f) {
+                    return f
+                }
+            }
+        } else if act < 13u64 {
+            // Deliver a random packet (delay / reorder).
+            if !net.is_empty() {
+                let idx = t.pick(net.len())
+                let pkt = net.remove(idx) catch { NotFound => continue }
+                if deliver_one_pkt(move pkt, mut srv, mut clients, mut net, mut pushed_under, mut rotated_since_save, pruned, mut rt) is .Some(f) {
+                    return f
+                }
+            }
+        } else if act == 13u64 {
+            // Duplicate or drop a packet.
+            if !net.is_empty() {
+                let idx = t.pick(net.len())
+                if t.bool() {
+                    if net.len() < 32u64 {
+                        let copy = net[idx].clone()
+                        net.push(move copy)
+                        rt.reachable("packet_dup")
+                    }
+                } else {
+                    let _ = net.remove(idx) catch { NotFound => continue }
+                    rt.reachable("packet_drop")
+                }
+            }
+        } else if act == 14u64 {
+            // Inject fault on an active in-flight push or pull (timeout, aborted, 401, 500).
+            let err: web.NetError = match t.pick(4u64) {
+                0u64 => .Timeout,
+                1u64 => { rt.reachable("inject_aborted"); .Aborted },
+                2u64 => { rt.reachable("inject_401"); .Status(401u16, "unauth") },
+                _ => .Status(503u16, "busy"),
+            }
+            if t.bool() {
+                if clients[ci].room.inner.in_flight_push_id() is .Some(att) {
+                    if step_room_msg("push_err", ci, mut clients[ci], .PushReply { attempt: att, result: .Err(move err) }, mut net, mut pushed_under, mut rotated_since_save, mut rt) is .Some(f) {
+                        return f
+                    }
+                }
+            } else {
+                if clients[ci].room.inner.in_flight_pull_id() is .Some(att) {
+                    if step_room_msg("pull_err", ci, mut clients[ci], .PullReply { attempt: att, result: .Err(move err) }, mut net, mut pushed_under, mut rotated_since_save, mut rt) is .Some(f) {
+                        return f
+                    }
+                }
+            }
+        } else if act == 15u64 {
+            // Inject stale-replica pull or gen-mismatched Changes.
+            if clients[ci].room.inner.in_flight_pull_id() is .Some(att) {
+                let pulled = clients[ci].room.inner.pulled_through()
+                let bseq = clients[ci].room.base_seq()
+                let g = clients[ci].room.gen()
+                if t.bool() && (pulled > 0u64 || bseq > 0u64) {
+                    rt.reachable("stale_replica_pull")
+                    let (sseq, sth) = if pulled > 0u64 && (bseq == 0u64 || t.bool()) {
+                        (bseq, pulled - 1u64)
+                    } else {
+                        (bseq - 1u64, pulled)
+                    }
+                    let pr = sync.PullResponse<SimDoc, SimOp> {
+                        seq: sseq,
+                        through: sth,
+                        body: .Snapshot { state: SimDoc { applied: [], bad_count: 0u64 } },
+                        gen: g,
+                    }
+                    if step_room_msg("stale_pull", ci, mut clients[ci], .PullReply { attempt: att, result: .Ok(json_resp(pr)) }, mut net, mut pushed_under, mut rotated_since_save, mut rt) is .Some(f) {
+                        return f
+                    }
+                } else if g > 0u64 {
+                    rt.reachable("wrong_gen_changes")
+                    let pr = sync.PullResponse<SimDoc, SimOp> {
+                        seq: bseq + 1u64,
+                        through: pulled,
+                        body: .Changes { from_seq: bseq, events: [] },
+                        gen: g + 1u64,
+                    }
+                    if step_room_msg("wrong_gen_pull", ci, mut clients[ci], .PullReply { attempt: att, result: .Ok(json_resp(pr)) }, mut net, mut pushed_under, mut rotated_since_save, mut rt) is .Some(f) {
+                        return f
+                    }
+                }
+            }
+        } else if act == 16u64 {
+            // Server gen bump or cursor prune.
+            if allow_prune && t.bool() {
+                let cid = clients[ci].room.client_id()
+                if !cid.is_zero() && srv.delete_client(clients[ci].user, cid) {
+                    pruned.push((clients[ci].user.raw, cid))
+                    rt.reachable("prune_cursor")
+                }
+            } else {
+                let _ = srv.bump_gen()
+                rt.reachable("gen_bump")
+            }
+        } else if act == 17u64 {
+            // Fire a scheduled timer.
+            let kind: sync.TimerKind = match t.pick(3u64) {
+                0u64 => .PushRetry,
+                1u64 => .PullRetry,
+                _ => .FallbackPoll,
+            }
+            if clients[ci].room.timer_msg(kind) is .Some(msg) {
+                if step_room_msg("timer", ci, mut clients[ci], move msg, mut net, mut pushed_under, mut rotated_since_save, mut rt) is .Some(f) {
+                    return f
+                }
+            }
+        } else if act == 18u64 {
+            // retry_now or resume.
+            let prev_rev = clients[ci].room.persist_rev()
+            let prev_cid = clients[ci].room.client_id()
+            let before = snap_bytes_if_ready(clients[ci].room, clients[ci].scope)
+            let c = web.Cmds.new<()>()
+            if t.bool() {
+                let _ = clients[ci].room.retry_now(mut c)
+                rt.reachable("retry_now")
+            } else {
+                let _ = clients[ci].room.resume(mut c)
+                rt.reachable("resume")
+            }
+            if ci == 0u64 && !prev_cid.is_zero() && clients[0].room.client_id() != prev_cid {
+                rotated_since_save = true
+            }
+            if check_post_step("retry_or_resume", ci, mut clients[ci], prev_rev, before, .Strict, mut net, mut pushed_under) is .Some(f) {
+                return f
+            }
+        } else if act == 19u64 {
+            // HMR web.Wire v5 swap + optional Room.restore.
+            if do_wire_swap(ci, mut clients[ci]) is .Some(f) { return f }
+            rt.reachable("wire_swap")
+            if clients[ci].mounted && t.bool() {
+                let prev_rev = clients[ci].room.persist_rev()
+                let prev_cid = clients[ci].room.client_id()
+                let before = snap_bytes_if_ready(clients[ci].room, clients[ci].scope)
+                let keep: Vec<web.RequestId> = []
+                if t.bool() {
+                    if clients[ci].room.push_request() is .Some(rid) { keep.push(rid) }
+                }
+                if t.bool() {
+                    if clients[ci].room.pull_request() is .Some(rid) { keep.push(rid) }
+                }
+                let c = web.Cmds.new<()>()
+                let _ = clients[ci].room.restore(keep, mut c)
+                if ci == 0u64 && !prev_cid.is_zero() && clients[0].room.client_id() != prev_cid {
+                    rotated_since_save = true
+                }
+                rt.reachable("hmr_restore")
+                if check_post_step("hmr_restore", ci, mut clients[ci], prev_rev, before, .Strict, mut net, mut pushed_under) is .Some(f) {
+                    return f
+                }
+            }
+        } else if act == 20u64 {
+            // Room.reset (on client 1 or 2, or rarely client 0).
+            if ci != 0u64 || t.pick(4u64) == 0u64 {
+                let sd = fresh_seed(mut next_seed)
+                let prev_rev = clients[ci].room.persist_rev()
+                let before = snap_bytes_if_ready(clients[ci].room, clients[ci].scope)
+                let c = web.Cmds.new<()>()
+                let ok = try {
+                    let _ = clients[ci].room.reset(web.Env { seed: sd }, SimDoc { applied: [], bad_count: 0u64 }, mut c)?
+                    true
+                } catch { sync.SameClientId {} => false }
+                if ok {
+                    clients[ci].mounted = true
+                    clients[ci].seeded_env = .Some(sd)
+                    clients[ci].expected_good.clear()
+                    if ci == 0u64 {
+                        clients[0].pending_idb_load = .None
+                        rotated_since_save = false
+                    }
+                    rt.reachable("room_reset")
+                    if check_post_step("reset", ci, mut clients[ci], prev_rev, before, .Strict, mut net, mut pushed_under) is .Some(f) {
+                        return f
+                    }
+                }
+            }
+        } else {
+            // Allocate EntityId and check global uniqueness (once seeded).
+            if !clients[ci].room.entity_seed.is_zero() {
+                let eid = clients[ci].room.next_entity_id()
+                if seen_eids.contains(eid) {
+                    return verify.Check.fail("next_entity_id", .Custom("entity_id_collision"), "ci=${ci} eid=${eid.to_hex()}")
+                }
+                seen_eids.push(eid)
+                rt.reachable("entity_id_alloc")
+            }
+        }
+
+        // In save-whenever-dirty mode, immediately persist client 0 after any dirty step.
+        if save_always && clients[0].room.is_dirty() {
+            save_client0(mut clients[0], mut idb_slot, mut idb_clean, mut save_seq, mut rotated_since_save, true)
+        }
+    }
+
+    // ---- Quiesce & converge ----
+    if clients[0].pending_idb_load is .Some(blob) {
+        let b = blob.clone()
+        clients[0].pending_idb_load = .None
+        if apply_restore(0u64, mut clients[0], b, mut net, mut pushed_under, mut rt) is .Some(f) {
+            return f
+        }
+    }
+    for ci in 0..3u64 {
+        if !clients[ci].mounted {
+            let sd = clients[ci].seeded_env ?? fresh_seed(mut next_seed)
+            clients[ci].seeded_env = .Some(sd)
+            let prev_rev = clients[ci].room.persist_rev()
+            let before = snap_bytes_if_ready(clients[ci].room, clients[ci].scope)
+            let c = web.Cmds.new<()>()
+            let _ = clients[ci].room.mount(web.Env { seed: sd }, mut c)
+            clients[ci].mounted = true
+            if check_post_step("quiesce_mount", ci, mut clients[ci], prev_rev, before, .Strict, mut net, mut pushed_under) is .Some(f) {
+                return f
+            }
+        }
+    }
+
+    for _round in 0..64u64 {
+        let budget: u64 = 0u64
+        while !net.is_empty() && budget < 64u64 {
+            budget += 1u64
+            let pkt = net.remove(0u64) catch { NotFound => break }
+            if deliver_one_pkt(move pkt, mut srv, mut clients, mut net, mut pushed_under, mut rotated_since_save, pruned, mut rt) is .Some(f) {
+                return f
+            }
+        }
+        let any_work = false
+        for ci in 0..3u64 {
+            if clients[ci].pruned_stuck { continue }
+            // Timeout any in-flight request whose packet was dropped during chaos.
+            if clients[ci].room.inner.in_flight_push_id() is .Some(att) {
+                if !has_live_pkt_for(net, ci, clients[ci].epoch, att) {
+                    if step_room_msg("heal_push_timeout", ci, mut clients[ci], .PushReply { attempt: att, result: .Err(.Timeout) }, mut net, mut pushed_under, mut rotated_since_save, mut rt) is .Some(f) {
+                        return f
+                    }
+                    any_work = true
+                }
+            }
+            if clients[ci].room.inner.in_flight_pull_id() is .Some(att) {
+                if !has_live_pkt_for(net, ci, clients[ci].epoch, att) {
+                    if step_room_msg("heal_pull_timeout", ci, mut clients[ci], .PullReply { attempt: att, result: .Err(.Timeout) }, mut net, mut pushed_under, mut rotated_since_save, mut rt) is .Some(f) {
+                        return f
+                    }
+                    any_work = true
+                }
+            }
+            let st = clients[ci].room.status()
+            if st is .AuthPaused { .. } {
+                let prev_rev = clients[ci].room.persist_rev()
+                let before = snap_bytes_if_ready(clients[ci].room, clients[ci].scope)
+                let c = web.Cmds.new<()>()
+                let _ = clients[ci].room.resume(mut c)
+                if check_post_step("heal_resume", ci, mut clients[ci], prev_rev, before, .Strict, mut net, mut pushed_under) is .Some(f) {
+                    return f
+                }
+                any_work = true
+            }
+            let is_pruned = has_pruned(pruned, clients[ci].user, clients[ci].room.client_id())
+            if is_pruned && (st is .Stalled { .. } || st is .Retrying { .. }) {
+                let srv_th = srv.through_for(clients[ci].user, clients[ci].room.client_id())
+                if srv_th < clients[ci].room.inner.pulled_through() || srv_th < clients[ci].room.inner.pushed_through() {
+                    clients[ci].pruned_stuck = true
+                    continue
+                }
+            }
+            if clients[ci].room.timer_msg(.PushRetry) is .Some(msg) {
+                if step_room_msg("heal_push_retry", ci, mut clients[ci], move msg, mut net, mut pushed_under, mut rotated_since_save, mut rt) is .Some(f) {
+                    return f
+                }
+                any_work = true
+            }
+            if clients[ci].room.timer_msg(.PullRetry) is .Some(msg) {
+                if step_room_msg("heal_pull_retry", ci, mut clients[ci], move msg, mut net, mut pushed_under, mut rotated_since_save, mut rt) is .Some(f) {
+                    return f
+                }
+                any_work = true
+            }
+            if clients[ci].room.base_seq() != srv.seq()
+                || clients[ci].room.gen() != srv.gen()
+                || clients[ci].room.pending_len() > 0u64
+                || clients[ci].room.inner.is_awaiting_reconcile()
+                || clients[ci].room.inner.restored_max_op_id() > 0u64
+            {
+                if clients[ci].room.timer_msg(.FallbackPoll) is .Some(msg) {
+                    if step_room_msg("heal_poll", ci, mut clients[ci], move msg, mut net, mut pushed_under, mut rotated_since_save, mut rt) is .Some(f) {
+                        return f
+                    }
+                }
+                any_work = true
+            }
+        }
+        if !any_work && net.is_empty() { break }
+    }
+
+    // Check convergence and exact-once durability!
+    let srv_doc = srv.state().to_owned()
+    if srv_doc.bad_count != 0u64 {
+        return verify.Check.fail("quiesce", .Custom("bad_op_applied"), "bad_count=${srv_doc.bad_count}")
+    }
+    for ci in 0..3u64 {
+        if clients[ci].pruned_stuck { continue }
+        let is_pruned = has_pruned(pruned, clients[ci].user, clients[ci].room.client_id())
+        let srv_th = srv.through_for(clients[ci].user, clients[ci].room.client_id())
+        if is_pruned && srv_th < clients[ci].room.inner.pulled_through() && clients[ci].room.pending_len() == 0u64 {
+            // Clean client whose cursor was pruned ignores same-gen pulls with through < pulled_through.
+            continue
+        }
+        if clients[ci].room.inner.restored_max_op_id() != 0u64 {
+            return verify.Check.fail("quiesce", .Custom("restored_max_nonzero"), "ci=${ci} rmax=${clients[ci].room.inner.restored_max_op_id()} st=${clients[ci].room.status()} pruned=${is_pruned}")
+        }
+        if clients[ci].room.inner.is_awaiting_reconcile() {
+            return verify.Check.fail("quiesce", .Custom("still_awaiting_reconcile"), "ci=${ci} st=${clients[ci].room.status()} pruned=${is_pruned}")
+        }
+        if clients[ci].room.pending_len() != 0u64 {
+            return verify.Check.fail("quiesce", .Custom("pending_not_empty"), "ci=${ci} pend=${clients[ci].room.pending_len()} st=${clients[ci].room.status()} pruned=${is_pruned}")
+        }
+        if clients[ci].room.base().to_owned() != srv_doc || clients[ci].room.get().to_owned() != srv_doc {
+            return verify.Check.fail("quiesce", .Custom("state_diverged"), "ci=${ci} seq=${clients[ci].room.base_seq()}/${srv.seq()} gen=${clients[ci].room.gen()}/${srv.gen()}")
+        }
+        for i in 0..clients[ci].expected_good.len() {
+            let uid = clients[ci].expected_good[i]
+            let cnt = count_u64(srv_doc.applied, uid)
+            if cnt == 0u64 {
+                return verify.Check.fail("quiesce", .Custom("lost_edit"), "ci=${ci} uid=${uid}")
+            }
+        }
+    }
+    // Check no duplicate apply for any non-exempt uid.
+    for i in 0..srv_doc.applied.len() {
+        let uid = srv_doc.applied[i]
+        if count_u64(srv_doc.applied, uid) > 1u64 {
+            if dup_exempt_uids.contains(uid) { continue }
+            let via_pruned = for j in 0..pushed_under.len() {
+                if pushed_under[j].0 == uid {
+                    let cid = pushed_under[j].1
+                    if has_pruned(pruned, u1, cid) || has_pruned(pruned, u2, cid) { break true }
+                }
+            } else { false }
+            if !via_pruned {
+                return verify.Check.fail("quiesce", .Custom("duplicate_apply"), "uid=${uid} save_always=${save_always}")
+            }
+        }
+    }
+    verify.Check.Pass
+}
+
+test "web.sync chaos simulator converges across 400 persistence and fault trials" {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Reachable, "pre_mount_submit")
+    rt.expect(.Reachable, "submit_while_draining")
+    rt.expect(.Reachable, "room_seed")
+    rt.expect(.Reachable, "save_snapshot")
+    rt.expect(.Reachable, "crash_and_reload")
+    rt.expect(.Reachable, "async_idb_race")
+    rt.expect(.Reachable, "duplicate_restore")
+    rt.expect(.Reachable, "two_tab_clean_restore")
+    rt.expect(.Reachable, "restore_applied")
+    rt.expect(.Reachable, "restore_recovered_outbox")
+    rt.expect(.Reachable, "restore_skipped_dirty")
+    rt.expect(.Reachable, "restore_skipped_stale")
+    rt.expect(.Reachable, "client_rotated")
+    rt.expect(.Reachable, "dead_tab_push_delivered")
+    rt.expect(.Reachable, "packet_dup")
+    rt.expect(.Reachable, "packet_drop")
+    rt.expect(.Reachable, "inject_aborted")
+    rt.expect(.Reachable, "inject_401")
+    rt.expect(.Reachable, "stale_replica_pull")
+    rt.expect(.Reachable, "wrong_gen_changes")
+    rt.expect(.Reachable, "gen_bump")
+    rt.expect(.Reachable, "prune_cursor")
+    rt.expect(.Reachable, "outcome_rejected")
+    rt.expect(.Reachable, "wire_swap")
+    rt.expect(.Reachable, "hmr_restore")
+    rt.expect(.Reachable, "room_reset")
+    rt.expect(.Reachable, "entity_id_alloc")
+
+    let proof = verify.simulate_with(
+        "web_sync_persist_chaos",
+        .{ seed: 20261230u64, trials: 400u64, shrink_replays: 128u64 },
+        mut rt,
+        { mut t: std.Tape, mut r: verify.ReachTracker => run_persist_sim(mut t, mut r) },
+    )
+    provide { std.sys.Host } {
+        std.sys.Stdio.eprintln(rt.summary())
+    }
+    proof.assert_ok()
+    rt.assert_all()
+}
+
+test "web.sync chaos simulator fuzzes a single persistence trial" (seed: u64, mut t: std.Tape) {
+    let rt = verify.ReachTracker.new()
+    let chk = run_persist_sim(mut t, mut rt)
+    if chk is .Fail { op, kind, detail } {
+        std.test.fail_msg("seed=${seed} op=${op} kind=${kind.text()} detail=${detail}")
+    }
+}

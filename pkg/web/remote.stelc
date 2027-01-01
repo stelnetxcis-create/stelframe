@@ -1,0 +1,116 @@
+/// `Remote<T, E>` — three-state async value separating data presence from in-flight activity.
+/// Keeps the last good value visible during refreshes (`Ready { waiting: true }`) and across
+/// failed refreshes (`Failed { prev: .Some(v), .. }`). Pure, `std.Storable`, and `Wire`.
+namespace web
+
+@derive(Copy, Eq, Show, Wire)
+pub enum Remote<T, E = NetError> {
+    Initial { waiting: bool = false }
+    Ready { value: T, waiting: bool = false }
+    Failed { error: E, prev: Option<T> = .None, waiting: bool = false }
+}
+
+impl<T, E> Default for Remote<T, E> {
+    fn default() -> Self { .Initial { waiting: false } }
+}
+
+pub fn Remote.idle<T, E>() -> Remote<T, E> {
+    .Initial { waiting: false }
+}
+
+pub fn Remote.loading<T, E>() -> Remote<T, E> {
+    .Initial { waiting: true }
+}
+
+pub fn Remote.ready<T, E>(move value: T) -> Remote<T, E> {
+    .Ready { value: move value, waiting: false }
+}
+
+pub fn Remote.failed<T, E>(move error: E, move prev: Option<T> = .None) -> Remote<T, E> {
+    .Failed { error: move error, prev: move prev, waiting: false }
+}
+
+/// True whenever a request is currently in flight, regardless of variant.
+pub fn Remote.is_waiting<T, E>(r: Remote<T, E>) -> bool {
+    match r {
+        .Initial { waiting } => waiting,
+        .Ready { waiting, .. } => waiting,
+        .Failed { waiting, .. } => waiting,
+    }
+}
+
+/// True only during the initial load before any value or error has arrived.
+pub fn Remote.is_loading<T, E>(r: Remote<T, E>) -> bool {
+    match r {
+        .Initial { waiting } => waiting,
+        .Ready { .. } | .Failed { .. } => false,
+    }
+}
+
+/// True when refreshing while a `Ready` value is already present.
+pub fn Remote.is_refreshing<T, E>(r: Remote<T, E>) -> bool {
+    match r {
+        .Ready { waiting, .. } => waiting,
+        .Initial { .. } | .Failed { .. } => false,
+    }
+}
+
+/// Borrows the current `Ready` value, or the retained `prev` value after a failed refresh.
+pub fn Remote.value<T, E>(r: Remote<T, E>) -> Option<view T> from { r } {
+    match r {
+        .Ready { value, .. } => .Some(value),
+        .Failed { prev, .. } => {
+            let p: view Option<T> = prev
+            match p {
+                .Some(v) => .Some(v),
+                .None => .None,
+            }
+        },
+        .Initial { .. } => .None,
+    }
+}
+
+/// Borrows the error when in `Failed`.
+pub fn Remote.error<T, E>(r: Remote<T, E>) -> Option<view E> from { r } {
+    match r {
+        .Failed { error, .. } => .Some(error),
+        .Initial { .. } | .Ready { .. } => .None,
+    }
+}
+
+/// Marks a request as in flight while preserving the current variant, value, and `prev`.
+pub fn Remote.begin<T: Storable, E: Storable>(mut r: Remote<T, E>) {
+    let cur = std.mem.replace(mut r, .Initial { waiting: true })
+    r = match move cur {
+        .Initial { .. } => .Initial { waiting: true },
+        .Ready { value, .. } => .Ready { value: move value, waiting: true },
+        .Failed { error, prev, .. } => .Failed { error: move error, prev: move prev, waiting: true },
+    }
+}
+
+/// Transitions to `Ready` with `waiting = false`.
+pub fn Remote.succeed<T, E>(mut r: Remote<T, E>, move value: T) {
+    r = .Ready { value: move value, waiting: false }
+}
+
+/// Transitions to `Failed` with `waiting = false`, moving `Ready.value` into `prev`
+/// and preserving an existing `Failed.prev` across consecutive failures.
+pub fn Remote.fail<T: Storable, E: Storable>(mut r: Remote<T, E>, move error: E) {
+    let cur = std.mem.replace(mut r, .Initial { waiting: false })
+    let prev: Option<T> = match move cur {
+        .Ready { value, .. } => .Some(move value),
+        .Failed { prev: old, .. } => move old,
+        .Initial { .. } => .None,
+    }
+    r = .Failed { error: move error, prev: move prev, waiting: false }
+}
+
+/// Clears `waiting` without discarding the current variant, value, or `prev` (e.g. on cancel/abort).
+pub fn Remote.stop<T: Storable, E: Storable>(mut r: Remote<T, E>) {
+    let cur = std.mem.replace(mut r, .Initial { waiting: false })
+    r = match move cur {
+        .Initial { .. } => .Initial { waiting: false },
+        .Ready { value, .. } => .Ready { value: move value, waiting: false },
+        .Failed { error, prev, .. } => .Failed { error: move error, prev: move prev, waiting: false },
+    }
+}

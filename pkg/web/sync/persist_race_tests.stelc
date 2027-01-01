@@ -1,0 +1,376 @@
+/// Regression tests for post-restore client_id rotation (late in-flight push race),
+/// mid-drain BWSY v1 saves, duplicate restore_bytes, pruned-cursor pulls, and discard_head.
+namespace web.sync
+
+priv fn seed_server_through_4(
+    mut server: sync.ServerCore<Counter, CounterOp, CounterOp>,
+    user: sync.UserId,
+    old_cid: sync.ClientId,
+) -> Vec<u8> fails { NotFound, sync.ServerError } {
+    let c = web.Cmds.new<()>()
+    let t1 = Room.seeded<Counter, CounterOp, CounterOp>("/sync/race", Counter { n: 0i64 })
+    let _ = t1.mount(web.Env { seed: (old_cid.hi, old_cid.lo) }, mut c)
+    deliver_pull(mut t1, server, user, mut c)?
+    for _i in 0..4u64 {
+        let _ = t1.submit(.Add(1i64), mut c)
+        let _ = flush_push(mut t1, mut server, user, mut c)?
+    }
+    deliver_pull(mut t1, server, user, mut c)?
+    assert server.state().n == 4i64
+    assert server.through_for(user, old_cid) == 4u64
+
+    // Submit op 5 (Add(50)) and save snapshot holding ONLY op 5 (before old page also pushes op 6).
+    let (id5, _) = t1.submit(.Add(50i64), mut c)
+    assert id5.raw == 5u64
+    match t1.save_bytes(opts()) {
+        .Ok(b) => b,
+        .Err(_) => fail NotFound {},
+    }
+}
+
+test "P1 #1: late in-flight push [5, 6] from old page never drops post-restore edit N" {
+    let user = sync.UserId.new(1u64)
+    let old_cid = sync.ClientId.new(0x1111u64, 0x2222u64)
+    let server = sync.ServerCore.new<Counter, CounterOp, CounterOp>(Counter { n: 0i64 })
+    let snap5 = seed_server_through_4(mut server, user, old_cid)?
+
+    // Reload from snapshot holding op 5 (even if env.seed collides with old_cid, derive distinct!).
+    let c = web.Cmds.new<()>()
+    let r = Room.seeded<Counter, CounterOp, CounterOp>("/sync/race", Counter { n: 0i64 })
+    assert r.restore_bytes(snap5, mut c, opts()) == .Ok(.Applied)
+    let _ = r.mount(web.Env { seed: (old_cid.hi, old_cid.lo) }, mut c)
+    let (id_n, _) = r.submit(.Add(700i64), mut c)
+    assert id_n.raw == 6u64
+    assert r.get().n == 754i64 // 4 + 50 + 700 optimistic
+    assert r.push_request().is_none()
+
+    // First pull returns through=4: push MUST contain ONLY [5], NOT N!
+    deliver_pull(mut r, server, user, mut c)?
+    assert r.client_id() == old_cid
+    let s_mid = r.inner.to_snapshot()
+    let .Some((push5_att, push5_ops)) = s_mid.in_flight_push else { assert false; return }
+    assert push5_ops.len() == 1u64
+    assert push5_ops[0u64].id == 5u64 && push5_ops[0u64].op == .Add(50i64)
+    assert r.inner.restored_max_op_id() == 5u64
+
+    // Old page's late in-flight push [5, 6] commits on the server (through becomes 6).
+    let _old = server.push(sync.OpenPolicy {}, user, sync.PushRequest {
+        client: old_cid,
+        schema: 1u32,
+        ops: [
+            sync.PushOp { id: 5u64, op: .Add(50i64) },
+            sync.PushOp { id: 6u64, op: .Add(60i64) },
+        ],
+    })?
+    assert server.state().n == 114i64 // 4 + 50 + 60
+    assert server.through_for(user, old_cid) == 6u64
+
+    // Deliver our push [5] (deduped by server, returns through=6).
+    let out5 = server.push(sync.OpenPolicy {}, user, sync.PushRequest {
+        client: old_cid,
+        schema: 1u32,
+        ops: move push5_ops,
+    })?
+    assert out5.response.through == 6u64
+    let _ = r.step(.PushReply { attempt: push5_att, result: .Ok(json_resp(out5.response)) }, mut c)
+    // pushed_through is capped at restored_max_op_id (5); N is still held and NOT pushed.
+    assert r.inner.pushed_through() == 5u64
+    assert r.push_request().is_none()
+    assert r.client_id() == old_cid
+
+    // Pull returns through=6: drops op 5 (capped at 5), keeps N, rotates to fresh client_id != old.
+    deliver_pull(mut r, server, user, mut c)?
+    let fresh_cid = r.client_id()
+    assert fresh_cid != old_cid && !fresh_cid.is_zero()
+    assert r.inner.restored_max_op_id() == 0u64
+    assert r.pending_len() == 1u64
+    assert r.get().n == 814i64 // 4 + 50 + 60 + 700
+
+    // N is pushed as id=1 under fresh_cid; server ends up with 5, 6, AND N.
+    let sent_n = flush_push(mut r, mut server, user, mut c)?
+    assert sent_n.len() == 1u64
+    assert sent_n[0u64].id == 1u64 && sent_n[0u64].op == .Add(700i64)
+    assert server.state().n == 814i64
+    deliver_pull(mut r, server, user, mut c)?
+    assert r.pending_len() == 0u64
+    assert r.base().n == 814i64
+}
+
+test "P1 #1: BWSY v1 save/restore while draining and between on_push_ok and on_pull_ok" {
+    let user = sync.UserId.new(1u64)
+    let old_cid = sync.ClientId.new(0x3333u64, 0x4444u64)
+    let server = sync.ServerCore.new<Counter, CounterOp, CounterOp>(Counter { n: 0i64 })
+    let snap5 = seed_server_through_4(mut server, user, old_cid)?
+
+    let c = web.Cmds.new<()>()
+    let r = Room.seeded<Counter, CounterOp, CounterOp>("/sync/race", Counter { n: 0i64 })
+    assert r.restore_bytes(snap5, mut c, opts()) == .Ok(.Applied)
+    let _ = r.mount(web.Env { seed: (0x5555u64, 0x6666u64) }, mut c)
+    let _ = r.submit(.Add(700i64), mut c)
+    deliver_pull(mut r, server, user, mut c)? // through=4, awaiting_reconcile=false, push [5] in flight
+
+    // (a) Save while push [5] is in flight and N is held: restored_max_op_id must stay 5 (not 6).
+    let .Ok(mid_flight_bytes) = r.save_bytes(opts()) else { assert false; return }
+    let r_mid = Room.seeded<Counter, CounterOp, CounterOp>("/sync/race", Counter { n: 0i64 })
+    assert r_mid.restore_bytes(mid_flight_bytes, mut c, opts()) == .Ok(.Applied)
+    assert r_mid.inner.restored_max_op_id() == 5u64
+    assert r_mid.pending_len() == 2u64
+
+    // Also verify web.Wire v5 round-trip preserves fresh_client_id.
+    let w = web.WireOut.new()
+    web.Wire.put<Room<Counter, CounterOp>>(r, mut w)
+    let wi = web.WireIn.new(w.into_vec())
+    let r_wire = web.Wire.take<Room<Counter, CounterOp>>(mut wi)?
+    assert r_wire.inner.to_snapshot().fresh_client_id == sync.ClientId.new(0x5555u64, 0x6666u64)
+
+    // Old page commits [5, 6]; then deliver push [5] ack with through=6 (and a stray rejection for 6).
+    let _old = server.push(sync.OpenPolicy {}, user, sync.PushRequest {
+        client: old_cid,
+        schema: 1u32,
+        ops: [
+            sync.PushOp { id: 5u64, op: .Add(50i64) },
+            sync.PushOp { id: 6u64, op: .Add(60i64) },
+        ],
+    })?
+    let p_att = r.inner.in_flight_push_id() ?? fail NotFound {}
+    let ack = sync.PushResponse {
+        through: 10u64, // even far past next_op_id=7, must be capped at restored_max_op_id=5
+        rejected: [sync.RejectedOp { id: 6u64, reason: "old-page-op" }],
+    }
+    let outs = r.step(.PushReply { attempt: p_att, result: .Ok(json_resp(ack)) }, mut c)
+    assert outs.is_empty() // stray rejection for id=6 must NOT drop held N@6
+    assert r.pending_len() == 2u64
+    assert r.inner.pushed_through() == 5u64
+
+    // (b) Save right between on_push_ok and on_pull_ok, then reload into a brand-new room!
+    let .Ok(between_bytes) = r.save_bytes(opts()) else { assert false; return }
+    let r2 = Room.seeded<Counter, CounterOp, CounterOp>("/sync/race", Counter { n: 0i64 })
+    assert r2.restore_bytes(between_bytes, mut c, opts()) == .Ok(.Applied)
+    assert r2.inner.restored_max_op_id() == 5u64
+    assert r2.inner.pushed_through() == 5u64
+    assert r2.pending_len() == 2u64
+
+    let _ = r2.mount(web.Env { seed: (0x7777u64, 0x8888u64) }, mut c)
+    deliver_pull(mut r2, server, user, mut c)? // through=6 -> drops 5, rotates to (0x7777, 0x8888)
+    assert r2.client_id() == sync.ClientId.new(0x7777u64, 0x8888u64)
+    let sent = flush_push(mut r2, mut server, user, mut c)?
+    assert sent.len() == 1u64 && sent[0u64].id == 1u64 && sent[0u64].op == .Add(700i64)
+    assert server.state().n == 814i64
+
+    // (c) Saving after rotation persists the fresh client_id normally.
+    let .Ok(post_rot) = r2.save_bytes(opts()) else { assert false; return }
+    let r3 = Room.seeded<Counter, CounterOp, CounterOp>("/sync/race", Counter { n: 0i64 })
+    assert r3.restore_bytes(post_rot, mut c, opts()) == .Ok(.Applied)
+    assert r3.client_id() == sync.ClientId.new(0x7777u64, 0x8888u64)
+    assert r3.inner.restored_max_op_id() == 1u64
+}
+
+test "P1 #1: gen_changed snapshot while draining caps drop and rotates once restored ops drain" {
+    let c = web.Cmds.new<()>()
+    let bytes = craft_snap("user:1", "/sync/gc", (0x10u64, 0x20u64), 0u64, 0u64, 2u64, 1u64, [1u64])
+    let r = Room.seeded<Counter, CounterOp, CounterOp>("/sync/gc", Counter { n: 0i64 })
+    assert r.restore_bytes(bytes, mut c, opts()) == .Ok(.Applied)
+    let _ = r.mount(web.Env { seed: (0x99u64, 0x88u64) }, mut c)
+    let _ = r.submit(.Add(50i64), mut c) // local id 2 (post-restore)
+
+    let att = r.inner.in_flight_pull_id() ?? fail NotFound {}
+    let new_gen: sync.PullResponse<Counter, CounterOp> = .{
+        seq: 1u64,
+        through: 5u64, // > restored_max_op_id (1); must drop only op 1, NOT Add(50)@2
+        body: .Snapshot { state: Counter { n: 200i64 } },
+        gen: 9u64,
+    }
+    let _ = r.step(.PullReply { attempt: att, result: .Ok(json_resp(new_gen)) }, mut c)
+    assert r.client_id() == sync.ClientId.new(0x99u64, 0x88u64)
+    assert r.pending_len() == 1u64
+    assert r.get().n == 250i64
+    let snap = r.inner.to_snapshot()
+    let .Some((_, sent)) = snap.in_flight_push else { assert false; return }
+    assert sent.len() == 1u64 && sent[0u64].id == 1u64 && sent[0u64].op == .Add(50i64)
+}
+
+test "P2 #2: duplicate restore_bytes does not duplicate ops or block saves; clean restore preserves counters" {
+    let c = web.Cmds.new<()>()
+    let src1 = Room.seeded<Counter, CounterOp, CounterOp>("/sync/dup", Counter { n: 10i64 }, 2u64, 1u64)
+    let _ = src1.mount(web.Env { seed: (0xa1u64, 0xb1u64) }, mut c)
+    let _ = src1.submit(.Add(5i64), mut c)
+    let .Ok(dirty1) = src1.save_bytes(opts()) else { assert false; return }
+
+    let src2 = Room.seeded<Counter, CounterOp, CounterOp>("/sync/dup", Counter { n: 10i64 }, 2u64, 1u64)
+    let _ = src2.mount(web.Env { seed: (0xa2u64, 0xb2u64) }, mut c)
+    let _ = src2.submit(.Add(9i64), mut c)
+    let .Ok(dirty2) = src2.save_bytes(opts()) else { assert false; return }
+
+    // Calling restore_bytes twice with the same dirty snapshot before mount is a no-op (not blocked).
+    let r = Room.seeded<Counter, CounterOp, CounterOp>("/sync/dup", Counter { n: 0i64 })
+    assert r.restore_bytes(dirty1, mut c, opts()) == .Ok(.Applied)
+    assert r.restore_bytes(dirty1, mut c, opts()) == .Ok(.SkippedStale { skipped_pending: 0u64 })
+    assert r.pending_len() == 1u64
+    assert r.get().n == 15i64
+    assert !r.is_persist_blocked()
+    assert r.save_bytes(opts()).is_ok()
+
+    // A *different* dirty snapshot before mount must NOT merge into the already-seeded room.
+    assert r.restore_bytes(dirty2, mut c, opts()) == .Ok(.SkippedDirty { skipped_pending: 1u64 })
+    assert r.pending_len() == 1u64
+    assert r.is_persist_blocked()
+
+    // Restoring a newer clean snapshot on an already-started room preserves client_id & OpId cursors.
+    let src_clean = Room.seeded<Counter, CounterOp, CounterOp>("/sync/dup", Counter { n: 99i64 }, 10u64, 1u64)
+    let _ = src_clean.mount(web.Env { seed: (0xc1u64, 0xd1u64) }, mut c)
+    let .Ok(clean10) = src_clean.save_bytes(opts()) else { assert false; return }
+
+    let started = Room.seeded<Counter, CounterOp, CounterOp>("/sync/dup", Counter { n: 10i64 }, 2u64, 1u64)
+    let _ = started.mount(web.Env { seed: (0xe1u64, 0xf1u64) }, mut c)
+    let att = started.inner.in_flight_pull_id() ?? fail NotFound {}
+    let pull4: sync.PullResponse<Counter, CounterOp> = .{
+        seq: 3u64,
+        through: 4u64,
+        body: .Changes { from_seq: 2u64, events: [] },
+        gen: 1u64,
+    }
+    let _ = started.step(.PullReply { attempt: att, result: .Ok(json_resp(pull4)) }, mut c)
+    assert started.inner.pulled_through() == 4u64
+    assert started.inner.pushed_through() == 4u64
+    assert started.inner.next_op_id().raw == 5u64
+
+    assert started.restore_bytes(clean10, mut c, opts()) == .Ok(.Applied)
+    assert started.base_seq() == 10u64 && started.base().n == 99i64
+    assert started.client_id() == sync.ClientId.new(0xe1u64, 0xf1u64)
+    assert started.inner.pulled_through() == 4u64
+    assert started.inner.pushed_through() == 4u64
+    assert started.inner.next_op_id().raw == 5u64
+}
+
+test "P2 #3: ignored pull with through < pulled_through (pruned cursor) does not hang in Syncing" {
+    let c = web.Cmds.new<()>()
+    let user = sync.UserId.new(1u64)
+    let old_cid = sync.ClientId.new(0x41u64, 0x42u64)
+
+    // (a) Unpushed restored op 5 (pulled=4, pushed=4) + held post-restore op N@6.
+    let bytes = craft_snap("user:1", "/sync/prune", (old_cid.hi, old_cid.lo), 4u64, 4u64, 6u64, 5u64, [5u64])
+    let r = Room.seeded<Counter, CounterOp, CounterOp>("/sync/prune", Counter { n: 0i64 })
+    assert r.restore_bytes(bytes, mut c, opts()) == .Ok(.Applied)
+    let _ = r.mount(web.Env { seed: (0x51u64, 0x52u64) }, mut c)
+    let _ = r.submit(.Add(99i64), mut c)
+    assert r.inner.is_awaiting_reconcile()
+    assert r.push_request().is_none()
+
+    // Server pruned cursor and returns through=0 < pulled_through=4 on the same gen.
+    let p_att = r.inner.in_flight_pull_id() ?? fail NotFound {}
+    let pruned_pull: sync.PullResponse<Counter, CounterOp> = .{
+        seq: 0u64,
+        through: 0u64,
+        body: .Changes { from_seq: 0u64, events: [] },
+        gen: 1u64,
+    }
+    let _ = r.step(.PullReply { attempt: p_att, result: .Ok(json_resp(pruned_pull)) }, mut c)
+    assert !r.inner.is_awaiting_reconcile()
+    // Releases ONLY restored op 5 (not N@6), surfacing Gap on a pruned server instead of hanging.
+    let snap = r.inner.to_snapshot()
+    let .Some((push_att, sent)) = snap.in_flight_push else { assert false; return }
+    assert sent.len() == 1u64 && sent[0u64].id == 5u64
+    let pruned_srv = sync.ServerCore.new<Counter, CounterOp, CounterOp>(Counter { n: 10i64 })
+    let push_res = try pruned_srv.push(sync.OpenPolicy {}, user, sync.PushRequest {
+        client: old_cid,
+        schema: 1u32,
+        ops: move sent,
+    })
+    assert push_res == .Err(.Gap { expected: 1u64, got: 5u64 })
+    let _ = r.step(.PushReply { attempt: push_att, result: .Err(.Status(409u16, "gap")) }, mut c)
+    assert r.status() is .Retrying { .. }
+
+    // (b) Already-pushed restored op 5 (pulled=4, pushed=5): schedules PullRetry with backoff (no spin).
+    let bytes_acked = craft_snap("user:1", "/sync/prune", (old_cid.hi, old_cid.lo), 4u64, 5u64, 6u64, 5u64, [5u64])
+    let r2 = Room.seeded<Counter, CounterOp, CounterOp>("/sync/prune", Counter { n: 0i64 })
+    assert r2.restore_bytes(bytes_acked, mut c, opts()) == .Ok(.Applied)
+    let _ = r2.mount(web.Env { seed: (0x61u64, 0x62u64) }, mut c)
+    let p2 = r2.inner.in_flight_pull_id() ?? fail NotFound {}
+    let _ = r2.step(.PullReply { attempt: p2, result: .Ok(json_resp(pruned_pull)) }, mut c)
+    assert !r2.inner.is_awaiting_reconcile()
+    assert r2.push_request().is_none()
+    assert r2.pull_request().is_none()
+    assert r2.inner.is_pull_backoff()
+    assert r2.timer_msg(.PullRetry).is_some()
+    assert r2.status() is .Retrying { .. }
+}
+
+test "P2 #4: discard_head is a no-op while awaiting_reconcile" {
+    let c = web.Cmds.new<()>()
+    let old_cid = sync.ClientId.new(0x71u64, 0x72u64)
+    let new_cid = sync.ClientId.new(0x81u64, 0x82u64)
+    let bytes = craft_snap("user:1", "/sync/dh", (old_cid.hi, old_cid.lo), 0u64, 0u64, 3u64, 2u64, [1u64, 2u64])
+    let r = Room.seeded<Counter, CounterOp, CounterOp>("/sync/dh", Counter { n: 0i64 })
+    assert r.restore_bytes(bytes, mut c, opts()) == .Ok(.Applied)
+    let _ = r.mount(web.Env { seed: (0x91u64, 0x92u64) }, mut c)
+    assert r.inner.is_awaiting_reconcile()
+
+    // SameClientId still fails; a fresh ClientId is a no-op while awaiting_reconcile.
+    assert (try r.inner.discard_head(old_cid)).is_err()
+    let st = r.inner.discard_head(new_cid)?
+    assert st.effects.is_empty() && st.outcomes.is_empty()
+    assert r.inner.client_id() == old_cid
+    assert r.inner.is_awaiting_reconcile()
+    assert r.inner.restored_max_op_id() == 2u64
+    assert r.inner.pending_len() == 2u64
+
+    // Once the first pull clears awaiting_reconcile, discard_head succeeds and clears fresh_client_id.
+    let att = r.inner.in_flight_pull_id() ?? fail NotFound {}
+    let pull0: sync.PullResponse<Counter, CounterOp> = .{
+        seq: 0u64,
+        through: 0u64,
+        body: .Changes { from_seq: 0u64, events: [] },
+        gen: 1u64,
+    }
+    let _ = r.step(.PullReply { attempt: att, result: .Ok(json_resp(pull0)) }, mut c)
+    assert !r.inner.is_awaiting_reconcile()
+    let st2 = r.inner.discard_head(new_cid)?
+    assert st2.outcomes.len() == 1u64
+    assert r.inner.client_id() == new_cid
+    assert r.inner.pending_len() == 1u64
+    assert r.inner.restored_max_op_id() == 0u64
+    assert r.inner.to_snapshot().fresh_client_id.is_zero()
+}
+
+test "deferred client_id rotation on push timeout bumps persist_rev" {
+    let c = web.Cmds.new<()>()
+    let old_cid = sync.ClientId.new(0xa1u64, 0xa2u64)
+    let bytes = craft_snap("user:1", "/sync/rot-err", (old_cid.hi, old_cid.lo), 0u64, 0u64, 2u64, 1u64, [1u64])
+    let r = Room.seeded<Counter, CounterOp, CounterOp>("/sync/rot-err", Counter { n: 0i64 })
+    assert r.restore_bytes(bytes, mut c, opts()) == .Ok(.Applied)
+    let _ = r.mount(web.Env { seed: (0xb1u64, 0xb2u64) }, mut c)
+    let _ = r.submit(CounterOp.Add(9i64), mut c)
+
+    // First pull (through=0) clears awaiting_reconcile and puts push [1] in flight.
+    let pull_att1 = r.inner.in_flight_pull_id() ?? fail NotFound {}
+    let pull0: sync.PullResponse<Counter, CounterOp> = .{
+        seq: 0u64,
+        through: 0u64,
+        body: .Changes { from_seq: 0u64, events: [] },
+        gen: 1u64,
+    }
+    let _ = r.step(.PullReply { attempt: pull_att1, result: .Ok(json_resp(pull0)) }, mut c)
+    let push_att = r.inner.in_flight_push_id() ?? fail NotFound {}
+
+    // A poke triggers a pull returning through=1 while push [1] is still in flight;
+    // op 1 is dropped and rotation is deferred until the push finishes.
+    let live_att = r.live_attempt ?? fail NotFound {}
+    let _ = r.step(.Live { attempt: live_att, event: .Event { name: "poke", data: "{\"seq\":1}", id: "" } }, mut c)
+    let pull_att2 = r.inner.in_flight_pull_id() ?? fail NotFound {}
+    let pull1: sync.PullResponse<Counter, CounterOp> = .{
+        seq: 1u64,
+        through: 1u64,
+        body: .Changes { from_seq: 0u64, events: [sync.StampedEvent { seq: 1u64, event: CounterOp.Add(1i64) }] },
+        gen: 1u64,
+    }
+    let _ = r.step(.PullReply { attempt: pull_att2, result: .Ok(json_resp(pull1)) }, mut c)
+    assert r.inner.client_id() == old_cid
+    r.mark_saved(r.persist_rev())
+    assert !r.is_dirty()
+
+    // Push [1] times out: rotation to the fresh client_id must mark the room dirty.
+    let _ = r.step(.PushReply { attempt: push_att, result: .Err(.Timeout) }, mut c)
+    assert r.inner.client_id() != old_cid
+    assert r.inner.restored_max_op_id() == 0u64
+    assert r.is_dirty()
+}

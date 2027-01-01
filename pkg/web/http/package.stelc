@@ -1,0 +1,14 @@
+/// Thin adapter connecting `pkg/http` to `stelframe` SSR, CSP, CSRF, static assets, and SSE.
+Package {
+    name: "web.http"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "sync" }
+        Dep { name: "web.runtime" }
+        Dep { name: "web.auth" }
+        Dep { name: "http", source: .Stelc, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "brotli", source: .Stelc }
+    ]
+}

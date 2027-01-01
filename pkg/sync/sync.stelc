@@ -1,0 +1,13 @@
+/// Pure, transport-neutral push/pull/poke synchronization core.
+///
+/// - [[Overlay]]: standalone optimistic state overlay with monotonic [[OpId]], O(1) zero-clone
+///   [[Overlay.get]] when idle, and prefix-only [[Overlay.confirm]] for REST/Rung 2 callers.
+/// - [[Room]]: client state machine (`Room<S, Op, Event = Op>`) returning plain-data [[Effect]]s
+///   and [[Outcome]]s in [[Step]]. Only `Pull` mutates `base` and drops accepted ops; only explicit
+///   server `rejected` entries auto-drop an op.
+/// - [[ServerCore]]: pure in-memory reference server enforcing the state-plus-short-tail contract,
+///   `(UserId, ClientId)`-keyed deduplication, idempotent rejection receipts, and per-user event
+///   filtering and snapshot projection.
+/// - Wire types ([[PushRequest]], [[PushResponse]], [[PullRequest]], [[PullResponse]], [[Poke]])
+///   derive `std.Json` with named fields and named enum tags.
+namespace sync

@@ -1,0 +1,5 @@
+target/
+.stelc/
+*.db
+*.db-wal
+*.db-shm

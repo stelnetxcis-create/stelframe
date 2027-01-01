@@ -1,0 +1,203 @@
+/// Zero-`Attrs` `View` fast paths and semantic HTML element helpers.
+namespace web
+
+// ── Zero-`Attrs` fast paths ──────────────────────────────────────────────────
+
+@inline(never)
+priv fn open_cls(mut c: ViewCore, tag: str, class: str) {
+    if use_ssr_sink(c) {
+        SsrSink.open_cls(mut c.ssr, tag, class)
+        return
+    }
+    if ViewCore.is_route(c) { return }
+    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    let tsp = Tree.intern(mut c.tree, tag)
+    let ao = c.tree.attrs.len().to_u32()
+    let ho = c.tree.handlers.len().to_u32()
+    let idx = Tree.push_node(mut c.tree, parent, Node.new(.Elem, tsp, 0u64, ao, ho))
+    c.open_stack.push(idx)
+    if !class.is_empty() {
+        Tree.push_attr_unchecked(mut c.tree, idx.to_u64(), "class", class)
+    }
+}
+
+@inline(never)
+priv fn open_bare(mut c: ViewCore, tag: str) {
+    open_cls(mut c, tag, "")
+}
+
+@inline(never)
+priv fn emit_cls_text(mut c: ViewCore, tag: str, class: str, text: str) {
+    if use_ssr_sink(c) {
+        SsrSink.push_cls_text(mut c.ssr, tag, class, text)
+        return
+    }
+    if ViewCore.is_route(c) { return }
+    open_cls(mut c, tag, class)
+    ViewCore.push_text(mut c, text)
+    ViewCore.close_el(mut c, false)
+}
+
+@inline(never)
+priv fn emit_void_tag(mut c: ViewCore, tag: str, class: str) {
+    if ViewCore.is_route(c) { return }
+    open_cls(mut c, tag, class)
+    ViewCore.close_el(mut c, false)
+}
+
+@inline(never)
+priv fn emit_option(mut c: ViewCore, value: str, label: str, selected: bool) {
+    if ViewCore.is_route(c) { return }
+    open_bare(mut c, "option")
+    ViewCore.set_attr_known(mut c, "value", value)
+    if selected {
+        ViewCore.set_bool_prop(mut c, "selected", true)
+    }
+    ViewCore.push_text(mut c, label)
+    ViewCore.close_el(mut c, false)
+}
+
+/// Opens `tag` with no attributes, runs `body`, and closes it.
+/// Avoids constructing a default `Attrs` value at each call site for smaller `wasm32` code size.
+pub fn View.tag<M>(mut v: View<M>, tag: str, body: (mut View<M>) -> ()) {
+    if v.route_done() { return }
+    open_bare(mut v.core, tag)
+    body(mut v)
+    ViewCore.close_el(mut v.core, false)
+}
+
+/// Opens `tag`, sets `class` when non-empty, runs `body`, and closes it.
+/// Avoids constructing a default `Attrs` value at each call site for smaller `wasm32` code size.
+pub fn View.cls<M>(mut v: View<M>, tag: str, class: str, body: (mut View<M>) -> ()) {
+    if v.route_done() { return }
+    open_cls(mut v.core, tag, class)
+    body(mut v)
+    ViewCore.close_el(mut v.core, false)
+}
+
+/// Opens `tag`, sets `class` when non-empty, emits `text`, and closes it.
+/// Avoids constructing a default `Attrs` value or closure at each call site for smaller `wasm32` code size.
+pub fn View.cls_text<M>(mut v: View<M>, tag: str, class: str, text: str) {
+    emit_cls_text(mut v.core, tag, class, text)
+}
+
+/// Emits a void or childless element (such as `hr`, `br`, or `wbr`) with an optional `class`.
+/// Avoids constructing a default `Attrs` value at each call site for smaller `wasm32` code size.
+pub fn View.void_tag<M>(mut v: View<M>, tag: str, class: str = "") {
+    emit_void_tag(mut v.core, tag, class)
+}
+
+// ── Tables ───────────────────────────────────────────────────────────────────
+
+/// Emits `<table>`. Inside hydrated islands, wrap rows in explicit `View.thead`, `View.tbody`, or
+/// `View.tfoot` so the HTML parser does not insert an unexpected `<tbody>` during hydration.
+pub fn View.table<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("table", a, body) }
+pub fn View.thead<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("thead", a, body) }
+pub fn View.tbody<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("tbody", a, body) }
+pub fn View.tfoot<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("tfoot", a, body) }
+pub fn View.tr<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("tr", a, body) }
+pub fn View.th<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("th", a, body) }
+pub fn View.td<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("td", a, body) }
+
+// ── Forms & controls ─────────────────────────────────────────────────────────
+
+pub fn View.select<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("select", a, body) }
+
+/// Emits `<option value="...">label</option>`, setting the `selected` property (and SSR `selected`
+/// attribute) when `selected` is true. Diffed against the previous tree, matching `View.checkbox`
+/// and `View.field`.
+pub fn View.option<M>(mut v: View<M>, value: str, label: str, selected: bool = false) {
+    emit_option(mut v.core, value, label, selected)
+}
+
+/// Sends `send(value)` when the open element fires a `change` event (such as `<select>` or `<input>`).
+/// Reports `value` only; use `View.checkbox` for checkboxes. For `<select multiple>`, reports only
+/// the first selected option's value.
+pub fn View.on_change<M>(mut v: View<M>, send: (move str) -> M) {
+    if ViewCore.register_handler(mut v.core, EV_CHANGE, 0u8) {
+        let ev = decode_raw<InputEvent>(v.core.payload) ?? InputEvent { value: std.text.from_utf8_lossy(v.core.payload) }
+        v.routed.push(send(move ev.value))
+    }
+}
+
+// ── Disclosure & lists ───────────────────────────────────────────────────────
+
+/// Emits `<details>`, adding the boolean `open` attribute when `open` is true. Diffed against the
+/// previous tree, matching `View.checkbox` and `View.field`.
+pub fn View.details<M>(mut v: View<M>, a: Attrs = Attrs {}, open: bool = false, body: (mut View<M>) -> ()) {
+    if v.route_done() { return }
+    let had_key = ViewCore.open_el(mut v.core, "details", a)
+    if open {
+        ViewCore.set_attr_known(mut v.core, "open", "")
+    }
+    body(mut v)
+    ViewCore.close_el(mut v.core, had_key)
+}
+
+pub fn View.summary<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("summary", a, body) }
+pub fn View.dl<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("dl", a, body) }
+pub fn View.dt<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("dt", a, body) }
+pub fn View.dd<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("dd", a, body) }
+pub fn View.ol<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("ol", a, body) }
+
+// ── Typography & structure ───────────────────────────────────────────────────
+
+pub fn View.h4<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h4", a, body) }
+pub fn View.h5<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h5", a, body) }
+pub fn View.h6<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h6", a, body) }
+pub fn View.kbd<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("kbd", a, body) }
+pub fn View.blockquote<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("blockquote", a, body) }
+pub fn View.figure<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("figure", a, body) }
+pub fn View.figcaption<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("figcaption", a, body) }
+pub fn View.small<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("small", a, body) }
+pub fn View.strong<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("strong", a, body) }
+pub fn View.em<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("em", a, body) }
+pub fn View.mark<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("mark", a, body) }
+pub fn View.time<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("time", a, body) }
+pub fn View.hr<M>(mut v: View<M>, a: Attrs = Attrs {}) { v.leaf("hr", a) }
+pub fn View.br<M>(mut v: View<M>, a: Attrs = Attrs {}) { v.leaf("br", a) }
+
+// ── Buttons ──────────────────────────────────────────────────────────────────
+
+/// Emits `<button type="button">` with a child slot (for example an icon plus label) that sends
+/// `msg` when clicked.
+pub fn View.button_with<M>(
+    mut v: View<M>,
+    key: str,
+    move msg: M,
+    o: ButtonOptions = ButtonOptions {},
+    body: (mut View<M>) -> (),
+) {
+    if v.route_done() { return }
+    let had_key = ViewCore.open_el(mut v.core, "button", Attrs {
+        key,
+        class: o.class,
+        label: o.label,
+        title: o.title,
+        disabled: o.disabled,
+    })
+    ViewCore.set_attr_known(mut v.core, "type", "button")
+    let flags: u8 = if o.stop { 2u8 } else { 0u8 }
+    if ViewCore.register_handler(mut v.core, EV_CLICK, flags) {
+        v.routed.push(move msg)
+        ViewCore.close_el(mut v.core, had_key)
+        return
+    }
+    body(mut v)
+    ViewCore.close_el(mut v.core, had_key)
+}
+
+/// Emits a message-less `<button type="button">` wired to a Tier 1 `Tap` action with a child slot.
+pub fn View.tap_button<M>(
+    mut v: View<M>,
+    move tap: Tap,
+    a: Attrs = Attrs {},
+    body: (mut View<M>) -> (),
+) {
+    if v.route_done() { return }
+    let had_key = ViewCore.open_el(mut v.core, "button", a)
+    ViewCore.set_attr_known(mut v.core, "type", "button")
+    v.tap(move tap)
+    body(mut v)
+    ViewCore.close_el(mut v.core, had_key)
+}

@@ -1,0 +1,109 @@
+/// HTTP serving helpers for embedded `web.runtime` JS bundles with ETag, 304, HEAD, and compression.
+namespace web.http
+
+priv fn if_none_match_matches(header_val: str, etag: str) -> bool {
+    if header_val.is_empty() { return false }
+    let parts = header_val.split(",")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if item.is_empty() { continue }
+        if item == "*" { return true }
+        let tag = if item.starts_with("W/") {
+            item[2u64..item.len()]
+        } else {
+            item[0u64..item.len()]
+        }
+        if tag == etag { return true }
+    }
+    false
+}
+
+/// Serves an embedded `web.runtime` JS bundle by exact filename (`name`), or returns `.None`
+/// when `name` does not match a known hashed or unhashed runtime bundle.
+///
+/// Sets `Content-Type: text/javascript; charset=utf-8`, `X-Content-Type-Options: nosniff`,
+/// `Vary: Accept-Encoding`, a representation-specific `ETag` (`"<hash>"`, `"<hash>-br"`, or
+/// `"<hash>-gz"`), and `Cache-Control: public, max-age=31536000, immutable` for hashed names
+/// or `public, max-age=0, must-revalidate` for unhashed names. Supports `If-None-Match` (304),
+/// `HEAD` (`http.Body.SizedEmpty` matching `GET`'s `Content-Length` per RFC 9110 §8.6), and
+/// `br`/`gzip` compression. Compresses on cache miss to keep embedded `web.runtime` assets free
+/// of binary blobs; hashed URLs are `immutable` for 1 year and `304` skips compression.
+pub fn serve_runtime(req: http.Request, name: str) -> Option<http.Response> {
+    let .Some(m) = web.runtime.lookup(name) else { return .None }
+    let is_head = match req.method() {
+        .Get => false,
+        .Head => true,
+        _ => return .Some(http.Response.wrong_method("GET, HEAD")),
+    }
+    let cc = if m.immutable {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=0, must-revalidate"
+    }
+    let (enc, etag) = if m.body.len() > 256u64 && accepts_brotli(req) {
+        ("br", "\"${m.hash}-br\"")
+    } else if m.body.len() > 256u64 && accepts_gzip(req) {
+        ("gzip", "\"${m.hash}-gz\"")
+    } else {
+        ("", "\"${m.hash}\"")
+    }
+
+    if req.header("If-None-Match") is .Some(inm) {
+        if if_none_match_matches(inm, etag) {
+            return .Some(
+                http.Response.empty(304u16)
+                    .with_header("ETag", etag)
+                    .with_header("Cache-Control", cc)
+                    .with_header("Vary", "Accept-Encoding")
+                    .with_header("X-Content-Type-Options", "nosniff"),
+            )
+        }
+    }
+
+    let body = if enc == "br" {
+        let encoded = brotli.compress(std.bytes.of_str(m.body))
+        if is_head { http.Body.SizedEmpty(encoded.len()) } else { http.Body.Bytes(move encoded) }
+    } else if enc == "gzip" {
+        let encoded = std.compress.gzip.compress_level(std.bytes.of_str(m.body), 4u8)
+        if is_head { http.Body.SizedEmpty(encoded.len()) } else { http.Body.Bytes(move encoded) }
+    } else if is_head {
+        if m.body.is_empty() { http.Body.Empty } else { http.Body.SizedEmpty(m.body.len()) }
+    } else {
+        http.Body.Text(m.body.clone())
+    }
+    let base = http.Response { status: 200u16, content_type: "", headers: "", body: move body }
+
+    let resp = base
+        .with_content_type("text/javascript; charset=utf-8")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("ETag", etag)
+        .with_header("Cache-Control", cc)
+        .with_header("Vary", "Accept-Encoding")
+    if !enc.is_empty() {
+        .Some(resp.with_header("Content-Encoding", enc))
+    } else {
+        .Some(resp)
+    }
+}
+
+/// Serves an embedded `web.runtime` JS bundle when `req`'s path starts with `prefix`
+/// (default `"/assets/"`), returning `.None` for non-matching paths, nested segments, or
+/// unknown bundle names.
+pub fn serve_runtime_prefix(req: http.Request, prefix: str = "/assets/") -> Option<http.Response> {
+    let path = std.text.from_utf8_slice(req.path()) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let end: u64 = prefix.len()
+    while end > 0u64 && prefix.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let norm = if end == 0u64 {
+        "/"
+    } else {
+        let base = prefix[0u64..end]
+        "${base}/"
+    }
+    if !path.starts_with(norm) { return .None }
+    let name = path[norm.len()..path.len()].clone()
+    serve_runtime(req, name)
+}

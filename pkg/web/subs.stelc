@@ -1,0 +1,371 @@
+/// Declarative, non-DOM subscriptions (`Subs<M>`) driven by `App.listen`.
+/// Never stored in `std.hot`; rebuilt transiently to collect descriptors after commit
+/// and to route `IN_FETCH`, `IN_SSE`, `IN_TIMER`, `IN_ROUTE`, and `IN_SHORTCUT`
+/// without re-running `draw`.
+namespace web
+
+pub struct StreamOptions {
+    /// Named SSE `event:` frames to subscribe to. Defaults to `["message"]` when empty.
+    pub events: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub enum StreamEvent {
+    Open
+    Event { id: str, name: str, data: str }
+    Retrying(u32)
+    Stopped(u16)
+}
+
+priv enum SubTarget {
+    Collect
+    Fetch { id: RequestId }
+    Sse { key: str }
+    Timer { key: str }
+    Shortcut { id: str }
+    Route
+    Visible { on: bool }
+    Online { on: bool }
+    Host { kind: u8, key: str }
+}
+
+priv struct SubCore {
+    pub is_route: bool
+    pub is_ssr: bool
+    pub target: SubTarget
+    pub payload: Vec<u8>
+    pub prefix: str
+    pub sse_decls: Vec<SseDecl>
+    pub timer_decls: Vec<TimerDecl>
+    pub shortcut_decls: Vec<ShortcutDecl>
+    pub host_decls: Vec<HostSubDecl>
+    pub wants_route: bool
+    pub wants_visible: bool
+    pub wants_online: bool
+    pub wants_net: bool
+    pub wants_host: bool
+    pub fetch_claimed: bool
+}
+
+priv fn sub_core_collect(is_ssr: bool) -> SubCore {
+    SubCore {
+        is_route: false,
+        is_ssr,
+        target: .Collect,
+        payload: [],
+        prefix: "",
+        sse_decls: [],
+        timer_decls: [],
+        shortcut_decls: [],
+        host_decls: [],
+        wants_route: false,
+        wants_visible: false,
+        wants_online: false,
+        wants_net: false,
+        wants_host: false,
+        fetch_claimed: false,
+    }
+}
+
+priv fn sub_core_route(move target: SubTarget, move payload: Vec<u8>) -> SubCore {
+    SubCore {
+        is_route: true,
+        is_ssr: false,
+        target: move target,
+        payload: move payload,
+        prefix: "",
+        sse_decls: [],
+        timer_decls: [],
+        shortcut_decls: [],
+        host_decls: [],
+        wants_route: false,
+        wants_visible: false,
+        wants_online: false,
+        wants_net: false,
+        wants_host: false,
+        fetch_claimed: false,
+    }
+}
+
+/// Transient subscription collector and router passed to `App.listen`.
+pub struct Subs<M> {
+    priv core: SubCore
+    priv routed: Vec<M>
+    priv fallback: Vec<M>
+}
+
+/// Creates an empty subscription collector (useful in pure `App.listen` unit tests).
+pub fn Subs.new<M>() -> Subs<M> {
+    subs_collect<M>(false)
+}
+
+priv fn subs_collect<M>(is_ssr: bool) -> Subs<M> {
+    Subs { core: sub_core_collect(is_ssr), routed: [], fallback: [] }
+}
+
+priv fn subs_route<M>(move target: SubTarget, move payload: Vec<u8>) -> Subs<M> {
+    Subs { core: sub_core_route(move target, move payload), routed: [], fallback: [] }
+}
+
+/// Finalizes a routing pass. Targeted `Subs.response(id, ...)` claims suppress any
+/// catch-all `Subs.responses` messages regardless of registration order.
+priv fn subs_finish_route<M>(move sub: Subs<M>) -> Vec<M> {
+    let Subs { core, routed, fallback } = sub
+    if core.fetch_claimed || fallback.is_empty() { return routed }
+    for m in move fallback { routed.push(move m) }
+    routed
+}
+
+priv const MAX_RESP_HEADERS: u64 = 64u64
+priv const MAX_RESP_HEADER_BYTES: u64 = 16384u64
+
+priv fn decode_fetch_headers(move r: WireIn) -> Vec<(str, str)> {
+    if r.remaining() < 2u64 { return [] }
+    let raw_n = (r.u16() ?? 0u16).to_u64()
+    let n = if raw_n > MAX_RESP_HEADERS { MAX_RESP_HEADERS } else { raw_n }
+    let out: Vec<(str, str)> = []
+    let used: u64 = 0u64
+    for _i in 0..n {
+        let .Ok(k) = try { r.str()? } else { break }
+        let .Ok(v) = try { r.str()? } else { break }
+        let sz = k.len() + v.len()
+        if used + sz > MAX_RESP_HEADER_BYTES { break }
+        used += sz
+        out.push((move k, move v))
+    }
+    out
+}
+
+priv fn decode_fetch_payload(payload: [u8]) -> Result<Response, NetError> {
+    // Reads in place: `payload` holds the whole body, so only the body itself is copied out.
+    let r = std.bytes.Reader.new(payload)
+    let ok = r.u8() ?? 0u8
+    let status = r.u16_le() ?? 0u16
+    let n = r.u32_le() ?? 0u32
+    let body = (r.take(n.to_u64()) ?? []).to_vec()
+    if ok == 1u8 {
+        if status >= 200u16 && status < 300u16 {
+            let headers = decode_fetch_headers(WireIn.new(payload[r.pos()..]))
+            .Ok(Response { status, headers: move headers, body })
+        } else {
+            .Err(.Status(status, std.text.from_utf8_lossy(body)))
+        }
+    } else if ok == 2u8 {
+        .Err(.Aborted)
+    } else if ok == 3u8 {
+        .Err(.Timeout)
+    } else if ok == 4u8 {
+        .Err(.TooLarge)
+    } else if ok == 5u8 {
+        .Err(.NoContent)
+    } else if ok == 6u8 {
+        .Err(.Decode(std.text.from_utf8_lossy(body)))
+    } else {
+        .Err(.Offline)
+    }
+}
+
+/// Appends one length-prefixed segment so any scope path + leaf key is uniquely decodable
+/// (no collisions across root vs nested scopes, empty keys, `: `, `/`, or NUL bytes).
+priv fn scoped_key(prefix: str, seg: str) -> str {
+    "${prefix}${seg.len()}:${seg}"
+}
+
+priv fn duration_ms(wait: std.time.Duration) -> u32 {
+    if wait.ns <= 0i64 { return 0u32 }
+    let ms = wait.ns / 1_000_000i64
+    if ms > 0xffff_ffffi64 { 0xffff_ffffu32 } else { ms.to_u32() }
+}
+
+/// Claims the HTTP reply for a single `RequestId`.
+/// Takes precedence over any catch-all `Subs.responses` in the same `listen` pass
+/// (including across `Subs.scope`), regardless of call order.
+pub fn Subs.response<M>(mut sub: Subs<M>, id: RequestId, f: (move Result<Response, NetError>) -> M) {
+    if sub.core.is_route {
+        if sub.core.target is .Fetch { id: got } && got == id {
+            sub.core.fetch_claimed = true
+            let res = decode_fetch_payload(sub.core.payload)
+            sub.routed.push(f(move res))
+        }
+        return
+    }
+    sub.core.wants_net = true
+}
+
+/// Receives HTTP replies (and synthetic `NetError.Aborted` on lost HMR requests)
+/// for requests started via `Cmds.fetch` that were not claimed by `Subs.response`.
+pub fn Subs.responses<M>(mut sub: Subs<M>, f: (RequestId, move Result<Response, NetError>) -> M) {
+    if sub.core.is_route {
+        if !sub.core.fetch_claimed && sub.core.target is .Fetch { id } {
+            let res = decode_fetch_payload(sub.core.payload)
+            sub.fallback.push(f(id, move res))
+        }
+        return
+    }
+    sub.core.wants_net = true
+}
+
+/// Subscribes to a Server-Sent Events stream while declared.
+/// Omitting `key` on a later commit closes the stream.
+/// Pass `events: ["delta", "done"]` for custom `event:` names; defaults to `["message"]`.
+pub fn Subs.events<M>(
+    mut sub: Subs<M>,
+    key: str,
+    url: str,
+    o: StreamOptions = StreamOptions {},
+    f: (move StreamEvent) -> M,
+) {
+    let full_key = scoped_key(sub.core.prefix, key)
+    if sub.core.is_route {
+        let hit = match sub.core.target { .Sse { key: k } => k == full_key, _ => false }
+        if hit {
+            let r = WireIn.new(sub.core.payload)
+            let tag = r.u8() ?? 0u8
+            let ev: StreamEvent = if tag == 0u8 {
+                .Open
+            } else if tag == 1u8 {
+                let id = r.str() ?? ""
+                let name = r.str() ?? "message"
+                let data = r.str() ?? ""
+                .Event { id, name, data }
+            } else if tag == 2u8 {
+                .Retrying(r.u32() ?? 1u32)
+            } else {
+                .Stopped(r.u16() ?? 0u16)
+            }
+            sub.routed.push(f(move ev))
+        }
+        return
+    }
+    sub.core.wants_net = true
+    if !sub.core.is_ssr {
+        let names: Vec<str> = if o.events.is_empty() { ["message"] } else { o.events.clone() }
+        sub.core.sse_decls.push(SseDecl { key: move full_key, url: url.clone(), events: move names })
+    }
+}
+
+/// Subscribes to browser history navigation and same-origin link clicks inside the app root.
+pub fn Subs.route<R: Route + Storable, M>(mut sub: Subs<M>, f: (move R) -> M) {
+    if sub.core.is_route {
+        if sub.core.target is .Route {
+            let path = std.text.from_utf8_lossy(sub.core.payload)
+            let parsed_opt = Route.parse<R>(path)
+            match move parsed_opt {
+                .Some(parsed) => sub.routed.push(f(move parsed)),
+                .None => (),
+            }
+        }
+        return
+    }
+    sub.core.wants_net = true
+    if !sub.core.is_ssr {
+        sub.core.wants_route = true
+    }
+}
+
+/// Subscribes to page visibility changes (`document` `visibilitychange`), delivering
+/// `true` when `document.visibilityState === "visible"` and `false` otherwise.
+pub fn Subs.visible<M>(mut sub: Subs<M>, f: (bool) -> M) {
+    if sub.core.is_route {
+        if sub.core.target is .Visible { on } { sub.routed.push(f(on)) }
+        return
+    }
+    sub.core.wants_net = true
+    if !sub.core.is_ssr { sub.core.wants_visible = true }
+}
+
+/// Subscribes to browser connectivity changes (`window` `online` / `offline`), delivering
+/// `navigator.onLine`.
+pub fn Subs.online<M>(mut sub: Subs<M>, f: (bool) -> M) {
+    if sub.core.is_route {
+        if sub.core.target is .Online { on } { sub.routed.push(f(on)) }
+        return
+    }
+    sub.core.wants_net = true
+    if !sub.core.is_ssr { sub.core.wants_online = true }
+}
+
+priv fn sub_timer<M>(mut sub: Subs<M>, key: str, wait: std.time.Duration, repeat: bool, move msg: M) {
+    let full_key = scoped_key(sub.core.prefix, key)
+    if sub.core.is_route {
+        let hit = match sub.core.target { .Timer { key: k } => k == full_key, _ => false }
+        if hit { sub.routed.push(move msg) }
+        return
+    }
+    sub.core.wants_net = true
+    if !sub.core.is_ssr {
+        sub.core.timer_decls.push(TimerDecl { key: move full_key, ms: duration_ms(wait), repeat })
+    }
+}
+
+/// Fires `msg` once after `wait` while `(key, wait)` stays declared.
+pub fn Subs.after<M>(mut sub: Subs<M>, key: str, wait: std.time.Duration, move msg: M) {
+    sub_timer(mut sub, key, wait, false, move msg)
+}
+
+/// Fires `msg` repeatedly every `wait` while `(key, wait)` stays declared.
+/// Re-armed after each tick completes so slow frames never overlap.
+pub fn Subs.every<M>(mut sub: Subs<M>, key: str, wait: std.time.Duration, move msg: M) {
+    sub_timer(mut sub, key, wait, true, move msg)
+}
+
+/// Returns the declared delay/interval in milliseconds for timer `key` (`Subs.after` or
+/// `Subs.every`) in the current scope, or `.None` if not declared (useful in unit tests).
+pub fn Subs.timer_ms<M>(sub: Subs<M>, key: str) -> Option<u32> {
+    let full_key = scoped_key(sub.core.prefix, key)
+    let found: Option<u32> = .None
+    for i in 0..sub.core.timer_decls.len() {
+        let d = sub.core.timer_decls[i]
+        if d.key == full_key { found = .Some(d.ms) }
+    }
+    found
+}
+
+/// Returns `true` when timer `key` (`Subs.after` or `Subs.every`) is declared in the current scope.
+pub fn Subs.has_timer<M>(sub: Subs<M>, key: str) -> bool {
+    sub.timer_ms(key) is .Some(_)
+}
+
+/// Subscribes to a global `window` keyboard shortcut while declared.
+/// `key` is a DOM `KeyboardEvent.key` (e.g. `"/"`, `"Escape"`, `"k"` — single characters
+/// match case-insensitively). Modifiers and behavior are configured via `ShortcutOptions`.
+/// Unlike `KEY_DOWN`, matching and `preventDefault()` run synchronously in JS per key; pass
+/// `ignore_inputs: false` to intercept keys such as `ArrowDown`/`ArrowUp` without moving the caret.
+pub fn Subs.shortcut<M>(
+    mut sub: Subs<M>,
+    key: str,
+    move msg: M,
+    o: ShortcutOptions = ShortcutOptions {},
+) {
+    let flags = o.flags()
+    let id = "${key}:${flags}"
+    if sub.core.is_route {
+        if sub.routed.is_empty() {
+            let hit = match sub.core.target { .Shortcut { id: sid } => sid == id, _ => false }
+            if hit { sub.routed.push(move msg) }
+        }
+        return
+    }
+    sub.core.wants_net = true
+    if !sub.core.is_ssr {
+        sub.core.shortcut_decls.push(ShortcutDecl { id, key: key.clone(), flags })
+    }
+}
+
+/// Runs a child feature's subscriptions under an isolated `key` prefix (length-prefixed so
+/// SSE and timer keys never collide across siblings, nesting depths, or root) and lifts any
+/// routed child messages into `M`.
+pub fn Subs.scope<M, C>(mut sub: Subs<M>, key: str, lift: (move C) -> M, body: (mut Subs<C>) -> ()) {
+    let core = std.mem.replace(mut sub.core, sub_core_collect(false))
+    let prev_prefix = std.mem.replace(mut core.prefix, "")
+    core.prefix = scoped_key(prev_prefix, key)
+    let child = Subs<C> { core: move core, routed: [], fallback: [] }
+    body(mut child)
+    let Subs { core: next_core, routed, fallback } = child
+    next_core.prefix = move prev_prefix
+    sub.core = move next_core
+    for cm in move routed { sub.routed.push(lift(move cm)) }
+    if !sub.core.fetch_claimed {
+        for cm in move fallback { sub.fallback.push(lift(move cm)) }
+    }
+}

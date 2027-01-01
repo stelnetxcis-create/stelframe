@@ -1,0 +1,10 @@
+/// Pure-Stelc Cloudflare Worker port of stelc-lang.org's edge handler (zero user JS).
+Package {
+    name: "stelc_lang_worker"
+    src: "."
+    entry: "bl_worker.root"
+    deps: [Dep { name: "web", caps: [] }]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_http_*"] }
+}

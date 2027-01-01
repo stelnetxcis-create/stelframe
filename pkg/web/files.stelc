@@ -1,0 +1,502 @@
+/// Opt-in local file reading, pure `multipart/form-data` encoding, safe client-side downloads,
+/// and opaque-origin sandboxed `<iframe>` helpers (`caps: []`, zero `unsafe`, zero FFI).
+/// Commands and replies multiplex over `OP_CMD_HOST` (47) and `IN_HOST` (11) into lazy
+/// `js/stelc-host.js` so apps that never call them pay zero bytes in `stelc-boot*.min.js`.
+namespace web
+
+// ── Local file reading (#81) ─────────────────────────────────────────────────
+
+/// One local file read from an `<input type="file">` via `Cmds.read_files`.
+@derive(Eq, Show)
+pub struct FileData {
+    pub name: str
+    pub mime: str
+    pub size: u64
+    pub last_modified_ms: i64
+    pub bytes: Vec<u8>
+}
+
+/// Decodes `f.bytes` as strict UTF-8, returning `.None` if the bytes are not valid UTF-8.
+pub fn FileData.text(f: FileData) -> Option<str> {
+    let s = std.text.from_utf8(f.bytes) catch { std.Malformed { .. } => return .None }
+    .Some(move s)
+}
+
+/// Limits enforced before and after reading files from `<input type="file">`.
+/// `max_bytes` caps both each individual file and the combined total across all selected files.
+@derive(Copy, Eq, Show)
+pub struct ReadFilesOptions {
+    pub max_bytes: u64 = 10_485_760u64
+    pub max_files: u32 = 16u32
+}
+
+/// Failure delivered to `Subs.files` when `Cmds.read_files` cannot complete.
+@derive(Eq, Show)
+pub enum FileError {
+    NotFound
+    TooLarge { name: str, size: u64, max: u64 }
+    TooMany { count: u32, max: u32 }
+    ReadFailed(str)
+}
+
+/// Reads the selected files from an `<input type="file">` matching `target`.
+/// Receive the one-shot result via `Subs.files(key, ...)`.
+pub fn Cmds.read_files<M>(
+    mut c: Cmds<M>,
+    key: str,
+    target: Target,
+    o: ReadFilesOptions = ReadFilesOptions {},
+) {
+    let w = WireOut.with_capacity(28u64 + key.len())
+    w.str(key)
+    put_target(mut w, target)
+    w.u64(o.max_bytes)
+    w.u32(o.max_files)
+    push_host_cmd(mut c, HC_READ_FILES, w.into_vec())
+}
+
+// Minimum encoded byte size of one `FileData` entry:
+// name len (4) + mime len (4) + size (8) + last_modified_ms (8) + bytes len (4).
+priv const MIN_FILE_ENTRY_BYTES: u64 = 28u64
+
+/// Takes one length-prefixed field as a view, without copying it.
+priv fn take_field(mut r: std.bytes.Reader) -> [u8] fails { WireError } {
+    let .Some(n) = r.u32_le() else { fail .UnexpectedEof }
+    let .Some(field) = r.take(n.to_u64()) else { fail .UnexpectedEof }
+    field
+}
+
+priv fn take_str(mut r: std.bytes.Reader) -> str fails { WireError } {
+    let raw = take_field(mut r)?
+    std.bytes.to_str(raw) catch { std.Malformed { .. } => fail .BadUtf8 }
+}
+
+priv fn decode_files_reply(payload: [u8]) -> Result<Vec<FileData>, FileError> fails { WireError } {
+    let r = std.bytes.Reader.new(payload)
+    let tag = r.u8() ?? fail .UnexpectedEof
+    let res: Result<Vec<FileData>, FileError> = if tag == 0u8 {
+        let count = (r.u32_le() ?? fail .UnexpectedEof).to_u64()
+        if count > r.remaining() / MIN_FILE_ENTRY_BYTES { fail .UnexpectedEof }
+        let out = Vec.with_capacity<FileData>(count)
+        for _i in 0..count {
+            let name = take_str(mut r)?
+            let mime = take_str(mut r)?
+            let size = r.u64_le() ?? fail .UnexpectedEof
+            let last_modified_ms = r.i64_le() ?? fail .UnexpectedEof
+            let bytes = take_field(mut r)?.to_vec()
+            out.push(FileData {
+                name: move name,
+                mime: move mime,
+                size,
+                last_modified_ms,
+                bytes: move bytes,
+            })
+        }
+        .Ok(move out)
+    } else if tag == 1u8 {
+        .Err(.NotFound)
+    } else if tag == 2u8 {
+        let name = take_str(mut r)?
+        let size = r.u64_le() ?? fail .UnexpectedEof
+        let max = r.u64_le() ?? fail .UnexpectedEof
+        .Err(.TooLarge { name: move name, size, max })
+    } else if tag == 3u8 {
+        let count = r.u32_le() ?? fail .UnexpectedEof
+        let max = r.u32_le() ?? fail .UnexpectedEof
+        .Err(.TooMany { count, max })
+    } else if tag == 4u8 {
+        let msg = take_str(mut r)?
+        .Err(.ReadFailed(move msg))
+    } else {
+        fail .BadTag
+    }
+    if r.remaining() != 0u64 { fail .BadData }
+    res
+}
+
+/// Receives the one-shot reply for `Cmds.read_files(key, ...)`.
+/// Truncated, malformed, or trailing-byte payloads are dropped without routing a message.
+pub fn Subs.files<M>(mut sub: Subs<M>, key: str, send: (move Result<Vec<FileData>, FileError>) -> M) {
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_FILES_REPLY, key) {
+            let .Ok(res) = try { decode_files_reply(sub.core.payload)? } else { return }
+            sub.routed.push(send(move res))
+        }
+        return
+    }
+    sub.core.wants_host = true
+}
+
+// ── Pure `multipart/form-data` builder (#81) ─────────────────────────────────
+
+/// One file part queued in a `Multipart` body.
+@derive(Eq, Show)
+pub struct MultipartFile {
+    pub field_name: str
+    pub filename: str
+    pub mime: str
+    pub bytes: Vec<u8>
+}
+
+/// Pure `multipart/form-data` builder (`caps: []`) compatible with `Cmds.fetch`.
+/// `encode` and `to_request` guarantee the chosen boundary never appears in any field or file.
+@derive(Eq, Show)
+pub struct Multipart {
+    priv boundary: str
+    priv fields: Vec<(str, str)>
+    priv files: Vec<MultipartFile>
+}
+
+/// Creates an empty `Multipart` builder. When `boundary` is empty (or contains unsafe
+/// characters), a deterministic collision-free `----stelframe-<hex>` boundary is chosen.
+pub fn Multipart.new(boundary: str = "") -> Multipart {
+    Multipart { boundary: boundary.clone(), fields: [], files: [] }
+}
+
+/// Appends a text form field part.
+pub fn Multipart.field(mut m: Multipart, name: str, value: str) {
+    m.fields.push((name.clone(), value.clone()))
+}
+
+/// Appends a binary file part. `field_name`, `filename`, and `mime` are sanitized on encode.
+pub fn Multipart.file(
+    mut m: Multipart,
+    field_name: str,
+    filename: str,
+    mime: str,
+    move bytes: Vec<u8>,
+) {
+    m.files.push(MultipartFile {
+        field_name: field_name.clone(),
+        filename: filename.clone(),
+        mime: mime.clone(),
+        bytes: move bytes,
+    })
+}
+
+priv fn is_mime_token_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '&'
+        || b == '^' || b == '_' || b == '.' || b == '+' || b == '-'
+}
+
+priv fn is_mime_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_mime_token_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn sanitize_mime(raw: str) -> str {
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 32u8 || b >= 127u8 { return "application/octet-stream" }
+    }
+    let s = raw.trim()
+    if s.is_empty() { return "application/octet-stream" }
+    let slash = s.find("/") ?? s.len()
+    if slash >= s.len() { return "application/octet-stream" }
+    let ty = s[0u64..slash]
+    let rest = s[(slash + 1u64)..s.len()]
+    let semi = rest.find(";") ?? rest.len()
+    let sub = rest[0u64..semi].trim()
+    if !is_mime_token(ty) || !is_mime_token(sub) {
+        return "application/octet-stream"
+    }
+    s.clone()
+}
+
+/// Encodes a `Content-Disposition` quoted-string parameter using WHATWG `multipart/form-data`
+/// escaping (`"` -> `%22`, `\r` -> `%0D`, `\n` -> `%0A`, `\` preserved), stripping other ASCII
+/// controls so header values can never contain raw CRLF.
+priv fn push_quoted_param(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("%22") }
+        else if b == '\r' { out.push_str("%0D") }
+        else if b == '\n' { out.push_str("%0A") }
+        else if b < 32u8 || b == 127u8 { continue }
+        else { out.push_byte(b) }
+    }
+}
+
+priv fn is_safe_boundary(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > 64u64 { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn hex_u64(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((v >> shift) & 15u64).to_u8()
+        out.push_byte(hex_digit(nib))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@overflow(wrap)
+priv fn hash_bytes(seed: u64, data: [u8]) -> u64 {
+    let h = seed
+    for i in 0..data.len() {
+        h = (h ^ data[i].to_u64()) * FNV_PRIME
+    }
+    h
+}
+
+priv fn hash_multipart(m: Multipart) -> u64 {
+    let h = wire_hash(FNV_OFFSET, m.boundary)
+    h = wire_mix(h, m.fields.len())
+    for i in 0..m.fields.len() {
+        h = wire_hash(h, m.fields[i].0)
+        h = wire_mix(h, m.fields[i].1.len())
+        h = wire_hash(h, m.fields[i].1)
+    }
+    h = wire_mix(h, m.files.len())
+    for i in 0..m.files.len() {
+        let f = m.files[i]
+        h = wire_hash(h, f.field_name)
+        h = wire_hash(h, f.filename)
+        h = wire_hash(h, f.mime)
+        h = wire_mix(h, f.bytes.len())
+        h = hash_bytes(h, f.bytes)
+    }
+    h
+}
+
+priv fn bytes_contains_str(hay: [u8], needle: str) -> bool {
+    let n = needle.len()
+    if n == 0u64 { return true }
+    let h = hay.len()
+    if h < n { return false }
+    let first = needle.byte(0u64)
+    let limit = h - n
+    for i in 0..(limit + 1u64) {
+        if hay[i] == first {
+            let matched = for j in 1u64..n {
+                if hay[i + j] != needle.byte(j) { break false }
+            } else { true }
+            if matched { return true }
+        }
+    }
+    false
+}
+
+priv fn multipart_contains(m: Multipart, cand: str) -> bool {
+    for i in 0..m.fields.len() {
+        if m.fields[i].0.contains(cand) || m.fields[i].1.contains(cand) { return true }
+    }
+    for i in 0..m.files.len() {
+        let f = m.files[i]
+        if f.field_name.contains(cand) || f.filename.contains(cand) || f.mime.contains(cand) {
+            return true
+        }
+        if bytes_contains_str(f.bytes, cand) { return true }
+    }
+    false
+}
+
+/// Picks a boundary absent from all raw field/file inputs. After 4 collisions on a custom
+/// boundary, switches to the deterministic hashed `----stelframe-<16hex>` form to avoid
+/// quadratic probing. Sanitized header values (`name`, `filename`, `Content-Type`) cannot
+/// contain raw CRLF, so only `\r\n--<boundary>` can delimit parts.
+priv fn resolve_boundary(m: Multipart) -> str {
+    let has_custom = is_safe_boundary(m.boundary)
+    let seed = hash_multipart(m)
+    let cand = if has_custom { m.boundary.clone() } else { "----stelframe-${hex_u64(seed)}" }
+    let attempt: u64 = 0u64
+    while multipart_contains(m, cand) {
+        attempt += 1u64
+        if has_custom && attempt <= 4u64 {
+            let next = "${m.boundary}-${attempt}"
+            if next.len() <= 70u64 {
+                cand = move next
+                continue
+            }
+        }
+        cand = "----stelframe-${hex_u64(wire_mix(seed, attempt))}"
+    }
+    cand
+}
+
+/// Returns the `Content-Type` header value (`multipart/form-data; boundary=...`) for `m`.
+pub fn Multipart.content_type(m: Multipart) -> str {
+    "multipart/form-data; boundary=${resolve_boundary(m)}"
+}
+
+/// Encodes `m` into `(content_type_header, body_bytes)` with a collision-free boundary.
+pub fn Multipart.encode(m: Multipart) -> (str, Vec<u8>) {
+    let boundary = resolve_boundary(m)
+    let cap: u64 = boundary.len() + 8u64
+    for i in 0..m.fields.len() {
+        cap += boundary.len() + 64u64 + m.fields[i].0.len() + m.fields[i].1.len()
+    }
+    for i in 0..m.files.len() {
+        let f = m.files[i]
+        cap += boundary.len() + 96u64 + f.field_name.len() + f.filename.len() + f.mime.len() + f.bytes.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..m.fields.len() {
+        out.push_str("--")
+        out.push_str(boundary)
+        out.push_str("\r\nContent-Disposition: form-data; name=\"")
+        push_quoted_param(mut out, m.fields[i].0)
+        out.push_str("\"\r\n\r\n")
+        out.push_str(m.fields[i].1)
+        out.push_str("\r\n")
+    }
+    for i in 0..m.files.len() {
+        let f = m.files[i]
+        let mime = sanitize_mime(f.mime)
+        out.push_str("--")
+        out.push_str(boundary)
+        out.push_str("\r\nContent-Disposition: form-data; name=\"")
+        push_quoted_param(mut out, f.field_name)
+        out.push_str("\"; filename=\"")
+        push_quoted_param(mut out, f.filename)
+        out.push_str("\"\r\nContent-Type: ")
+        out.push_str(mime)
+        out.push_str("\r\n\r\n")
+        out.push_bytes(f.bytes)
+        out.push_str("\r\n")
+    }
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("--\r\n")
+    let ct = "multipart/form-data; boundary=${boundary}"
+    (move ct, std.bytes.Bytes.into_vec(move out))
+}
+
+/// Converts `m` into a `Request` with `Body.Bytes` and exact `"Content-Type"` header casing
+/// so `stelc-net.js` replaces its default `application/octet-stream` header.
+pub fn Multipart.to_request(move m: Multipart, url: str, method: Method = .Post) -> Request {
+    let (ct, body) = m.encode()
+    Request {
+        method,
+        url: url.clone(),
+        body: .Bytes(move body),
+        headers: [("Content-Type", move ct)],
+    }
+}
+
+// ── Safe client-side download (#38) ──────────────────────────────────────────
+
+/// Options for `Cmds.download`.
+@derive(Eq, Show)
+pub struct DownloadOptions {
+    pub mime: str = "application/octet-stream"
+}
+
+/// Triggers a client-side download of `data` via a detached `<a download>` and a
+/// short-lived `blob:` URL. Never navigates the page.
+pub fn Cmds.download<M>(
+    mut c: Cmds<M>,
+    filename: str,
+    data: [u8],
+    o: DownloadOptions = DownloadOptions {},
+) {
+    let mime = sanitize_mime(o.mime)
+    let w = WireOut.with_capacity(12u64 + filename.len() + mime.len() + data.len())
+    w.str(filename)
+    w.str(mime)
+    w.bytes(data)
+    push_host_cmd(mut c, HC_DOWNLOAD, w.into_vec())
+}
+
+/// Triggers a client-side download of UTF-8 `text` via `Cmds.download`.
+pub fn Cmds.download_text<M>(
+    mut c: Cmds<M>,
+    filename: str,
+    text: str,
+    mime: str = "text/plain;charset=utf-8",
+) {
+    let bytes = std.bytes.of_str(text)
+    c.download(filename, bytes, DownloadOptions { mime: mime.clone() })
+}
+
+// ── Safe sandboxed `<iframe>` (#79) ──────────────────────────────────────────
+
+/// Strict allowlist of `sandbox` permissions for `View.sandbox_frame` and `Cmds.set_sandbox_html`.
+/// Intentionally omits `allow-same-origin`, `allow-top-navigation`, and
+/// `allow-popups-to-escape-sandbox` so the frame always runs in an opaque unique origin.
+@derive(Copy, Eq, Show)
+pub struct SandboxOptions {
+    pub allow_scripts: bool = false
+    pub allow_forms: bool = false
+    pub allow_popups: bool = false
+    pub allow_modals: bool = false
+}
+
+/// Encodes `o` as the 4-bit wire mask consumed by `HC_SANDBOX_HTML`.
+pub fn SandboxOptions.flags(o: SandboxOptions) -> u8 {
+    (if o.allow_scripts { 1u8 } else { 0u8 })
+        | (if o.allow_forms { 2u8 } else { 0u8 })
+        | (if o.allow_popups { 4u8 } else { 0u8 })
+        | (if o.allow_modals { 8u8 } else { 0u8 })
+}
+
+/// Formats `o` as the space-separated HTML `sandbox` attribute value (`""` by default).
+pub fn SandboxOptions.tokens(o: SandboxOptions) -> str {
+    let out = ""
+    if o.allow_scripts { out.push("allow-scripts") }
+    if o.allow_forms {
+        if !out.is_empty() { out.push(" ") }
+        out.push("allow-forms")
+    }
+    if o.allow_popups {
+        if !out.is_empty() { out.push(" ") }
+        out.push("allow-popups")
+    }
+    if o.allow_modals {
+        if !out.is_empty() { out.push(" ") }
+        out.push("allow-modals")
+    }
+    out
+}
+
+/// Emits an opaque-origin `<iframe sandbox="..." referrerpolicy="no-referrer"></iframe>`.
+/// Populate its untrusted HTML on the client (for example from `on_mount` or `on`) with
+/// `Cmds.set_sandbox_html`. `srcdoc` stays out of `View` attributes and `OP_SET_ATTR` so
+/// `stelc-core.js` remains untouched, `srcdoc` stays blocked, and declarative `sandbox`
+/// attributes are sanitized to the same 4-token allowlist (imperative `Cmds` cannot alter them).
+pub fn View.sandbox_frame<M>(
+    mut v: View<M>,
+    a: Attrs = Attrs {},
+    o: SandboxOptions = SandboxOptions {},
+) {
+    if ViewCore.is_route(v.core) { return }
+    let had_key = ViewCore.open_el(mut v.core, "iframe", a)
+    ViewCore.set_attr_known(mut v.core, "sandbox", o.tokens())
+    ViewCore.set_attr_known(mut v.core, "referrerpolicy", "no-referrer")
+    ViewCore.close_el(mut v.core, had_key)
+}
+
+/// Sets untrusted `html` as `srcdoc` on an `<iframe>` matching `target` inside this island.
+/// The host unconditionally sets `sandbox` (from the strict 4-token allowlist, never
+/// `allow-same-origin`) and `referrerpolicy="no-referrer"` before assigning `srcdoc`.
+pub fn Cmds.set_sandbox_html<M>(
+    mut c: Cmds<M>,
+    target: Target,
+    html: str,
+    o: SandboxOptions = SandboxOptions {},
+) {
+    let w = WireOut.with_capacity(16u64 + html.len())
+    put_target(mut w, target)
+    w.u8(o.flags())
+    w.str(html)
+    push_host_cmd(mut c, HC_SANDBOX_HTML, w.into_vec())
+}

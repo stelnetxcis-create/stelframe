@@ -1,0 +1,573 @@
+/// Types and pure transition helpers for the exhaustive `PersistModel`
+/// (durable persistence, crash/reload, dead-tab late pushes, and post-restore rotation).
+namespace sync
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv enum PMOpKind {
+    Good,
+    Bad,
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv struct PMOp {
+    priv uid: u8,
+    priv kind: PMOpKind,
+}
+
+/// Compact document state: `mask` holds applied edit UIDs (`1..=6` in bits `0..=5`),
+/// bit `7` (`0x80`) marks an optimistic unrejected `Bad` op, and `dup` latches if any
+/// `Good` UID is ever applied twice.
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv struct PMDoc {
+    priv mask: u8,
+    priv dup: bool,
+}
+
+@inline
+priv fn pm_bit(n: u8) -> u8 {
+    1u8 << (n - 1u8)
+}
+
+impl Apply<PMDoc> for PMOp {
+    fn apply(op: PMOp, mut s: PMDoc) {
+        match op.kind {
+            .Good => {
+                let b: u8 = pm_bit(op.uid)
+                if (s.mask & b) != 0u8 {
+                    s.dup = true
+                }
+                s.mask = s.mask | b
+            },
+            .Bad => {
+                s.mask = s.mask | 0x80u8
+            },
+        }
+    }
+}
+
+@derive(Copy, Eq, std.Show)
+priv struct PMPolicy {}
+
+impl ServerPolicy<PMDoc, PMOp, PMOp> for PMPolicy {
+    fn execute(_p: Self, _user: UserId, _state: PMDoc, op: PMOp, _next_seq: u64) -> Result<Vec<PMOp>, str> {
+        match op.kind {
+            .Good => .Ok([op]),
+            .Bad => .Err("bad"),
+        }
+    }
+    fn visible(_p: Self, _user: UserId, _ev: PMOp) -> bool { true }
+    fn project(_p: Self, _user: UserId, state: PMDoc) -> PMDoc { state }
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv struct PMEntry {
+    priv id: u8,
+    priv uid: u8,
+    priv kind: PMOpKind,
+}
+
+@inline
+priv fn pm_entry_zero() -> PMEntry {
+    PMEntry { id: 0u8, uid: 0u8, kind: .Good }
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv struct PMPkt {
+    priv cid: u8,
+    priv len: u8,
+    priv ops: [PMEntry; 4],
+}
+
+@inline
+priv fn pm_pkt_empty() -> PMPkt {
+    PMPkt { cid: 0u8, len: 0u8, ops: [pm_entry_zero(), pm_entry_zero(), pm_entry_zero(), pm_entry_zero()] }
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv struct PMSnap {
+    priv has: bool,
+    priv cid: u8,
+    priv gen: u8,
+    priv base_seq: u8,
+    priv base_doc: u8,
+    priv pulled: u8,
+    priv pushed: u8,
+    priv next_op: u8,
+    priv restored_max: u8,
+    priv need_snap: bool,
+    priv pending_len: u8,
+    priv pending: [PMEntry; 4],
+}
+
+@inline
+priv fn pm_snap_empty() -> PMSnap {
+    PMSnap {
+        has: false, cid: 0u8, gen: 0u8, base_seq: 0u8, base_doc: 0u8,
+        pulled: 0u8, pushed: 0u8, next_op: 1u8, restored_max: 0u8, need_snap: false,
+        pending_len: 0u8,
+        pending: [pm_entry_zero(), pm_entry_zero(), pm_entry_zero(), pm_entry_zero()],
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv enum PMPushStage {
+    Idle,
+    Req,
+    RespOk,
+    RespGap,
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv enum PMPullStage {
+    Idle,
+    Req,
+    Resp,
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv enum PMPullKind {
+    Changes,
+    Snapshot,
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv struct PMPullResp {
+    priv kind: PMPullKind,
+    priv gen: u8,
+    priv seq: u8,
+    priv from_seq: u8,
+    priv through: u8,
+    priv doc: u8,
+}
+
+@inline
+priv fn pm_pull_resp_empty() -> PMPullResp {
+    PMPullResp { kind: .Changes, gen: 0u8, seq: 0u8, from_seq: 0u8, through: 0u8, doc: 0u8 }
+}
+
+/// Planted persistence/reload protocol bugs for `verify.breaks` mutation testing.
+@derive(Copy, Eq, std.Show)
+priv enum PMMutant {
+    Clean,
+    /// Push post-restore ops under the restored `client_id` (ignores `restored_max_op_id`).
+    PushPostRestoreUnderOldCid,
+    /// Never rotate to `fresh_client_id` after draining restored ops.
+    NoRotateAfterDrain,
+    /// Drop post-restore ops when a `Pull` returns `through > restored_max_op_id`.
+    DropPostRestoreOnPull,
+    /// Allow emitting a `Push` with `ClientId(0, 0)`.
+    AllowZeroCidPush,
+    /// Leave `awaiting_reconcile = true` and skip retry on a stale-replica pull.
+    StalePullHangsReconcile,
+    /// Skip rotating when `on_push_err` finishes after `Pull` already dropped restored ops.
+    SkipRotateOnPushErr,
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv struct PMClient {
+    priv mounted: bool,
+    priv cid: u8,
+    priv fresh_cid: u8,
+    priv gen: u8,
+    priv base_seq: u8,
+    priv base_doc: u8,
+    priv view_doc: u8,
+    priv pulled: u8,
+    priv pushed: u8,
+    priv pushed_gen: u8,
+    priv next_op: u8,
+    priv pending_len: u8,
+    priv pending: [PMEntry; 4],
+    priv awaiting_reconcile: bool,
+    priv restored_max: u8,
+    priv pull_dirty: bool,
+    priv push_acked_during_pull: bool,
+    priv need_snap: bool,
+    priv wanted_seq: u8,
+    priv push_stage: PMPushStage,
+    priv push_pkt: PMPkt,
+    priv push_resp_through: u8,
+    priv push_resp_rej: u8,
+    priv push_resp_gen: u8,
+    priv pull_stage: PMPullStage,
+    priv pull_req_cid: u8,
+    priv pull_req_since: u8,
+    priv pull_req_gen: u8,
+    priv pull_req_force: bool,
+    priv pull_resp: PMPullResp,
+    priv push_backoff: bool,
+    priv pull_backoff: bool,
+    priv push_failed: bool,
+    priv pull_failed: bool,
+    priv dirty: bool,
+}
+
+priv fn pm_client_new(mounted: bool, cid: u8) -> PMClient {
+    PMClient {
+        mounted, cid, fresh_cid: 0u8,
+        gen: 0u8, base_seq: 0u8, base_doc: 0u8, view_doc: 0u8,
+        pulled: 0u8, pushed: 0u8, pushed_gen: 0u8, next_op: 1u8,
+        pending_len: 0u8,
+        pending: [pm_entry_zero(), pm_entry_zero(), pm_entry_zero(), pm_entry_zero()],
+        awaiting_reconcile: false, restored_max: 0u8,
+        pull_dirty: false, push_acked_during_pull: false, need_snap: false, wanted_seq: 0u8,
+        push_stage: .Idle, push_pkt: pm_pkt_empty(),
+        push_resp_through: 0u8, push_resp_rej: 0u8, push_resp_gen: 0u8,
+        pull_stage: .Idle, pull_req_cid: 0u8, pull_req_since: 0u8,
+        pull_req_gen: 0u8, pull_req_force: false, pull_resp: pm_pull_resp_empty(),
+        push_backoff: false, pull_backoff: false,
+        push_failed: false, pull_failed: false,
+        dirty: false,
+    }
+}
+
+@derive(Eq, Ord, Hash, std.Show)
+priv struct PMState {
+    priv srv_gen: u8,
+    priv srv_seq: u8,
+    priv srv_tail_from: u8,
+    priv srv_doc: u8,
+    priv srv_dup: bool,
+    priv srv_hist: [u8; 10],
+    priv srv_through: [u8; 6],
+    priv srv_gen_through: [u8; 6],
+    priv srv_rej: [u8; 6],
+    priv srv_pruned: u8,
+    priv saved: PMSnap,
+    priv dead_len: u8,
+    priv dead: [PMPkt; 2],
+    priv c: PMClient,
+    priv next_uid: u8,
+    priv next_cid: u8,
+    priv expected_uids: u8,
+    priv discarded_uids: u8,
+    priv flicker_exempt_uids: u8,
+    priv rotated_since_save: bool,
+    priv dup_exempt: bool,
+    priv saw_post_restore_push: bool,
+    priv saw_zero_cid_net: bool,
+    priv saw_flicker: bool,
+    priv crashes_left: u8,
+    priv faults_left: u8,
+    priv saves_left: u8,
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv enum PMAct {
+    Mount,
+    SubmitGood,
+    SubmitBad,
+    SaveSnapshot,
+    CrashAndReload,
+    DeliverPush,
+    DeliverDeadPush { idx: u8 },
+    DupDeadPush { idx: u8 },
+    DupLivePush,
+    DeliverPushOk,
+    DeliverPushGapErr,
+    DeliverPushErr,
+    DeliverPull,
+    DeliverPullStale,
+    DeliverPullStaleGen,
+    DeliverPullWrongGenChanges,
+    DeliverPullOk,
+    DeliverPullErr,
+    GenBump,
+    PruneClientCursor,
+    FirePushRetry,
+    FirePullRetry,
+    FireFallbackPoll,
+    DiscardHead,
+    HmrRestore,
+    IdleTick,
+}
+
+@derive(Copy, Eq, std.Show)
+priv struct PersistModel {
+    priv start_mounted: bool = true,
+    priv max_edits: u8 = 2u8,
+    priv max_crashes: u8 = 1u8,
+    priv max_saves: u8 = 2u8,
+    priv max_faults: u8 = 0u8,
+    priv allow_bad: bool = false,
+    priv allow_push_err: bool = false,
+    priv allow_pull_err: bool = false,
+    priv allow_stale_pull: bool = false,
+    priv allow_stale_gen_snap: bool = false,
+    priv allow_wrong_gen: bool = false,
+    priv allow_gen_bump: bool = false,
+    priv allow_prune: bool = false,
+    priv allow_dup: bool = false,
+    priv allow_discard: bool = false,
+    priv allow_hmr: bool = false,
+    priv allow_fallback: bool = false,
+    priv mutant: PMMutant = .Clean,
+}
+
+priv fn pm_recompute_view(mut c: PMClient) {
+    let d = PMDoc { mask: c.base_doc, dup: false }
+    for i in 0u64..c.pending_len.to_u64() {
+        let e = c.pending[i]
+        Apply.apply(PMOp { uid: e.uid, kind: e.kind }, mut d)
+    }
+    c.view_doc = d.mask
+}
+
+priv fn pm_has_restored(c: PMClient) -> bool {
+    c.restored_max > 0u8 && c.pending_len > 0u8 && c.pending[0u64].id <= c.restored_max
+}
+
+priv fn pm_count_restored(c: PMClient) -> u8 {
+    if c.restored_max == 0u8 { return 0u8 }
+    let n: u8 = 0u8
+    while n < c.pending_len && c.pending[n.to_u64()].id <= c.restored_max {
+        n += 1u8
+    }
+    n
+}
+
+priv fn pm_has_unpushed(c: PMClient, mutant: PMMutant) -> bool {
+    let max_id: u8 = if c.restored_max > 0u8 && !(mutant is .PushPostRestoreUnderOldCid) {
+        c.restored_max
+    } else {
+        255u8
+    }
+    for i in 0u64..c.pending_len.to_u64() {
+        let id = c.pending[i].id
+        if id > max_id { return false }
+        if id > c.pushed { return true }
+    }
+    false
+}
+
+priv fn pm_drop_through(mut c: PMClient, through: u8) {
+    let out: [PMEntry; 4] = [pm_entry_zero(), pm_entry_zero(), pm_entry_zero(), pm_entry_zero()]
+    let n: u8 = 0u8
+    for i in 0u64..c.pending_len.to_u64() {
+        if c.pending[i].id > through {
+            out[n.to_u64()] = c.pending[i]
+            n += 1u8
+        }
+    }
+    c.pending = out
+    c.pending_len = n
+}
+
+priv fn pm_drop_id(mut c: PMClient, rid: u8) {
+    let out: [PMEntry; 4] = [pm_entry_zero(), pm_entry_zero(), pm_entry_zero(), pm_entry_zero()]
+    let n: u8 = 0u8
+    for i in 0u64..c.pending_len.to_u64() {
+        if c.pending[i].id != rid {
+            out[n.to_u64()] = c.pending[i]
+            n += 1u8
+        }
+    }
+    c.pending = out
+    c.pending_len = n
+}
+
+priv fn pm_renumber_from(mut c: PMClient, start: u8) {
+    let next: u8 = start
+    for i in 0u64..c.pending_len.to_u64() {
+        c.pending[i].id = next
+        next += 1u8
+    }
+    c.next_op = next
+}
+
+priv fn pm_reconcile_after_restore(mut c: PMClient, rmax: u8, floor: u8) {
+    let cur: u8 = floor
+    for i in 0u64..c.pending_len.to_u64() {
+        let id = c.pending[i].id
+        if id <= rmax {
+            if id > cur { cur = id }
+        } else {
+            cur += 1u8
+            c.pending[i].id = cur
+        }
+    }
+    c.next_op = cur + 1u8
+}
+
+priv fn pm_rotate(mut c: PMClient) {
+    c.cid = c.fresh_cid
+    c.fresh_cid = 0u8
+    c.pulled = 0u8
+    c.pushed = 0u8
+    c.pushed_gen = 0u8
+    c.restored_max = 0u8
+    c.awaiting_reconcile = false
+    c.push_failed = false
+    c.push_backoff = false
+    pm_renumber_from(mut c, 1u8)
+    if !(c.pull_stage is .Idle) {
+        c.pull_stage = .Idle
+        c.pull_req_cid = 0u8
+        c.pull_req_since = 0u8
+        c.pull_req_gen = 0u8
+        c.pull_req_force = false
+        c.pull_resp = pm_pull_resp_empty()
+        c.push_acked_during_pull = false
+        c.pull_dirty = true
+    }
+}
+
+priv fn pm_maybe_rotate(mut c: PMClient, mutant: PMMutant) {
+    if c.awaiting_reconcile || !(c.push_stage is .Idle) || pm_has_restored(c) {
+        return
+    }
+    if c.fresh_cid != 0u8 && !(mutant is .NoRotateAfterDrain) {
+        pm_rotate(mut c)
+    } else if c.restored_max > 0u8 {
+        let floor = if c.pulled > c.pushed { c.pulled } else { c.pushed }
+        pm_reconcile_after_restore(mut c, c.restored_max, floor)
+        c.restored_max = 0u8
+    }
+}
+
+priv fn pm_pump(mut s: PMState, mutant: PMMutant) {
+    if s.c.cid == 0u8 && !(mutant is .AllowZeroCidPush) {
+        return
+    }
+    pm_maybe_rotate(mut s.c, mutant)
+    if s.c.push_stage is .Idle && !s.c.push_backoff && !s.c.awaiting_reconcile {
+        let max_id: u8 = if s.c.restored_max > 0u8 && !(mutant is .PushPostRestoreUnderOldCid) {
+            s.c.restored_max
+        } else {
+            255u8
+        }
+        let pkt = pm_pkt_empty()
+        pkt.cid = s.c.cid
+        for i in 0u64..s.c.pending_len.to_u64() {
+            let e = s.c.pending[i]
+            if e.id > max_id { break }
+            if e.id > s.c.pushed {
+                pkt.ops[pkt.len.to_u64()] = e
+                pkt.len += 1u8
+            }
+        }
+        if pkt.len > 0u8 {
+            if pkt.cid == 0u8 { s.saw_zero_cid_net = true }
+            if s.c.restored_max > 0u8 {
+                for i in 0u64..pkt.len.to_u64() {
+                    if pkt.ops[i].id > s.c.restored_max {
+                        s.saw_post_restore_push = true
+                    }
+                }
+            }
+            s.c.push_stage = .Req
+            s.c.push_pkt = pkt
+            s.c.push_resp_through = 0u8
+            s.c.push_resp_rej = 0u8
+            s.c.push_resp_gen = 0u8
+        }
+    }
+    if s.c.pull_stage is .Idle && !s.c.pull_backoff && s.c.pull_dirty {
+        s.c.pull_dirty = false
+        s.c.push_acked_during_pull = false
+        if s.c.cid == 0u8 { s.saw_zero_cid_net = true }
+        let force = s.c.need_snap
+        s.c.pull_stage = .Req
+        s.c.pull_req_cid = s.c.cid
+        s.c.pull_req_since = if force { 0u8 } else { s.c.base_seq }
+        s.c.pull_req_gen = s.c.gen
+        s.c.pull_req_force = force
+        s.c.pull_resp = pm_pull_resp_empty()
+    }
+}
+
+/// Executes `pkt` atomically on `s`'s server; returns `.None` on `ServerError.Gap`.
+priv fn pm_exec_push(mut s: PMState, pkt: PMPkt) -> Option<(u8, u8)> {
+    let g: u64 = pkt.cid.to_u64()
+    let through: u8 = s.srv_through[g]
+    let exp: u8 = through + 1u8
+    for i in 0u64..pkt.len.to_u64() {
+        let id = pkt.ops[i].id
+        if id <= through { continue }
+        if id != exp { return .None }
+        exp += 1u8
+    }
+    let rej_store: u8 = s.srv_rej[g]
+    let out_rej: u8 = 0u8
+    for i in 0u64..pkt.len.to_u64() {
+        let e = pkt.ops[i]
+        let b = pm_bit(e.id)
+        if e.id <= through {
+            if (rej_store & b) != 0u8 { out_rej = out_rej | b }
+            continue
+        }
+        match e.kind {
+            .Good => {
+                let ub = pm_bit(e.uid)
+                if (s.srv_doc & ub) != 0u8 { s.srv_dup = true }
+                s.srv_doc = s.srv_doc | ub
+                s.srv_seq += 1u8
+                if s.srv_seq.to_u64() < 10u64 {
+                    s.srv_hist[s.srv_seq.to_u64()] = s.srv_doc
+                }
+            },
+            .Bad => {
+                rej_store = rej_store | b
+                out_rej = out_rej | b
+            },
+        }
+        through = e.id
+    }
+    s.srv_through[g] = through
+    s.srv_rej[g] = rej_store
+    .Some((through, out_rej))
+}
+
+priv fn pm_is_converged(s: PMState) -> bool {
+    s.c.mounted
+        && s.c.restored_max == 0u8
+        && !s.c.awaiting_reconcile
+        && s.c.pending_len == 0u8
+        && s.c.base_seq == s.srv_seq
+        && s.c.base_doc == s.srv_doc
+        && s.c.view_doc == s.srv_doc
+        && s.dead_len == 0u8
+}
+
+priv fn pm_note_rotation(mut s: PMState, prev_cid: u8, prev_rmax: u8) {
+    if prev_cid != 0u8 && s.c.cid != prev_cid {
+        s.rotated_since_save = true
+        s.c.dirty = true
+    } else if s.c.restored_max != prev_rmax {
+        s.c.dirty = true
+    }
+}
+
+priv fn pm_check_flicker(mut s: PMState) {
+    let want = s.expected_uids & (255u8 ^ (s.discarded_uids | s.flicker_exempt_uids))
+    if (s.c.view_doc & want) != want {
+        s.saw_flicker = true
+    }
+}
+
+priv fn pm_should_defer_gen_snap(c: PMClient, gen: u8, through: u8) -> bool {
+    if !(c.pushed > c.pulled && through < c.pushed) {
+        return false
+    }
+    if c.pushed_gen != 0u8 {
+        gen <= c.pushed_gen
+    } else {
+        c.push_acked_during_pull || !(c.push_stage is .Idle)
+    }
+}
+
+priv fn pm_gen_change_fence(c: PMClient, through: u8, prev_pushed: u8) -> (bool, u8) {
+    if c.pending_len == 0u8 { return (true, 0u8) }
+    if c.pending[(c.pending_len - 1u8).to_u64()].id <= through + c.pending_len {
+        return (false, 0u8)
+    }
+    let keep: u8 = 0u8
+    while keep < c.pending_len {
+        let id = c.pending[keep.to_u64()].id
+        if id != through + keep + 1u8 || id > prev_pushed {
+            break
+        }
+        keep += 1u8
+    }
+    (true, keep)
+}

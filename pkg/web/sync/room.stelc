@@ -1,0 +1,650 @@
+/// `web.sync.Room<S, Op, Event>` — thin `caps: []` bridge between `sync.Room` and `stelframe`.
+///
+/// Maps `sync.Effect` to `web.Cmds` (`Request.with_timeout`) and `web.Subs` (`Subs.response`,
+/// `Subs.events` for `poke`/`ping`, `Subs.after` for retry/heartbeat/fallback-poll timers, and
+/// `Subs.online` for immediate reconnect). Uses `web.Env.seed` (128-bit `crypto.getRandomValues`)
+/// for `sync.ClientId` on mount and HMR schema reset, and implements `web.Wire` without
+/// serializing the derived `Overlay` cache.
+namespace web.sync
+
+priv fn show_redacted_headers(headers: [(str, str)], mut s: str) {
+    s.push("[")
+    for i in 0..headers.len() {
+        if i > 0u64 { s.push(", ") }
+        s.push("(")
+        std.Show.show(headers[i].0, mut s)
+        s.push(", \"<redacted>\")")
+    }
+    s.push("]")
+}
+
+/// Configuration for `web.sync.Room`.
+@derive(Eq)
+pub struct Options {
+    pub config: sync.RoomConfig = sync.RoomConfig {}
+    pub request_timeout: std.time.Duration = std.time.seconds(15)
+    /// Extra HTTP headers attached to outgoing push and pull requests (e.g. `Authorization`).
+    /// `Content-Type` entries (case-insensitive) are skipped on both push and pull requests
+    /// (avoiding duplicate headers on JSON `POST` and unnecessary CORS preflight on `GET`).
+    /// Note: browser `EventSource` (SSE) does not send custom headers, so bearer-only apps fall
+    /// back to polling unless authenticated another way (e.g. cookies). Header values are
+    /// redacted in `Show` output.
+    pub headers: Vec<(str, str)> = []
+}
+
+impl std.Show for Options {
+    fn show(x: Self, mut s: str) {
+        s.push("Options { config: ")
+        std.Show.show(x.config, mut s)
+        s.push(", request_timeout: ")
+        std.Show.show(x.request_timeout, mut s)
+        s.push(", headers: ")
+        show_redacted_headers(x.headers, mut s)
+        s.push(" }")
+    }
+}
+
+/// Transport message routed through `Room.listen` and handled by `Room.step`.
+@derive(Eq, Show)
+pub enum Msg {
+    PushReply { attempt: sync.AttemptId, result: Result<web.Response, web.NetError> }
+    PullReply { attempt: sync.AttemptId, result: Result<web.Response, web.NetError> }
+    Live { attempt: sync.AttemptId, event: web.StreamEvent }
+    Timer { kind: sync.TimerKind, seq: u64 }
+    Online(bool)
+}
+
+@derive(Copy, Eq, Show, web.Wire)
+priv struct TimerSlot {
+    pub kind: u8
+    pub delay_ms: u64
+    pub seq: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct SchemaErrBody {
+    pub expected: u32 = 0u32
+}
+
+priv fn timer_kind_tag(k: sync.TimerKind) -> u8 {
+    match k {
+        .PushRetry => 0u8,
+        .PullRetry => 1u8,
+        .LiveReconnect => 2u8,
+        .FallbackPoll => 3u8,
+        .Heartbeat => 4u8,
+    }
+}
+
+priv fn timer_kind_of(tag: u8) -> sync.TimerKind {
+    match tag {
+        0u8 => .PushRetry,
+        1u8 => .PullRetry,
+        2u8 => .LiveReconnect,
+        3u8 => .FallbackPoll,
+        _ => .Heartbeat,
+    }
+}
+
+priv fn clamp_timeout_ms(d: std.time.Duration) -> u32 {
+    if d.ns <= 0i64 { return 0u32 }
+    let ms = d.ns / 1_000_000i64
+    if ms > 0xffff_ffffi64 { 0xffff_ffffu32 } else { ms.to_u32() }
+}
+
+priv fn classify_net_error(e: web.NetError) -> sync.Error {
+    match e {
+        .Offline => .Offline,
+        .Timeout => .Timeout,
+        .Aborted => .Aborted,
+        .Status(426u16, body) => {
+            let parsed = std.json.decode<SchemaErrBody>(body) ?? SchemaErrBody {}
+            .SchemaMismatch { server_schema: parsed.expected }
+        },
+        .Status(code, _) => sync.Error.from_http_status(code),
+        .TooLarge | .NoContent | .Decode(_) => .BadResponse,
+    }
+}
+
+/// Stateful `stelframe` wrapper around `sync.Room<S, Op, Event>`.
+/// Contains no closures or `fn` pointers (`std.Storable` + `web.Wire`).
+@derive(Eq)
+pub struct Room<S, Op, Event = Op> {
+    priv base_url: str
+    priv timeout_ms: u32
+    priv config: sync.RoomConfig
+    priv headers: Vec<(str, str)>
+    priv inner: sync.Room<S, Op, Event>
+    priv push_req: Option<(sync.AttemptId, web.RequestId)>
+    priv pull_req: Option<(sync.AttemptId, web.RequestId)>
+    priv live_attempt: Option<sync.AttemptId>
+    priv timers: Vec<TimerSlot>
+    priv timer_seq: u64
+    priv started: bool
+    priv persist_rev: u64
+    priv saved_rev: u64
+    priv has_server_state: bool
+    priv has_local_edits: bool
+    priv restored: bool
+    priv persist_blocked: bool
+    priv entity_seed: sync.ClientId
+    priv entity_counter: u64
+}
+
+impl<S: std.Show, Op: std.Show, Event: std.Show> std.Show for Room<S, Op, Event> {
+    fn show(x: Self, mut s: str) {
+        s.push("Room { base_url: ")
+        std.Show.show(x.base_url, mut s)
+        s.push(", timeout_ms: ")
+        std.Show.show(x.timeout_ms, mut s)
+        s.push(", config: ")
+        std.Show.show(x.config, mut s)
+        s.push(", headers: ")
+        show_redacted_headers(x.headers, mut s)
+        s.push(", inner: ")
+        std.Show.show(x.inner, mut s)
+        s.push(", push_req: ")
+        std.Show.show(x.push_req, mut s)
+        s.push(", pull_req: ")
+        std.Show.show(x.pull_req, mut s)
+        s.push(", live_attempt: ")
+        std.Show.show(x.live_attempt, mut s)
+        s.push(", timers: ")
+        std.Show.show(x.timers, mut s)
+        s.push(", timer_seq: ")
+        std.Show.show(x.timer_seq, mut s)
+        s.push(", started: ")
+        std.Show.show(x.started, mut s)
+        s.push(" }")
+    }
+}
+
+/// Creates a room seeded from SSR state at `base_seq` and lineage `gen` (with a zero placeholder
+/// `ClientId` until `Room.mount` supplies the browser's 128-bit `Env.seed`).
+pub fn Room.seeded<S, Op, Event>(
+    base_url: str,
+    move initial: S,
+    base_seq: u64 = 0u64,
+    gen: u64 = 0u64,
+    o: Options = Options {},
+) -> Room<S, Op, Event> {
+    Room {
+        base_url: base_url.clone(),
+        timeout_ms: clamp_timeout_ms(o.request_timeout),
+        config: o.config,
+        headers: o.headers.clone(),
+        inner: sync.Room.seeded<S, Op, Event>(sync.ClientId.new(0u64, 0u64), move initial, base_seq, o.config, gen),
+        push_req: .None,
+        pull_req: .None,
+        live_attempt: .None,
+        timers: [],
+        timer_seq: 1u64,
+        started: false,
+        persist_rev: 0u64,
+        saved_rev: 0u64,
+        has_server_state: false,
+        has_local_edits: false,
+        restored: false,
+        persist_blocked: false,
+        entity_seed: sync.ClientId.new(0u64, 0u64),
+        entity_counter: 0u64,
+    }
+}
+
+priv fn set_timer_slot(mut timers: Vec<TimerSlot>, mut next_seq: u64, kind: sync.TimerKind, delay_ms: u64) {
+    let tag = timer_kind_tag(kind)
+    let seq = next_seq
+    next_seq = next_seq.wrapping_add(1u64)
+    if next_seq == 0u64 { next_seq = 1u64 }
+    for i in 0..timers.len() {
+        if timers[i].kind == tag {
+            timers[i] = TimerSlot { kind: tag, delay_ms, seq }
+            return
+        }
+    }
+    timers.push(TimerSlot { kind: tag, delay_ms, seq })
+}
+
+priv fn take_timer_slot(mut timers: Vec<TimerSlot>, kind: sync.TimerKind, seq: u64) -> bool {
+    let tag = timer_kind_tag(kind)
+    for i in 0..timers.len() {
+        if timers[i].kind == tag && timers[i].seq == seq {
+            let _ = timers.remove(i) catch { NotFound => return false }
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_content_type(name: str) -> bool {
+    let want = "content-type"
+    if name.len() != want.len() { return false }
+    for i in 0u64..want.len() {
+        if web.to_lower_ascii(name.byte(i)) != want.byte(i) { return false }
+    }
+    true
+}
+
+priv fn attach_headers(move req: web.Request, headers: [(str, str)]) -> web.Request {
+    let out = move req
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        if is_content_type(k) { continue }
+        out = out.with_header(k, v)
+    }
+    out
+}
+
+priv fn apply_step<S, Op: std.Json, Event, M>(
+    mut r: Room<S, Op, Event>,
+    move st: sync.Step<Op>,
+    mut c: web.Cmds<M>,
+) -> Vec<sync.Outcome<Op>> {
+    let sync.Step { effects, outcomes } = st
+    let wait = std.time.millis(r.timeout_ms.to_i64())
+    for eff in move effects {
+        match move eff {
+            .Push { attempt, request } => {
+                if r.push_req is .Some((_, old_id)) { c.abort(old_id) }
+                let req = attach_headers(web.Request.post_json(r.base_url, request).with_timeout(wait), r.headers)
+                let id = c.fetch(move req)
+                r.push_req = .Some((attempt, id))
+            },
+            .Pull { attempt, request } => {
+                if r.pull_req is .Some((_, old_id)) { c.abort(old_id) }
+                let snap = if request.force_snapshot { "1" } else { "0" }
+                let gen_q = if request.gen > 0u64 { "&gen=${request.gen}" } else { "" }
+                let url = "${r.base_url}?since=${request.since}&client=${request.client.to_hex()}&schema=${request.schema}&snapshot=${snap}${gen_q}"
+                let req = attach_headers(web.Request.get(url).with_timeout(wait), r.headers)
+                let id = c.fetch(move req)
+                r.pull_req = .Some((attempt, id))
+            },
+            .ScheduleRetry { kind, delay_ms } => {
+                set_timer_slot(mut r.timers, mut r.timer_seq, kind, delay_ms)
+            },
+            .OpenLive { attempt } => {
+                r.live_attempt = .Some(attempt)
+            },
+            .CloseLive => {
+                r.live_attempt = .None
+            },
+        }
+    }
+    outcomes
+}
+
+priv fn client_id_from_env(env: web.Env) -> sync.ClientId {
+    sync.ClientId.new(env.seed.0, env.seed.1)
+}
+
+/// Derives a non-zero `ClientId` distinct from `avoid` for post-restore rotation.
+/// Uses `seed` directly when `salt == 0` and it is already non-zero and distinct from `avoid`.
+@overflow(wrap)
+priv fn derive_fresh_client_id(seed: sync.ClientId, avoid: sync.ClientId, salt: u64) -> sync.ClientId {
+    if salt == 0u64 && !seed.is_zero() && seed != avoid {
+        return seed
+    }
+    let ctr: u64 = salt
+    loop {
+        ctr += 1u64
+        let hi = sync.splitmix64(seed.hi ^ avoid.hi ^ ctr)
+        let lo = sync.splitmix64(seed.lo ^ avoid.lo ^ (ctr * 0x9e37_79b9_7f4a_7c15u64))
+        let cand = sync.ClientId.new(hi, lo)
+        if !cand.is_zero() && cand != avoid {
+            return cand
+        }
+    }
+}
+
+/// Seeds the per-mount 128-bit `EntityId` generator from `env.seed` without starting sync.
+/// Useful when deferring `Room.mount` until an async `Room.load_cmd` completes and allocating
+/// entity IDs in the meantime. Calling `Room.mount` later with the same `env.seed` preserves the
+/// counter.
+pub fn Room.seed<S, Op, Event>(mut r: Room<S, Op, Event>, env: web.Env) {
+    let cid = client_id_from_env(env)
+    if r.entity_seed != cid {
+        r.entity_seed = cid
+        r.entity_counter = 0u64
+    }
+}
+
+/// Initializes the room's 128-bit `ClientId` (when not already restored with unsent pending ops)
+/// and per-mount `EntityId` seed from `env.seed`, preserving any pending ops queued before mount,
+/// and starts push/pull/poke sync.
+/// Call from `App.on_mount` (which also runs with a fresh `env.seed` on HMR schema reset).
+pub fn Room.mount<S: std.Clone, Op: std.Clone + std.Storable + std.Json, Event, M>(
+    mut r: Room<S, Op, Event>,
+    env: web.Env,
+    mut c: web.Cmds<M>,
+) -> Vec<sync.Outcome<Op>> {
+    if r.started { return [] }
+    let cid = client_id_from_env(env)
+    if r.entity_seed != cid {
+        r.entity_seed = cid
+        r.entity_counter = 0u64
+    }
+    if r.inner.client_id().is_zero() {
+        r.inner.set_initial_client_id(cid)
+    } else if r.inner.restored_max_op_id() > 0u64 || r.inner.is_awaiting_reconcile() {
+        r.inner.set_next_client_id(derive_fresh_client_id(cid, r.inner.client_id(), 0u64))
+    }
+    r.started = true
+    let st = r.inner.start()
+    apply_step(mut r, move st, mut c)
+}
+
+/// Derives a collision-free 128-bit `EntityId` from this mount's fresh `(entity_seed, counter)`
+/// with zero `Random` cap. Never reuses a restored snapshot's `client_id` or counter, so IDs
+/// cannot collide with entities created after the last save or in another tab.
+///
+/// Call `Room.mount` (or `Room.seed`) before `next_entity_id`; before seeding, `entity_seed` is
+/// the zero placeholder `(0, 0)`.
+pub fn Room.next_entity_id<S, Op, Event>(mut r: Room<S, Op, Event>) -> sync.EntityId {
+    r.entity_counter += 1u64
+    sync.EntityId.derive(r.entity_seed, r.entity_counter)
+}
+
+/// Applies `op` optimistically. When mounted, seeded, and not awaiting post-restore
+/// reconciliation, emits a `Push` if none is currently in flight; before `Room.mount` (or while
+/// `client_id` is `(0, 0)`), queues `op` locally without sending any network request.
+pub fn Room.submit<S: std.Clone + std.Storable, Op: sync.Apply<S> + std.Clone + std.Storable + std.Json, Event, M>(
+    mut r: Room<S, Op, Event>,
+    move op: Op,
+    mut c: web.Cmds<M>,
+) -> (sync.OpId, Vec<sync.Outcome<Op>>) {
+    r.has_local_edits = true
+    r.persist_rev = r.persist_rev.saturating_add(1u64)
+    if !r.started || r.inner.client_id().is_zero() {
+        let id = r.inner.enqueue(move op)
+        return (id, [])
+    }
+    let (id, st) = r.inner.submit(move op)
+    let outs = apply_step(mut r, move st, mut c)
+    (id, move outs)
+}
+
+priv fn live_attempts_except<S, Op, Event>(r: Room<S, Op, Event>, drop_att: sync.AttemptId) -> Vec<sync.AttemptId> {
+    let out: Vec<sync.AttemptId> = []
+    if r.push_req is .Some((a, _)) && a != drop_att { out.push(a) }
+    if r.pull_req is .Some((a, _)) && a != drop_att { out.push(a) }
+    if r.live_attempt is .Some(a) && a != drop_att { out.push(a) }
+    out
+}
+
+/// Handles a transport `Msg` produced by `Room.listen`.
+pub fn Room.step<S: std.Clone + std.Storable + std.Json, Op: sync.Apply<S> + std.Clone + std.Storable + std.Json, Event: sync.Apply<S> + std.Storable + std.Json, M>(
+    mut r: Room<S, Op, Event>,
+    move msg: Msg,
+    mut c: web.Cmds<M>,
+) -> Vec<sync.Outcome<Op>> {
+    let step_prev_rev = r.persist_rev
+    let step_prev_cid = r.inner.client_id()
+    let step_prev_rmax = r.inner.restored_max_op_id()
+    let st: sync.Step<Op> = match move msg {
+        .PushReply { attempt, result } => {
+            if r.push_req is .Some((a, _)) && a == attempt { r.push_req = .None }
+            match move result {
+                .Ok(resp) => match resp.json<sync.PushResponse>() {
+                    .Ok(pr) => {
+                        let matched = r.inner.in_flight_push_id() == .Some(attempt)
+                        let s = r.inner.on_push_ok(attempt, pr)
+                        if matched { r.persist_rev = r.persist_rev.saturating_add(1u64) }
+                        s
+                    },
+                    .Err(_) => r.inner.on_push_err(attempt, .BadResponse),
+                },
+                // Synthetic Aborted arrives on HMR RESTORE when a fetch was lost: re-pump immediately.
+                .Err(.Aborted) => {
+                    if r.inner.in_flight_push_id() == .Some(attempt) {
+                        let keep = live_attempts_except(r, attempt)
+                        r.inner.restore(keep)
+                    } else {
+                        sync.Step.empty<Op>()
+                    }
+                },
+                .Err(e) => r.inner.on_push_err(attempt, classify_net_error(e)),
+            }
+        },
+        .PullReply { attempt, result } => {
+            if r.pull_req is .Some((a, _)) && a == attempt { r.pull_req = .None }
+            match move result {
+                .Ok(resp) => match resp.json<sync.PullResponse<S, Event>>() {
+                    .Ok(pr) => {
+                        let matched = r.inner.in_flight_pull_id() == .Some(attempt)
+                        let applied = matched && r.inner.will_apply_pull(pr)
+                        let prev_seq = r.inner.base_seq()
+                        let prev_gen = r.inner.gen()
+                        let prev_pend = r.inner.pending_len()
+                        let prev_pulled = r.inner.pulled_through()
+                        let prev_pushed = r.inner.pushed_through()
+                        let prev_need_snap = r.inner.needs_snapshot()
+                        let prev_next_op = r.inner.next_op_id()
+                        let prev_await = r.inner.is_awaiting_reconcile()
+                        let prev_cid = r.inner.client_id()
+                        let prev_rmax = r.inner.restored_max_op_id()
+                        let s = r.inner.on_pull_ok(attempt, move pr)
+                        if applied {
+                            r.has_server_state = true
+                        }
+                        if matched && (
+                            r.inner.base_seq() != prev_seq
+                            || r.inner.gen() != prev_gen
+                            || r.inner.pending_len() != prev_pend
+                            || r.inner.pulled_through() != prev_pulled
+                            || r.inner.pushed_through() != prev_pushed
+                            || r.inner.needs_snapshot() != prev_need_snap
+                            || r.inner.next_op_id() != prev_next_op
+                            || r.inner.is_awaiting_reconcile() != prev_await
+                            || r.inner.client_id() != prev_cid
+                            || r.inner.restored_max_op_id() != prev_rmax
+                        ) {
+                            r.persist_rev = r.persist_rev.saturating_add(1u64)
+                        }
+                        s
+                    },
+                    .Err(_) => r.inner.on_pull_err(attempt, .BadResponse),
+                },
+                .Err(.Aborted) => {
+                    if r.inner.in_flight_pull_id() == .Some(attempt) {
+                        let keep = live_attempts_except(r, attempt)
+                        r.inner.restore(keep)
+                    } else {
+                        sync.Step.empty<Op>()
+                    }
+                },
+                .Err(e) => r.inner.on_pull_err(attempt, classify_net_error(e)),
+            }
+        },
+        .Live { attempt, event } => match move event {
+            .Open => r.inner.on_live_open(attempt),
+            .Event { name, data, .. } => {
+                if name == "ping" {
+                    r.inner.on_live_ping()
+                } else {
+                    match try { std.json.decode<sync.Poke>(data)? } {
+                        .Ok(pk) => r.inner.on_poke(pk),
+                        .Err(_) => sync.Step.empty<Op>(),
+                    }
+                }
+            },
+            .Retrying(_) | .Stopped(_) => r.inner.on_live_closed(attempt),
+        },
+        .Timer { kind, seq } => {
+            if take_timer_slot(mut r.timers, kind, seq) {
+                r.inner.on_timer(kind)
+            } else {
+                sync.Step.empty<Op>()
+            }
+        },
+        .Online(on) => {
+            if on && r.started { r.inner.retry_now() } else { sync.Step.empty<Op>() }
+        },
+    }
+    bump_if_rotated(mut r, step_prev_rev, step_prev_cid, step_prev_rmax)
+    apply_step(mut r, move st, mut c)
+}
+
+priv fn bump_if_rotated<S, Op, Event>(
+    mut r: Room<S, Op, Event>,
+    prev_rev: u64,
+    prev_cid: sync.ClientId,
+    prev_rmax: u64,
+) {
+    if r.persist_rev == prev_rev
+        && (r.inner.client_id() != prev_cid || r.inner.restored_max_op_id() != prev_rmax)
+    {
+        r.persist_rev = r.persist_rev.saturating_add(1u64)
+    }
+}
+
+/// Explicitly reconciles active `RequestId`s after an HMR state-preserving swap.
+/// (In `stelframe`, lost fetches also arrive automatically as `.Err(.Aborted)` via `Subs.response`.)
+pub fn Room.restore<S, Op: std.Clone + std.Storable + std.Json, Event, M>(
+    mut r: Room<S, Op, Event>,
+    live_reqs: [web.RequestId],
+    mut c: web.Cmds<M>,
+) -> Vec<sync.Outcome<Op>> {
+    let keep: Vec<sync.AttemptId> = []
+    if r.push_req is .Some((a, rid)) {
+        let alive = for i in 0..live_reqs.len() { if live_reqs[i] == rid { break true } } else { false }
+        if alive { keep.push(a) } else { r.push_req = .None }
+    }
+    if r.pull_req is .Some((a, rid)) {
+        let alive = for i in 0..live_reqs.len() { if live_reqs[i] == rid { break true } } else { false }
+        if alive { keep.push(a) } else { r.pull_req = .None }
+    }
+    r.live_attempt = .None
+    r.timers.clear()
+    let prev_rev = r.persist_rev
+    let prev_cid = r.inner.client_id()
+    let prev_rmax = r.inner.restored_max_op_id()
+    let st = r.inner.restore(keep)
+    bump_if_rotated(mut r, prev_rev, prev_cid, prev_rmax)
+    apply_step(mut r, move st, mut c)
+}
+
+/// Fully resets the room with a fresh 128-bit `ClientId` from `env.seed`.
+/// Fails with `sync.SameClientId` if `env.seed` matches the current `ClientId`.
+pub fn Room.reset<S, Op: std.Clone + std.Storable + std.Json, Event, M>(
+    mut r: Room<S, Op, Event>,
+    env: web.Env,
+    move initial: S,
+    mut c: web.Cmds<M>,
+) -> Vec<sync.Outcome<Op>> fails { sync.SameClientId } {
+    let cid = client_id_from_env(env)
+    let st = r.inner.reset(cid, move initial)?
+    if r.push_req is .Some((_, id)) { c.abort(id); r.push_req = .None }
+    if r.pull_req is .Some((_, id)) { c.abort(id); r.pull_req = .None }
+    r.timers.clear()
+    r.started = true
+    r.has_server_state = false
+    r.has_local_edits = false
+    r.restored = false
+    r.persist_blocked = false
+    r.entity_seed = cid
+    r.entity_counter = 0u64
+    r.persist_rev = r.persist_rev.saturating_add(1u64)
+    apply_step(mut r, move st, mut c)
+}
+
+/// Immediately retries after a transient backoff/stall.
+pub fn Room.retry_now<S, Op: std.Clone + std.Storable + std.Json, Event, M>(
+    mut r: Room<S, Op, Event>,
+    mut c: web.Cmds<M>,
+) -> Vec<sync.Outcome<Op>> {
+    if !r.started { return [] }
+    let prev_rev = r.persist_rev
+    let prev_cid = r.inner.client_id()
+    let prev_rmax = r.inner.restored_max_op_id()
+    let st = r.inner.retry_now()
+    bump_if_rotated(mut r, prev_rev, prev_cid, prev_rmax)
+    apply_step(mut r, move st, mut c)
+}
+
+/// Replaces the extra HTTP headers attached to subsequent push and pull requests (for example to
+/// refresh an `Authorization: Bearer` token after a `401` before calling [[Room.resume]]) without
+/// discarding the outbox.
+pub fn Room.set_headers<S, Op, Event>(mut r: Room<S, Op, Event>, move headers: Vec<(str, str)>) {
+    r.headers = move headers
+}
+
+/// Resumes after `Status.AuthPaused` (e.g. once an auth token is refreshed).
+pub fn Room.resume<S, Op: std.Clone + std.Storable + std.Json, Event, M>(
+    mut r: Room<S, Op, Event>,
+    mut c: web.Cmds<M>,
+) -> Vec<sync.Outcome<Op>> {
+    if !r.started { return [] }
+    let prev_rev = r.persist_rev
+    let prev_cid = r.inner.client_id()
+    let prev_rmax = r.inner.restored_max_op_id()
+    let st = r.inner.resume()
+    bump_if_rotated(mut r, prev_rev, prev_cid, prev_rmax)
+    apply_step(mut r, move st, mut c)
+}
+
+/// Declares the room's active HTTP, SSE (`poke` + `ping`), timer, and `online` subscriptions,
+/// scoped under `base_url` so multiple rooms and `web.Query` instances coexist cleanly.
+pub fn Room.listen<S, Op, Event, M>(
+    r: Room<S, Op, Event>,
+    mut sub: web.Subs<M>,
+    lift: (move Msg) -> M,
+) {
+    sub.scope<M, Msg>(r.base_url, lift) { cs =>
+        if r.push_req is .Some((attempt, rid)) {
+            cs.response(rid) { move res => .PushReply { attempt, result: move res } }
+        }
+        if r.pull_req is .Some((attempt, rid)) {
+            cs.response(rid) { move res => .PullReply { attempt, result: move res } }
+        }
+        if r.live_attempt is .Some(attempt) {
+            let url = "${r.base_url}/live"
+            let key = "live:${attempt.raw}"
+            cs.events(key, url, events: ["poke", "ping"]) { move ev =>
+                .Live { attempt, event: move ev }
+            }
+        }
+        for i in 0..r.timers.len() {
+            let slot = r.timers[i]
+            let key = "t:${slot.kind}:${slot.seq}"
+            let ms = if slot.delay_ms > 0x7fff_ffffu64 { 0x7fff_ffffi64 } else { slot.delay_ms.to_i64() }
+            cs.after(key, std.time.millis(ms), .Timer { kind: timer_kind_of(slot.kind), seq: slot.seq })
+        }
+        cs.online { on => .Online(on) }
+    }
+}
+
+/// O(1) borrowed view of the optimistic state (0 clones, 0 allocations).
+pub fn Room.get<S, Op, Event>(r: Room<S, Op, Event>) -> view S from { r } { r.inner.get() }
+/// O(1) borrowed view of the authoritative `base` state.
+pub fn Room.base<S, Op, Event>(r: Room<S, Op, Event>) -> view S from { r } { r.inner.base() }
+pub fn Room.status<S, Op, Event>(r: Room<S, Op, Event>) -> sync.Status { r.inner.status() }
+pub fn Room.is_live_open<S, Op, Event>(r: Room<S, Op, Event>) -> bool { r.inner.is_live_open() }
+pub fn Room.pending_len<S, Op, Event>(r: Room<S, Op, Event>) -> u64 { r.inner.pending_len() }
+pub fn Room.gen<S, Op, Event>(r: Room<S, Op, Event>) -> u64 { r.inner.gen() }
+pub fn Room.base_seq<S, Op, Event>(r: Room<S, Op, Event>) -> u64 { r.inner.base_seq() }
+pub fn Room.client_id<S, Op, Event>(r: Room<S, Op, Event>) -> sync.ClientId { r.inner.client_id() }
+pub fn Room.push_request<S, Op, Event>(r: Room<S, Op, Event>) -> Option<web.RequestId> {
+    match r.push_req { .Some((_, id)) => .Some(id), .None => .None }
+}
+pub fn Room.pull_request<S, Op, Event>(r: Room<S, Op, Event>) -> Option<web.RequestId> {
+    match r.pull_req { .Some((_, id)) => .Some(id), .None => .None }
+}
+
+/// Returns the `Msg` that fires the currently scheduled timer of `kind` (for headless tests).
+pub fn Room.timer_msg<S, Op, Event>(r: Room<S, Op, Event>, kind: sync.TimerKind) -> Option<Msg> {
+    let tag = timer_kind_tag(kind)
+    for i in 0..r.timers.len() {
+        if r.timers[i].kind == tag {
+            return .Some(.Timer { kind, seq: r.timers[i].seq })
+        }
+    }
+    .None
+}
+
+/// Returns the `Msg` for delivering `event` to the active SSE attempt (for headless tests).
+pub fn Room.live_msg<S, Op, Event>(r: Room<S, Op, Event>, move event: web.StreamEvent) -> Option<Msg> {
+    match r.live_attempt {
+        .Some(attempt) => .Some(.Live { attempt, event: move event }),
+        .None => .None,
+    }
+}

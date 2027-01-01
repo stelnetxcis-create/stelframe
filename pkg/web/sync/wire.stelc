@@ -1,0 +1,338 @@
+/// `web.Wire` implementation for `web.sync.Room<S, Op, Event>`.
+/// Serializes `sync.RoomSnapshot<S, Op>` (omitting the derived `Overlay` cached fold) and
+/// recomputes the cache once on decode via `sync.Room.from_snapshot`.
+namespace web.sync
+
+priv fn put_sync_err(e: sync.Error, mut out: web.WireOut) {
+    match e {
+        .Unauthorized => out.u8(0u8),
+        .Forbidden => out.u8(1u8),
+        .SchemaMismatch { server_schema } => { out.u8(2u8); out.u32(server_schema) },
+        .RateLimited => out.u8(3u8),
+        .Conflict => out.u8(4u8),
+        .ServerError { status } => { out.u8(5u8); out.u16(status) },
+        .Offline => out.u8(6u8),
+        .Timeout => out.u8(7u8),
+        .Aborted => out.u8(8u8),
+        .BadResponse => out.u8(9u8),
+    }
+}
+
+priv fn take_sync_err(mut src: web.WireIn) -> sync.Error fails { web.WireError } {
+    match src.u8()? {
+        0u8 => .Unauthorized,
+        1u8 => .Forbidden,
+        2u8 => .SchemaMismatch { server_schema: src.u32()? },
+        3u8 => .RateLimited,
+        4u8 => .Conflict,
+        5u8 => .ServerError { status: src.u16()? },
+        6u8 => .Offline,
+        7u8 => .Timeout,
+        8u8 => .Aborted,
+        9u8 => .BadResponse,
+        _ => fail .BadTag,
+    }
+}
+
+priv fn put_opt_err(e: Option<sync.Error>, mut out: web.WireOut) {
+    match e {
+        .None => out.u8(0u8),
+        .Some(v) => { out.u8(1u8); put_sync_err(v, mut out) },
+    }
+}
+
+priv fn take_opt_err(mut src: web.WireIn) -> Option<sync.Error> fails { web.WireError } {
+    match src.u8()? {
+        0u8 => .None,
+        1u8 => .Some(take_sync_err(mut src)?),
+        _ => fail .BadTag,
+    }
+}
+
+priv fn put_config(c: sync.RoomConfig, mut out: web.WireOut) {
+    out.u32(c.schema)
+    out.u64(c.max_batch)
+    out.u32(c.stall_after)
+    out.u64(c.backoff.base_ms)
+    out.u64(c.backoff.max_ms)
+    out.u8(c.backoff.jitter_pct)
+    out.u64(c.heartbeat_timeout_ms)
+    out.u64(c.fallback_poll_ms)
+}
+
+priv fn take_config(mut src: web.WireIn) -> sync.RoomConfig fails { web.WireError } {
+    sync.RoomConfig {
+        schema: src.u32()?,
+        max_batch: src.u64()?,
+        stall_after: src.u32()?,
+        backoff: sync.BackoffConfig {
+            base_ms: src.u64()?,
+            max_ms: src.u64()?,
+            jitter_pct: src.u8()?,
+        },
+        heartbeat_timeout_ms: src.u64()?,
+        fallback_poll_ms: src.u64()?,
+    }
+}
+
+priv fn put_req_pair(p: Option<(sync.AttemptId, web.RequestId)>, mut out: web.WireOut) {
+    match p {
+        .None => out.u8(0u8),
+        .Some((a, rid)) => {
+            out.u8(1u8)
+            out.u64(a.raw)
+            web.Wire.put<web.RequestId>(rid, mut out)
+        },
+    }
+}
+
+priv fn take_req_pair(mut src: web.WireIn) -> Option<(sync.AttemptId, web.RequestId)> fails { web.WireError } {
+    match src.u8()? {
+        0u8 => .None,
+        1u8 => {
+            let a = sync.AttemptId.new(src.u64()?)
+            let rid = web.Wire.take<web.RequestId>(mut src)?
+            .Some((a, rid))
+        },
+        _ => fail .BadTag,
+    }
+}
+
+impl<S: web.Wire + std.Clone + std.Storable, Op: web.Wire + std.Clone + std.Storable + sync.Apply<S>, Event: std.Storable> web.Wire for Room<S, Op, Event> {
+    fn schema() -> u64 {
+        let h = web.wire_hash(web.FNV_OFFSET, "web.sync.Room.v6")
+        web.wire_mix(web.wire_mix(h, web.Wire.schema<S>()), web.Wire.schema<Op>())
+    }
+
+    fn put(r: Self, mut out: web.WireOut) {
+        out.str(r.base_url)
+        out.u32(r.timeout_ms)
+        put_config(r.config, mut out)
+        out.u32(r.headers.len().to_u32())
+        for i in 0..r.headers.len() {
+            out.str(r.headers[i].0)
+            out.str(r.headers[i].1)
+        }
+        put_req_pair(r.push_req, mut out)
+        put_req_pair(r.pull_req, mut out)
+        match r.live_attempt {
+            .None => out.u8(0u8),
+            .Some(a) => { out.u8(1u8); out.u64(a.raw) },
+        }
+        web.Wire.put<Vec<TimerSlot>>(r.timers, mut out)
+        out.u64(r.timer_seq)
+        out.bool(r.started)
+        out.u64(r.persist_rev)
+        out.u64(r.saved_rev)
+        out.bool(r.has_server_state)
+        out.bool(r.has_local_edits)
+        out.bool(r.restored)
+        out.bool(r.persist_blocked)
+        out.u64(r.entity_seed.hi)
+        out.u64(r.entity_seed.lo)
+        out.u64(r.entity_counter)
+
+        let s = r.inner.to_snapshot()
+        out.u64(s.client_id.hi)
+        out.u64(s.client_id.lo)
+        out.u64(s.entity_counter)
+        put_config(s.config, mut out)
+        web.Wire.put<S>(s.base, mut out)
+        out.u32(s.pending.len().to_u32())
+        for i in 0..s.pending.len() {
+            out.u64(s.pending[i].id.raw)
+            web.Wire.put<Op>(s.pending[i].op, mut out)
+            out.bool(s.pending[i].acked)
+        }
+        out.u64(s.next_op_id)
+        out.bool(s.needs_refresh)
+        out.u64(s.gen)
+        out.u64(s.base_seq)
+        out.u64(s.pulled_through)
+        out.u64(s.pushed_through)
+        out.u64(s.wanted_seq)
+        out.bool(s.pull_dirty)
+        out.bool(s.need_snapshot)
+        out.u64(s.next_attempt)
+        match s.in_flight_push {
+            .None => out.u8(0u8),
+            .Some((att, ops)) => {
+                out.u8(1u8)
+                out.u64(att.raw)
+                out.u32(ops.len().to_u32())
+                for i in 0..ops.len() {
+                    out.u64(ops[i].id)
+                    web.Wire.put<Op>(ops[i].op, mut out)
+                }
+            },
+        }
+        match s.in_flight_pull {
+            .None => out.u8(0u8),
+            .Some(att) => { out.u8(1u8); out.u64(att.raw) },
+        }
+        out.u8(s.live_kind)
+        out.u64(s.live_attempt)
+        out.u32(s.push_failures)
+        out.u32(s.pull_failures)
+        out.u32(s.live_failures)
+        out.bool(s.push_backoff)
+        out.bool(s.pull_backoff)
+        put_opt_err(s.last_error, mut out)
+        out.u8(s.pause_kind)
+        put_opt_err(s.pause_error, mut out)
+        out.u32(s.pause_schema)
+        out.bool(s.awaiting_reconcile)
+        out.u64(s.restored_max_op_id)
+        out.u64(s.fresh_client_id.hi)
+        out.u64(s.fresh_client_id.lo)
+        out.bool(s.push_acked_during_pull)
+        out.u64(s.pushed_gen)
+    }
+
+    fn take(mut src: web.WireIn) -> Self fails { web.WireError } {
+        let base_url = src.str()?
+        let timeout_ms = src.u32()?
+        let config = take_config(mut src)?
+        let nh = src.u32()?.to_u64()
+        let headers: Vec<(str, str)> = Vec.with_capacity(if nh > 4096u64 { 4096u64 } else { nh })
+        for _i in 0..nh {
+            let k = src.str()?
+            let v = src.str()?
+            headers.push((move k, move v))
+        }
+        let push_req = take_req_pair(mut src)?
+        let pull_req = take_req_pair(mut src)?
+        let live_attempt: Option<sync.AttemptId> = match src.u8()? {
+            0u8 => .None,
+            1u8 => .Some(sync.AttemptId.new(src.u64()?)),
+            _ => fail .BadTag,
+        }
+        let timers = web.Wire.take<Vec<TimerSlot>>(mut src)?
+        let timer_seq = src.u64()?
+        let started = src.bool()?
+        let persist_rev = src.u64()?
+        let saved_rev = src.u64()?
+        let has_server_state = src.bool()?
+        let has_local_edits = src.bool()?
+        let restored = src.bool()?
+        let persist_blocked = src.bool()?
+        let entity_seed = sync.ClientId.new(src.u64()?, src.u64()?)
+        let room_entity_counter = src.u64()?
+
+        let cid = sync.ClientId.new(src.u64()?, src.u64()?)
+        let entity_counter = src.u64()?
+        let inner_cfg = take_config(mut src)?
+        let base = web.Wire.take<S>(mut src)?
+        let np = src.u32()?.to_u64()
+        let pending: Vec<sync.Pending<Op>> = Vec.with_capacity(if np > 4096u64 { 4096u64 } else { np })
+        for _i in 0..np {
+            let id = sync.OpId.new(src.u64()?)
+            let op = web.Wire.take<Op>(mut src)?
+            let acked = src.bool()?
+            pending.push(sync.Pending { id, op: move op, acked })
+        }
+        let next_op_id = src.u64()?
+        let needs_refresh = src.bool()?
+        let gen = src.u64()?
+        let base_seq = src.u64()?
+        let pulled_through = src.u64()?
+        let pushed_through = src.u64()?
+        let wanted_seq = src.u64()?
+        let pull_dirty = src.bool()?
+        let need_snapshot = src.bool()?
+        let next_attempt = src.u64()?
+        let in_flight_push: Option<(sync.AttemptId, Vec<sync.PushOp<Op>>)> = match src.u8()? {
+            0u8 => .None,
+            1u8 => {
+                let att = sync.AttemptId.new(src.u64()?)
+                let no = src.u32()?.to_u64()
+                let ops: Vec<sync.PushOp<Op>> = Vec.with_capacity(if no > 4096u64 { 4096u64 } else { no })
+                for _i in 0..no {
+                    let oid = src.u64()?
+                    let op = web.Wire.take<Op>(mut src)?
+                    ops.push(sync.PushOp { id: oid, op: move op })
+                }
+                .Some((att, move ops))
+            },
+            _ => fail .BadTag,
+        }
+        let in_flight_pull: Option<sync.AttemptId> = match src.u8()? {
+            0u8 => .None,
+            1u8 => .Some(sync.AttemptId.new(src.u64()?)),
+            _ => fail .BadTag,
+        }
+        let live_kind = src.u8()?
+        let inner_live_attempt = src.u64()?
+        let push_failures = src.u32()?
+        let pull_failures = src.u32()?
+        let live_failures = src.u32()?
+        let push_backoff = src.bool()?
+        let pull_backoff = src.bool()?
+        let last_error = take_opt_err(mut src)?
+        let pause_kind = src.u8()?
+        let pause_error = take_opt_err(mut src)?
+        let pause_schema = src.u32()?
+        let awaiting_reconcile = src.bool()?
+        let restored_max_op_id = src.u64()?
+        let fresh_client_id = sync.ClientId.new(src.u64()?, src.u64()?)
+        let push_acked_during_pull = src.bool()?
+        let pushed_gen = src.u64()?
+        let snap = sync.RoomSnapshot<S, Op> {
+            client_id: cid,
+            entity_counter,
+            config: inner_cfg,
+            base: move base,
+            pending: move pending,
+            next_op_id,
+            needs_refresh,
+            gen,
+            base_seq,
+            pulled_through,
+            pushed_through,
+            wanted_seq,
+            pull_dirty,
+            need_snapshot,
+            next_attempt,
+            in_flight_push: move in_flight_push,
+            in_flight_pull,
+            live_kind,
+            live_attempt: inner_live_attempt,
+            push_failures,
+            pull_failures,
+            live_failures,
+            push_backoff,
+            pull_backoff,
+            last_error,
+            pause_kind,
+            pause_error,
+            pause_schema,
+            awaiting_reconcile,
+            restored_max_op_id,
+            fresh_client_id,
+            push_acked_during_pull,
+            pushed_gen,
+        }
+        let inner = sync.Room.from_snapshot<S, Op, Event>(move snap)
+        Room {
+            base_url: move base_url,
+            timeout_ms,
+            config,
+            headers: move headers,
+            inner: move inner,
+            push_req,
+            pull_req,
+            live_attempt,
+            timers: move timers,
+            timer_seq: if timer_seq == 0u64 { 1u64 } else { timer_seq },
+            started,
+            persist_rev,
+            saved_rev,
+            has_server_state,
+            has_local_edits,
+            restored,
+            persist_blocked,
+            entity_seed,
+            entity_counter: room_entity_counter,
+        }
+    }
+}

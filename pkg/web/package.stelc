@@ -1,0 +1,13 @@
+/// Pure Stelc v4 web kernel: non-generic ViewCore, App, Wire, SSR HTML, and BWOP v4 patches.
+Package {
+    name: "web"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "motion", source: .Stelc }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Stelc }
+    ]
+}

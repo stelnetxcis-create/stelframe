@@ -1,0 +1,8 @@
+/// Embedded minified `stelframe` JS runtime bundles with content-hashed lazy-import rewriting.
+Package {
+    name: "web.runtime"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: []
+}

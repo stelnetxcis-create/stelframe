@@ -1,0 +1,429 @@
+/// Tests for `Remote`, `Query` (including `Query.listen` and all 5 rules), `Keyed`,
+/// `Wire` for `std.OrderedMap` / `std.FieldPatch`, `Subs.response`, and `TestApp`.
+namespace web
+
+@derive(Eq, Show, std.Json, Wire)
+priv struct Meta {
+    pub title: str
+    pub count: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum DemoRoute {
+    Home
+    About
+}
+
+impl Route for DemoRoute {
+    fn parse(path: str) -> Option<Self> {
+        if path == "/" { .Some(.Home) }
+        else if path == "/about" { .Some(.About) }
+        else { .None }
+    }
+    fn href(r: Self) -> str {
+        match r { .Home => "/", .About => "/about" }
+    }
+}
+
+@derive(Eq, Show, Default, Wire)
+priv struct DemoState {
+    pub meta: Query<Meta, NetError>
+    pub search: Query<Vec<str>, NetError>
+    pub extra_req: Option<RequestId> = .None
+    pub log: Vec<str> = []
+    pub ticks: u32 = 0u32
+    pub path: str = "/"
+}
+
+priv enum DemoMsg {
+    Search(str, bool)
+    RefreshMeta
+    CancelSearch
+    SetMeta(str)
+    MetaReply(Query.Reply)
+    SearchReply(Query.Reply)
+    StartExtra
+    ExtraReply(Result<Response, NetError>)
+    Http(RequestId, Result<Response, NetError>)
+    Stream(StreamEvent)
+    Tick
+    Key
+    Routed(DemoRoute)
+    GoAbout
+}
+
+priv fn demo_mount(mut s: DemoState, _env: Env, mut c: Cmds<DemoMsg>) {
+    s.meta.load(Request.get("/api/meta"), mut c)
+}
+
+priv fn demo_on(mut s: DemoState, move m: DemoMsg, mut c: Cmds<DemoMsg>) {
+    match move m {
+        .Search(q, keep) => s.search.load(Request.get("/api/search?q=${q}"), mut c, keep_previous: keep),
+        .RefreshMeta => s.meta.refresh(mut c),
+        .CancelSearch => s.search.cancel(mut c),
+        .SetMeta(title) => s.meta.set(Meta { title: move title, count: 0u64 }, mut c),
+        .MetaReply(r) => { if !s.meta.receive(r) { c.skip_draw() } },
+        .SearchReply(r) => { if !s.search.receive(r) { c.skip_draw() } },
+        .StartExtra => { s.extra_req = .Some(c.fetch(Request.post("/api/extra"))) },
+        .ExtraReply(res) => {
+            s.extra_req = .None
+            match res {
+                .Ok(r) => s.log.push("extra:${r.text()}"),
+                .Err(.Aborted) => s.log.push("extra:aborted"),
+                .Err(_) => s.log.push("extra:err"),
+            }
+        },
+        .Http(id, _res) => {
+            s.log.push("unclaimed:${id.raw}")
+        },
+        .Stream(.Open) => s.log.push("sse:open"),
+        .Stream(.Event { name, data, .. }) => s.log.push("sse:${name}:${data}"),
+        .Stream(.Retrying(n)) => s.log.push("sse:retry:${n}"),
+        .Stream(.Stopped(code)) => s.log.push("sse:stop:${code}"),
+        .Tick => { s.ticks += 1u32 },
+        .Key => s.log.push("key"),
+        .Routed(r) => { s.path = Route.href(r) },
+        .GoAbout => c.navigate("/about"),
+    }
+}
+
+priv fn demo_listen(s: DemoState, mut sub: Subs<DemoMsg>) {
+    // Register catch-all BEFORE targeted Query.listen / Subs.response to verify order independence.
+    sub.responses { id, move res => .Http(id, move res) }
+    s.meta.listen(mut sub) { move r => .MetaReply(move r) }
+    s.search.listen(mut sub) { move r => .SearchReply(move r) }
+    if s.extra_req is .Some(id) {
+        sub.response(id) { move res => .ExtraReply(move res) }
+    }
+    sub.events("feed", "/api/events") { move ev => .Stream(move ev) }
+    sub.every("beat", std.time.seconds(1), .Tick)
+    sub.shortcut("k", .Key, meta: true)
+    sub.route<DemoRoute, DemoMsg> { move r => .Routed(r) }
+}
+
+priv fn demo_draw(s: DemoState, mut v: View<DemoMsg>) {
+    v.div { v =>
+        match s.meta.value() {
+            .Some(m) => v.text(m.title),
+            .None => v.text("loading"),
+        }
+    }
+}
+
+priv fn demo_app() -> App<DemoState, DemoMsg> {
+    App.new("demo", demo_draw, demo_on).on_mount(demo_mount).listen(demo_listen)
+}
+
+test "Remote preserves value across refresh, consecutive failures, and stop, and round-trips Wire" {
+    let r: Remote<str, NetError> = Remote.idle<str, NetError>()
+    assert !r.is_waiting() && !r.is_loading() && !r.is_refreshing()
+    assert r.value() is .None && r.error() is .None
+
+    r.begin()
+    assert r.is_waiting() && r.is_loading() && !r.is_refreshing()
+    assert r == Remote.loading<str, NetError>()
+
+    r.stop()
+    assert !r.is_waiting() && !r.is_loading() && r.error() is .None
+
+    r.fail(.Offline)
+    assert r.value() is .None && r.error() is .Some(_) && !r.is_waiting()
+
+    r.succeed("v1")
+    assert r.value() is .Some(v) && v == "v1" && r.error() is .None
+    r.begin()
+    assert r.is_waiting() && !r.is_loading() && r.is_refreshing()
+    assert r.value() is .Some(v) && v == "v1"
+
+    r.fail(.Status(503u16, "busy"))
+    assert !r.is_waiting() && !r.is_refreshing()
+    assert r.value() is .Some(v) && v == "v1"
+    assert r == Remote.failed<str, NetError>(.Status(503u16, "busy"), .Some("v1"))
+
+    // Consecutive failure preserves existing prev.
+    r.begin()
+    r.fail(.Timeout)
+    assert !r.is_waiting() && r.value() is .Some(v) && v == "v1"
+    assert r == Remote.failed<str, NetError>(.Timeout, .Some("v1"))
+
+    // Stop while retrying a Failed state keeps both error and prev.
+    r.begin()
+    r.stop()
+    assert !r.is_waiting() && r == Remote.failed<str, NetError>(.Timeout, .Some("v1"))
+
+    assert decode<Remote<str, NetError>>(encode(r))? == r
+}
+
+test "Query enforces all 5 rules: Aborted, keep_previous, same-req, header identity, seeded, and set" {
+    let c = Cmds.new<()>()
+    let q: Query<Meta> = Query.idle<Meta, NetError>()
+    assert q.active_request() is .None && !q.is_waiting() && !q.is_previous()
+
+    // refresh() with no last_req is a no-op.
+    q.refresh(mut c)
+    assert c.host.is_empty()
+
+    // Initial load lost to .Aborted transitions to Failed(.Aborted), never silent blank Initial.
+    q.load(Request.get("/api/user/a").with_header("Authorization", "t1"), mut c)
+    let r1 = q.active_request() ?? RequestId { raw: 0u64 }
+    assert r1.raw == 1u64 && q.is_loading()
+    // Same identity in-flight with rotated header deduplicates and updates stored header.
+    q.load(Request.get("/api/user/a").with_header("Authorization", "t2"), mut c)
+    assert c.host.len() == 1u64 && q.active_request() == .Some(r1)
+    // refresh() while in flight aborts r1 and re-issues with the updated header (t2).
+    q.refresh(mut c)
+    let r1b = q.active_request() ?? RequestId { raw: 0u64 }
+    assert r1b.raw == 2u64 && c.host.len() == 3u64 && q.is_loading()
+    assert c.host[1u64].kind == 2u8 && c.host[1u64].id == r1.raw
+    assert c.host[2u64].kind == 1u8 && c.host[2u64].headers == [("Authorization", "t2")]
+    assert !q.receive(Query.Reply.new(r1, .Ok(Response { status: 200u16, body: std.bytes.of_str("{\"title\":\"stale\",\"count\":0}") })))
+    assert q.receive(Query.Reply.new(r1b, .Err(.Aborted)))
+    assert !q.is_waiting() && q.state() is .Failed { error: .Aborted, prev: .None, .. }
+
+    // Same identity when Failed retries!
+    q.load(Request.get("/api/user/a").with_header("Authorization", "t2"), mut c)
+    let r2 = q.active_request() ?? RequestId { raw: 0u64 }
+    assert r2.raw == 3u64 && q.is_waiting()
+
+    // Stale r1 reply is ignored without decoding.
+    let bad = Query.Reply.new(r1, .Ok(Response { status: 200u16, body: std.bytes.of_str("not-json") }))
+    assert !q.receive(bad)
+    assert q.is_waiting() && q.active_request() == .Some(r2)
+
+    // Chaining receive across two queries borrows Query.Reply.
+    let other: Query<u64> = Query.idle<u64, NetError>()
+    let ok_a = Query.Reply.new(r2, .Ok(Response {
+        status: 200u16,
+        body: std.bytes.of_str("{\"title\":\"Alice\",\"count\":1}"),
+    }))
+    assert !other.receive(ok_a)
+    assert q.receive(ok_a)
+    assert q.value() is .Some(m) && m.title == "Alice" && !q.is_previous()
+
+    // Same identity when Ready is a no-op, even with a rotated auth header; header is saved for refresh().
+    let before = c.host.len()
+    q.load(Request.get("/api/user/a").with_header("Authorization", "t3"), mut c)
+    assert c.host.len() == before && !q.is_waiting()
+    assert q.value() is .Some(m) && m.title == "Alice"
+    q.refresh(mut c)
+    let r3 = q.active_request() ?? RequestId { raw: 0u64 }
+    assert c.host[c.host.len() - 1u64].headers == [("Authorization", "t3")]
+
+    // .Aborted while Ready stops waiting and keeps Alice.
+    assert q.receive(Query.Reply.new(r3, .Err(.Aborted)))
+    assert !q.is_waiting() && q.state() is .Ready { .. }
+    assert q.value() is .Some(m) && m.title == "Alice"
+
+    // Changed request with keep_previous: true retains Alice and sets is_previous().
+    q.load(Request.get("/api/user/b"), mut c, keep_previous: true)
+    let r4 = q.active_request() ?? RequestId { raw: 0u64 }
+    assert q.is_waiting() && q.is_previous()
+    assert q.value() is .Some(m) && m.title == "Alice"
+
+    // Changed request with default keep_previous: false aborts r4 and clears Alice immediately!
+    q.load(Request.get("/api/user/c"), mut c)
+    let r5 = q.active_request() ?? RequestId { raw: 0u64 }
+    assert q.is_loading() && !q.is_previous() && q.value() is .None
+    assert c.host[c.host.len() - 2u64].kind == 2u8 && c.host[c.host.len() - 2u64].id == r4.raw
+
+    // set() aborts in-flight r5, clears is_previous, and sets Ready.
+    q.set(Meta { title: "Carol", count: 9u64 }, mut c)
+    assert c.host[c.host.len() - 1u64].kind == 2u8 && c.host[c.host.len() - 1u64].id == r5.raw
+    assert q.active_request() is .None && !q.is_waiting() && !q.is_previous()
+    assert !q.receive(Query.Reply.new(r5, .Ok(Response { status: 200u16, body: std.bytes.of_str("{\"title\":\"old\",\"count\":0}") })))
+    assert q.value() is .Some(m) && m.title == "Carol"
+
+    // SSR seeded query requires Request; first load(same_req) does NOT refetch; refresh() does.
+    let sc = Cmds.new<()>()
+    let seeded: Query<Meta> = Query.seeded<Meta, NetError>(Meta { title: "ssr", count: 1u64 }, Request.get("/api/meta"))
+    seeded.load(Request.get("/api/meta"), mut sc)
+    assert sc.host.is_empty() && !seeded.is_waiting()
+    seeded.refresh(mut sc)
+    assert seeded.is_refreshing() && sc.host.len() == 1u64
+    assert decode<Query<Meta>>(encode(seeded))? == seeded
+    seeded.cancel(mut sc)
+    assert !seeded.is_waiting() && seeded.active_request() is .None
+
+    // receive_with forwards .Aborted to custom decoder when no value exists, and stops when one does.
+    let cq: Query<u64, str> = Query.idle<u64, str>()
+    cq.load(Request.get("/num"), mut sc)
+    let rc1 = cq.active_request() ?? RequestId { raw: 0u64 }
+    assert cq.receive_with(Query.Reply.new(rc1, .Err(.Aborted))) { res =>
+        match res { .Err(.Aborted) => .Err("aborted"), _ => .Err("other") }
+    }
+    assert cq.state() is .Failed { error: "aborted", prev: .None, .. }
+    cq.load(Request.get("/num"), mut sc)
+    let rc2 = cq.active_request() ?? RequestId { raw: 0u64 }
+    assert cq.receive_with(Query.Reply.new(rc2, .Ok(Response { status: 200u16, body: std.bytes.of_str("42") }))) { res =>
+        match res {
+            .Ok(r) => match std.num.parse_u64(r.text()) ?? 0u64 { 0u64 => .Err("bad"), n => .Ok(n) },
+            .Err(_) => .Err("net"),
+        }
+    }
+    assert cq.value() is .Some(n) && n == 42u64
+    cq.refresh(mut sc)
+    let rc3 = cq.active_request() ?? RequestId { raw: 0u64 }
+    assert cq.receive_with(Query.Reply.new(rc3, .Err(.Aborted))) { _res => .Err("should-not-run") }
+    assert cq.state() is .Ready { .. } && !cq.is_waiting()
+
+    // Query.listen sets wants_net during SSR even before any request is active.
+    let ssr_sub = subs_collect<()>(true)
+    cq.listen(mut ssr_sub) { move _r => () }
+    assert ssr_sub.core.wants_net
+}
+
+test "Keyed preserves insertion order and Wire supports OrderedMap and FieldPatch" {
+    let m: Keyed<u64, str> = Keyed.new<u64, str>()
+    assert m.is_empty() && m.len() == 0u64
+    m.upsert(10u64, "a")
+    m.upsert(20u64, "b")
+    m.upsert(30u64, "c")
+    assert m.len() == 3u64 && m.contains(20u64) && !m.contains(99u64)
+
+    m.upsert(20u64, "B")
+    assert m.as_slice()[1u64].key == 20u64 && m.as_slice()[1u64].value == "B"
+    assert m.get(20u64) is .Some(v) && v == "B"
+    assert m.get_cloned(20u64) == .Some("B")
+    assert m.get(99u64) is .None && m.get_cloned(99u64) is .None
+
+    assert m.edit(20u64) { v => v.push("!") }
+    assert !m.edit(99u64) { v => v.push("?") }
+    assert m.remove(20u64) == .Some("B!")
+    assert m.remove(20u64) is .None
+    assert m.len() == 2u64 && m.as_slice()[0u64].key == 10u64 && m.as_slice()[1u64].key == 30u64
+
+    m.upsert(40u64, "d")
+    m.upsert(50u64, "e")
+    m.retain { k, _v => k != 30u64 }
+    m.evict_oldest(5u64)
+    assert m.len() == 3u64
+    m.evict_oldest(2u64)
+    assert m.len() == 2u64 && m.as_slice()[0u64].key == 40u64 && m.as_slice()[1u64].key == 50u64
+    assert decode<Keyed<u64, str>>(encode(m))? == m
+    m.evict_oldest(0u64)
+    assert m.is_empty()
+
+    // std.OrderedMap Wire round-trip preserves insertion order.
+    let om = std.OrderedMap.new<u64, str>()
+    om.insert(30u64, "z")
+    om.insert(10u64, "x")
+    om.insert(20u64, "y")
+    let om2 = decode<std.OrderedMap<u64, str>>(encode(om))?
+    assert om2.entries() == [(30u64, "z"), (10u64, "x"), (20u64, "y")]
+
+    // std.FieldPatch Wire round-trip covers all 3 variants.
+    let p0: std.FieldPatch<str> = .Unchanged
+    let p1: std.FieldPatch<str> = .Clear
+    let p2: std.FieldPatch<str> = .Set { value: "hi" }
+    assert decode<std.FieldPatch<str>>(encode(p0))?.is_unchanged()
+    assert decode<std.FieldPatch<str>>(encode(p1))?.is_clear()
+    assert decode<std.FieldPatch<str>>(encode(p2))?.into_option() == .Some(.Some("hi"))
+}
+
+test "Subs.response beats catch-all Subs.responses in either order and across nested Subs.scope" {
+    let target = RequestId { raw: 7u64 }
+    let other = RequestId { raw: 8u64 }
+    let pl = encode_fetch_result(.Ok(Response { status: 200u16, body: std.bytes.of_str("ok") }))
+
+    // Targeted before catch-all.
+    let s1 = subs_route<str>(.Fetch { id: target }, pl.clone())
+    s1.response(target) { move _r => "exact" }
+    s1.responses { id, move _r => "all:${id.raw}" }
+    assert subs_finish_route(move s1) == ["exact"]
+
+    // Catch-all before targeted inside a doubly-nested child scope, plus catch-all in sibling scope.
+    let s2 = subs_route<str>(.Fetch { id: target }, pl.clone())
+    s2.responses { id, move _r => "root:${id.raw}" }
+    s2.scope<str, str>("sib", { move m => "sib:${m}" }) { cs =>
+        cs.responses { id, move _r => "all:${id.raw}" }
+    }
+    s2.scope<str, str>("a", { move m => "a:${m}" }) { cs =>
+        cs.scope<str, str>("b", { move m => "b:${m}" }) { ds =>
+            ds.response(target) { move _r => "exact" }
+        }
+    }
+    assert subs_finish_route(move s2) == ["a:b:exact"]
+
+    // Unclaimed RequestId still falls through to catch-all.
+    let s3 = subs_route<str>(.Fetch { id: other }, move pl)
+    s3.response(target) { move _r => "exact" }
+    s3.responses { id, move _r => "all:${id.raw}" }
+    assert subs_finish_route(move s3) == ["all:8"]
+}
+
+test "TestApp drives Query.listen, races, aborts, SSE, timers, shortcuts, routes, restore, and reset" {
+    let app = TestApp.new(demo_app(), ())?
+    assert app.fetches().len() == 1u64 && app.pending_fetches().len() == 1u64
+    let meta_id = app.fetches()[0u64].0
+    assert app.render_html().contains("loading")
+
+    // Interleaved searches: "ab" aborts "a"; late reply to "a" is ignored by Query.listen.
+    app.send(.Search("a", false))
+    app.send(.Search("ab", false))
+    let sa = app.fetches()[1u64].0
+    let sab = app.fetches()[2u64].0
+    assert app.aborted() == [sa]
+    assert app.pending_fetches().len() == 2u64
+
+    let stale: Vec<str> = ["stale"]
+    app.reply_json(sa, 200u16, stale)
+    assert app.state().search.is_loading()
+
+    // Even a queued stale Query.Reply sent directly after switching is rejected!
+    app.send(.SearchReply(Query.Reply.new(sa, .Ok(Response { status: 200u16, body: std.bytes.of_str("[\"queued\"]") }))))
+    assert app.state().search.is_loading()
+
+    let fresh: Vec<str> = ["alpha", "beta"]
+    app.reply_json(sab, 200u16, fresh)
+    assert app.state().search.value() is .Some(xs) && xs.len() == 2u64
+    assert !app.state().log.contains("unclaimed:${sab.raw}")
+
+    // Targeted Subs.response claims extra_req without hitting catch-all.
+    app.send(.StartExtra)
+    let extra_id = app.fetches()[3u64].0
+    app.reply_text(extra_id, 200u16, "done")
+    assert app.state().log.contains("extra:done")
+    assert !app.state().log.contains("unclaimed:${extra_id.raw}")
+
+    // HMR restore keeps meta_id alive while aborting a second in-flight extra_req.
+    app.send(.StartExtra)
+    app.restore([meta_id])
+    assert app.state().log.contains("extra:aborted")
+    assert app.pending_fetches().len() == 1u64
+
+    app.reply_json(meta_id, 200u16, Meta { title: "Stelc", count: 1u64 })
+    assert app.pending_fetches().is_empty()
+    assert app.render_html().contains("Stelc")
+
+    // NetError round-trips through reply_error; prev stays visible.
+    app.send(.RefreshMeta)
+    let meta2 = app.fetches()[5u64].0
+    app.reply_error(meta2, .TooLarge)
+    assert app.state().meta.state() is .Failed { error: .TooLarge, .. }
+    assert app.state().meta.value() is .Some(m) && m.title == "Stelc"
+
+    // SSE, timer, shortcut, route, and navigate.
+    app.emit_event("feed", .Open)
+    app.emit_event("feed", .Event { id: "1", name: "msg", data: "hi" })
+    app.emit_event("feed", .Stopped(502u16))
+    app.tick("beat")
+    app.shortcut("k", meta: true)
+    app.emit_route("/about")
+    app.send(.GoAbout)
+    assert app.state().ticks == 1u32 && app.state().path == "/about"
+    assert app.state().log.contains("sse:open")
+    assert app.state().log.contains("sse:msg:hi")
+    assert app.state().log.contains("sse:stop:502")
+    assert app.state().log.contains("key")
+    assert app.navigations() == [("/about", false)]
+
+    // HMR reset clears in-flight, keeps RequestId monotonic, and re-runs on_mount.
+    app.reset(demo_app(), ())?
+    assert app.state().ticks == 0u32 && app.state().meta.is_loading()
+    let reset_id = app.fetches()[app.fetches().len() - 1u64].0
+    assert reset_id.raw > meta2.raw
+    // Lost initial load on HMR restore ends in Failed(.Aborted), not silent blank Initial.
+    let none_live: [RequestId; 0] = []
+    app.restore(none_live)
+    assert app.state().meta.state() is .Failed { error: .Aborted, prev: .None, .. }
+}

@@ -1,0 +1,368 @@
+/// `std.Tape` binary fuzzing for `BWSY` v1 (`Room.restore_bytes`) and `web.Wire` v5
+/// (`web.Wire.take<Room<..>>`).
+namespace web.sync
+
+priv fn draw_boundary_u64(mut t: std.Tape) -> u64 {
+    match t.pick(8u64) {
+        0u64 => 0u64,
+        1u64 => 1u64,
+        2u64 => 2u64,
+        3u64 => 0xffff_ffffu64,
+        4u64 => 0x7fff_ffff_ffff_ffffu64,
+        5u64 => 0xffff_ffff_ffff_fffdu64,
+        6u64 => 0xffff_ffff_ffff_fffeu64,
+        _ => 0xffff_ffff_ffff_ffffu64,
+    }
+}
+
+priv fn draw_boundary_u32(mut t: std.Tape) -> u32 {
+    match t.pick(6u64) {
+        0u64 => 0u32,
+        1u64 => 1u32,
+        2u64 => 65_536u32,
+        3u64 => 65_537u32,
+        4u64 => 0x7fff_ffffu32,
+        _ => 0xffff_ffffu32,
+    }
+}
+
+priv fn write_u32_le(mut buf: Vec<u8>, at: u64, v: u32) {
+    if at + 4u64 > buf.len() { return }
+    for i in 0..4u64 {
+        buf[at + i] = ((v >> (i * 8u64).to_u32()) & 0xffu32).to_u8()
+    }
+}
+
+priv fn write_u64_le(mut buf: Vec<u8>, at: u64, v: u64) {
+    if at + 8u64 > buf.len() { return }
+    for i in 0..8u64 {
+        buf[at + i] = ((v >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+}
+
+priv fn mutate_bytes(mut t: std.Tape, move base: Vec<u8>) -> Vec<u8> {
+    let buf = move base
+    match t.pick(6u64) {
+        0u64 => {
+            // Truncated prefix.
+            let n = t.uint_span(0u64, buf.len())
+            buf[0u64..n].to_vec()
+        },
+        1u64 => {
+            // Trailing bytes.
+            let extra = t.uint_span(1u64, 16u64)
+            for _i in 0..extra {
+                buf.push(t.pick(256u64).to_u8())
+            }
+            buf
+        },
+        2u64 => {
+            // 1..=4 bit flips.
+            if !buf.is_empty() {
+                let flips = t.uint_span(1u64, 4u64)
+                for _i in 0..flips {
+                    let idx = t.pick(buf.len())
+                    let bit = 1u8 << t.pick(8u64).to_u8()
+                    buf[idx] = buf[idx] ^ bit
+                }
+            }
+            buf
+        },
+        3u64 => {
+            // u32 boundary overwrite (length fields / counters).
+            if buf.len() >= 4u64 {
+                let at = t.uint_span(0u64, buf.len() - 4u64)
+                write_u32_le(mut buf, at, draw_boundary_u32(mut t))
+            }
+            buf
+        },
+        4u64 => {
+            // u64 boundary overwrite (watermarks / IDs / counters).
+            if buf.len() >= 8u64 {
+                let n = t.uint_span(1u64, 2u64)
+                for _i in 0..n {
+                    let at = t.uint_span(0u64, buf.len() - 8u64)
+                    write_u64_le(mut buf, at, draw_boundary_u64(mut t))
+                }
+            }
+            buf
+        },
+        _ => {
+            // Arbitrary random bytes (occasionally prefixed with BWSY magic).
+            let raw = t.bytes(256u64)
+            if raw.len() >= 5u64 && t.bool() {
+                write_u32_le(mut raw, 0u64, PERSIST_MAGIC)
+                raw[4u64] = PERSIST_VERSION
+            }
+            raw
+        },
+    }
+}
+
+priv fn make_seed_bwsy(kind: u64) -> Vec<u8> {
+    match kind % 4u64 {
+        0u64 => craft_snap("user:1", "/sync/fuzz", (1u64, 2u64), 0u64, 0u64, 1u64, 0u64, []),
+        1u64 => craft_snap("user:1", "/sync/fuzz", (1u64, 2u64), 2u64, 2u64, 5u64, 4u64, [3u64, 4u64]),
+        2u64 => craft_snap("user:1", "/sync/fuzz", (9u64, 8u64), 0u64, 2u64, 4u64, 2u64, [1u64, 3u64]),
+        _ => craft_snap("user:1", "/sync/fuzz", (7u64, 7u64), 1u64, 3u64, 4u64, 2u64, [2u64]),
+    }
+}
+
+priv fn make_structured_bwsy(mut t: std.Tape) -> Vec<u8> {
+    let cid_hi = if t.bool() { 1u64 } else { draw_boundary_u64(mut t) }
+    let cid_lo = if t.bool() { 2u64 } else { draw_boundary_u64(mut t) }
+    let pulled = draw_boundary_u64(mut t)
+    let pushed = if t.bool() { pulled } else { draw_boundary_u64(mut t) }
+    let n = t.pick(4u64)
+    let ids: Vec<u64> = []
+    let eff_pushed = if pulled > pushed { pulled } else { pushed }
+    if t.bool() {
+        // Mostly-valid contiguous IDs anchored near a boundary watermark.
+        for i in 0..n {
+            ids.push(eff_pushed.saturating_add(1u64 + i))
+        }
+    } else {
+        for _i in 0..n {
+            ids.push(draw_boundary_u64(mut t))
+        }
+    }
+    let next_op = if t.bool() {
+        eff_pushed.saturating_add(1u64 + n)
+    } else {
+        draw_boundary_u64(mut t)
+    }
+    let rmax = match t.pick(4u64) {
+        0u64 => 0u64,
+        1u64 => if ids.is_empty() { 0u64 } else { ids[ids.len() - 1u64] },
+        2u64 => eff_pushed,
+        _ => draw_boundary_u64(mut t),
+    }
+    craft_snap("user:1", "/sync/fuzz", (cid_hi, cid_lo), pulled, pushed, next_op, rmax, ids)
+}
+
+priv fn check_bwsy_invariants(r: Room<Counter, CounterOp>) -> Option<str> {
+    let s = r.inner.to_snapshot()
+    let eff_pushed = if s.pulled_through > s.pushed_through { s.pulled_through } else { s.pushed_through }
+    if s.in_flight_push.is_none() && s.pulled_through > s.pushed_through {
+        return .Some("pulled_through ${s.pulled_through} > pushed_through ${s.pushed_through} while idle")
+    }
+    if s.next_op_id == 0u64 || eff_pushed >= s.next_op_id {
+        return .Some("invalid watermarks: eff_pushed=${eff_pushed} next_op=${s.next_op_id}")
+    }
+    let prev: u64 = 0u64
+    let exp: u64 = eff_pushed.saturating_add(1u64)
+    for i in 0..s.pending.len() {
+        let id = s.pending[i].id.raw
+        if id == 0u64 || id <= s.pulled_through || id <= prev || id >= s.next_op_id {
+            return .Some("pending id ${id} out of bounds (pulled=${s.pulled_through}, prev=${prev}, next=${s.next_op_id})")
+        }
+        if id > eff_pushed {
+            if id != exp {
+                return .Some("unpushed gap: got ${id} expected ${exp}")
+            }
+            exp = exp.saturating_add(1u64)
+        }
+        if (s.awaiting_reconcile || s.restored_max_op_id > 0u64) && id <= eff_pushed && id > s.restored_max_op_id {
+            return .Some("already-pushed pending id ${id} exceeds restored_max_op_id ${s.restored_max_op_id}")
+        }
+        prev = id
+    }
+    if s.next_op_id != exp {
+        return .Some("next_op_id ${s.next_op_id} != expected ${exp}")
+    }
+    if s.pending.is_empty() && s.restored_max_op_id != 0u64 && s.in_flight_push.is_none() && !s.awaiting_reconcile {
+        return .Some("empty pending with stale restored_max_op_id=${s.restored_max_op_id}")
+    }
+    .None
+}
+
+priv fn fuzz_one_bwsy(mut t: std.Tape) -> Option<str> {
+    let payload = if t.pick(3u64) == 0u64 {
+        make_structured_bwsy(mut t)
+    } else {
+        let seed = make_seed_bwsy(t.pick(4u64))
+        mutate_bytes(mut t, move seed)
+    }
+    let c = web.Cmds.new<()>()
+    let r = Room.seeded<Counter, CounterOp, CounterOp>("/sync/fuzz", Counter { n: 0i64 })
+    let res = r.restore_bytes(payload, mut c, opts())
+    if !(res is .Ok(.Applied)) {
+        return .None
+    }
+    if check_bwsy_invariants(r) is .Some(err) {
+        return .Some("post-restore: ${err}")
+    }
+    // Any accepted snapshot must be safely mountable, re-saveable, and re-restorable.
+    let _ = r.mount(web.Env { seed: (0x1234u64, 0x5678u64) }, mut c)
+    if check_bwsy_invariants(r) is .Some(err) {
+        return .Some("post-mount: ${err}")
+    }
+    let .Ok(saved) = r.save_bytes(opts()) else {
+        return .Some("save_bytes failed on accepted snapshot after mount")
+    }
+    let r2 = Room.seeded<Counter, CounterOp, CounterOp>("/sync/fuzz", Counter { n: 0i64 })
+    let rr = r2.restore_bytes(saved, mut c, opts())
+    if !(rr is .Ok(.Applied)) {
+        return .Some("re-restore failed: ${rr}")
+    }
+    // Also exercise stepping a pull reply (stale, matching, or gen-bump) and a timer.
+    if r.inner.in_flight_pull_id() is .Some(att) {
+        let pulled = r.inner.pulled_through()
+        let bseq = r.inner.base_seq()
+        let g = r.inner.gen()
+        let pr: sync.PullResponse<Counter, CounterOp> = match t.pick(3u64) {
+            0u64 => sync.PullResponse {
+                seq: bseq,
+                through: pulled,
+                body: .Changes { from_seq: bseq, events: [] },
+                gen: if g == 0u64 { 1u64 } else { g },
+            },
+            1u64 => sync.PullResponse {
+                seq: 0u64,
+                through: 0u64,
+                body: .Snapshot { state: Counter { n: 0i64 } },
+                gen: g,
+            },
+            _ => sync.PullResponse {
+                seq: bseq.saturating_add(1u64),
+                through: pulled.saturating_add(1u64),
+                body: .Snapshot { state: Counter { n: 42i64 } },
+                gen: if g == 0u64 { 1u64 } else { g },
+            },
+        }
+        let _ = r.step(.PullReply { attempt: att, result: .Ok(json_resp(pr)) }, mut c)
+        if check_bwsy_invariants(r) is .Some(err) {
+            return .Some("post-pull: ${err}")
+        }
+    }
+    // Only submit when next_op_id has room below u64.MAX - 1 (avoid intentional u64 exhaustion),
+    // wait: also verify whether a single submit on an accepted snapshot stays re-saveable!
+    if r.inner.next_op_id().raw < U64_MAX_MINUS_ONE {
+        let _ = r.submit(.Add(1i64), mut c)
+        if check_bwsy_invariants(r) is .Some(err) {
+            return .Some("post-submit: ${err}")
+        }
+        let .Ok(saved2) = r.save_bytes(opts()) else {
+            return .Some("save_bytes failed after submit")
+        }
+        let r3 = Room.seeded<Counter, CounterOp, CounterOp>("/sync/fuzz", Counter { n: 0i64 })
+        let rr2 = r3.restore_bytes(saved2, mut c, opts())
+        if !(rr2 is .Ok(.Applied)) {
+            return .Some("re-restore after submit failed: ${rr2}")
+        }
+    }
+    .None
+}
+
+priv fn make_seed_wire(kind: u64) -> Vec<u8> {
+    let c = web.Cmds.new<()>()
+    let r = Room.seeded<Counter, CounterOp, CounterOp>(
+        "/sync/wire",
+        Counter { n: 5i64 },
+        0u64,
+        0u64,
+        Options { headers: [("X-Test", "1")] },
+    )
+    if kind % 3u64 >= 1u64 {
+        let _ = r.mount(web.Env { seed: (0x11u64, 0x22u64) }, mut c)
+        let _ = r.submit(.Add(3i64), mut c)
+    }
+    if kind % 3u64 == 2u64 {
+        let _ = r.submit(.Add(7i64), mut c)
+        let _ = r.next_entity_id()
+    }
+    let w = web.WireOut.new()
+    web.Wire.put<Room<Counter, CounterOp>>(r, mut w)
+    w.into_vec()
+}
+
+priv fn fuzz_one_wire(mut t: std.Tape) -> Option<str> {
+    let seed = make_seed_wire(t.pick(3u64))
+    let payload = mutate_bytes(mut t, move seed)
+    let src = web.WireIn.new(payload)
+    let decoded = try { web.Wire.take<Room<Counter, CounterOp>>(mut src)? }
+    if decoded is .Ok(r) {
+        let _ = r.status()
+        let _ = r.get().n
+        let _ = r.base().n
+        let _ = r.pending_len()
+        let _ = r.is_dirty()
+        let _ = r.save_bytes(opts())
+        let w = web.WireOut.new()
+        web.Wire.put<Room<Counter, CounterOp>>(r, mut w)
+        let re = w.into_vec()
+        let src2 = web.WireIn.new(re)
+        let .Ok(_r2) = try { web.Wire.take<Room<Counter, CounterOp>>(mut src2)? } else {
+            return .Some("accepted web.Wire v5 Room failed to re-decode after re-encode")
+        }
+        if src2.remaining() != 0u64 {
+            return .Some("re-encoded web.Wire v5 Room left trailing bytes")
+        }
+    }
+    .None
+}
+
+test "BWSY v1 and web.Wire v5 decoders reject malformed payloads and preserve invariants" {
+    verify.property(.{ name: "bwsy_v1_fuzz", seed: 20261230u64, trials: 500u64, shrink_replays: 128u64 }) { mut t =>
+        fuzz_one_bwsy(mut t).is_none()
+    }
+    verify.property(.{ name: "wire_v5_fuzz", seed: 20261231u64, trials: 500u64, shrink_replays: 128u64 }) { mut t =>
+        fuzz_one_wire(mut t).is_none()
+    }
+}
+
+test "BWSY v1 binary fuzzes a single mutated snapshot" (seed: u64, mut t: std.Tape) {
+    let err = fuzz_one_bwsy(mut t)
+    if err is .Some(msg) {
+        std.test.fail_msg("seed=${seed}: ${msg}")
+    }
+    assert err.is_none()
+}
+
+test "web.Wire v5 binary fuzzes a single mutated room" (seed: u64, mut t: std.Tape) {
+    let err = fuzz_one_wire(mut t)
+    if err is .Some(msg) {
+        std.test.fail_msg("seed=${seed}: ${msg}")
+    }
+    assert err.is_none()
+}
+
+test "save_bytes canonicalizes pushed_through so HMR restore does not drift without bumping persist_rev" {
+    let c = web.Cmds.new<()>()
+    let r = Room.seeded<Counter, CounterOp, CounterOp>("/sync/canon", Counter { n: 0i64 })
+    let _ = r.mount(web.Env { seed: (0x55u64, 0x66u64) }, mut c)
+    let _ = r.submit(.Add(1i64), mut c)
+    let pull_att = r.inner.in_flight_pull_id() ?? fail NotFound {}
+
+    // Pull confirms through = 1 while push [1] is still in flight (pulled=1, pushed=0 internally).
+    let pr = sync.PullResponse<Counter, CounterOp> {
+        seq: 1u64, through: 1u64, body: .Snapshot { state: Counter { n: 1i64 } }, gen: 1u64,
+    }
+    let _ = r.step(.PullReply { attempt: pull_att, result: .Ok(json_resp(pr)) }, mut c)
+    assert r.inner.pulled_through() == 1u64 && r.inner.pushed_through() == 0u64
+
+    let rev_before = r.persist_rev()
+    let .Ok(bytes_before) = r.save_bytes(opts()) else { assert false; return }
+
+    // HMR restore drops the in-flight push and advances pushed_through to 1; saved bytes must match.
+    let _ = r.restore([], mut c)
+    assert r.inner.pushed_through() == 1u64
+    let .Ok(bytes_after) = r.save_bytes(opts()) else { assert false; return }
+    assert bytes_before == bytes_after || r.persist_rev() > rev_before
+    assert bytes_before == bytes_after
+}
+
+test "restore_bytes rejects dirty BWSY v1 snapshots with restored_max_op_id zero or below pushed pending" {
+    let c = web.Cmds.new<()>()
+    let bad_zero = craft_snap("user:1", "/sync/a", (1u64, 2u64), 0u64, 0u64, 2u64, 0u64, [1u64])
+    let bad_below_pushed = craft_snap("user:1", "/sync/a", (1u64, 2u64), 1u64, 3u64, 4u64, 1u64, [2u64])
+    let bad_zero_pushed = craft_snap("user:1", "/sync/a", (1u64, 2u64), 1u64, 3u64, 4u64, 0u64, [2u64])
+    for payload in [bad_zero, bad_below_pushed, bad_zero_pushed] {
+        let r = Room.seeded<Counter, CounterOp, CounterOp>("/sync/a", Counter { n: 0i64 })
+        assert r.restore_bytes(payload, mut c, opts()) == .Err(.Corrupt)
+    }
+    // Valid: op 1 accepted (still pending), op 2 rejected (hole), pushed_through = 2, restored_max = 1.
+    let ok_rej_tail = craft_snap("user:1", "/sync/a", (1u64, 2u64), 0u64, 2u64, 3u64, 1u64, [1u64])
+    let r_ok = Room.seeded<Counter, CounterOp, CounterOp>("/sync/a", Counter { n: 0i64 })
+    assert r_ok.restore_bytes(ok_rej_tail, mut c, opts()) == .Ok(.Applied)
+}

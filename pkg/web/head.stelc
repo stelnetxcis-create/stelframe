@@ -1,0 +1,622 @@
+/// Typed `<head>` metadata (`Icons`, `Social`, `SocialCard`, `PaintHold`), validation,
+/// and deterministic 14-tier Capo.js / Unhead v2 `<head>` emission.
+namespace web
+
+/// Capo.js / Unhead v2 priority weights (lower emits earlier inside `<head>`).
+///
+/// `preload_fonts` and `preload` sit at tier `70`, immediately after tier `60`
+/// stylesheets, so render-blocking CSS is discovered first and critical fonts
+/// follow right after without delaying stylesheet fetches.
+pub const HEAD_WEIGHT_CSP: i32 = -30
+pub const HEAD_WEIGHT_CHARSET: i32 = -20
+pub const HEAD_WEIGHT_VIEWPORT: i32 = -15
+pub const HEAD_WEIGHT_BASE: i32 = -10
+pub const HEAD_WEIGHT_TITLE: i32 = 10
+pub const HEAD_WEIGHT_PRECONNECT: i32 = 20
+pub const HEAD_WEIGHT_ASYNC_SCRIPT: i32 = 30
+pub const HEAD_WEIGHT_IMPORT_STYLE: i32 = 40
+pub const HEAD_WEIGHT_SYNC_SCRIPT: i32 = 50
+pub const HEAD_WEIGHT_STYLESHEET: i32 = 60
+pub const HEAD_WEIGHT_PRELOAD: i32 = 70
+pub const HEAD_WEIGHT_DEFER_SCRIPT: i32 = 80
+pub const HEAD_WEIGHT_PREFETCH: i32 = 90
+pub const HEAD_WEIGHT_REST: i32 = 100
+
+/// Card layout for Open Graph and Twitter/X social previews.
+@derive(Copy, Eq, Show, Default)
+pub enum SocialCard {
+    /// Omit `twitter:card`.
+    @std.Default(default)
+    None
+    /// Compact `summary` card.
+    Summary
+    /// Large preview `summary_large_image` card.
+    LargeImage
+}
+
+/// Typed favicon and touch-icon URLs for `Head`.
+@derive(Eq, Show, Default)
+pub struct Icons {
+    /// Legacy `.ico` favicon (`rel="icon" sizes="32x32"`).
+    pub ico: str = ""
+    /// 32x32 PNG favicon (`rel="icon" type="image/png" sizes="32x32"`).
+    pub png32: str = ""
+    /// Scalable SVG favicon (`rel="icon" type="image/svg+xml"`).
+    pub svg: str = ""
+    /// Apple touch icon (`rel="apple-touch-icon"`).
+    pub apple: str = ""
+}
+
+/// Open Graph and Twitter/X metadata for `Head`.
+/// Reuses `Head.title`, `Head.description`, and `Head.canonical` so callers specify them once.
+@derive(Eq, Show, Default)
+pub struct Social {
+    pub card: SocialCard = .None
+    /// Publisher handle for `twitter:site` (for example `"@stelnetxcis-create"`).
+    pub site: str = ""
+    /// Human-readable site name for `og:site_name` (for example `"stelframe"`).
+    pub site_name: str = ""
+    /// Author handle for `twitter:creator`.
+    pub creator: str = ""
+    /// Preview image URL for `og:image` and `twitter:image`.
+    pub image: str = ""
+    pub image_width: u32 = 0u32
+    pub image_height: u32 = 0u32
+    pub image_alt: str = ""
+    /// Open Graph object type (`og:type`); defaults to `"website"` when `Social` is active.
+    pub og_type: str = ""
+}
+
+/// Optional synchronous pre-paint `<script>` (tier `50`) that adds `class` to `<html>`
+/// before first paint and removes it after `timeout_ms`.
+/// Skips automatically when the user prefers reduced motion.
+@derive(Eq, Show)
+pub struct PaintHold {
+    /// Single CSS class token added to `document.documentElement`.
+    pub class: str
+    /// Optional `sessionStorage` key; when non-empty, holds once per browser session.
+    pub once_key: str = ""
+    /// When `true` and `once_key` is set, also holds on full page reloads.
+    pub on_reload: bool = false
+    /// Self-release timeout in milliseconds (`0` disables the hold).
+    pub timeout_ms: u32 = 1500u32
+}
+
+priv fn has_ascii_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+/// Returns `true` for non-empty `http:`, `https:`, or relative URLs free of ASCII control bytes.
+priv fn is_safe_head_url(raw: str) -> bool {
+    if raw.is_empty() || has_ascii_control(raw) { return false }
+    let s = raw.trim()
+    if s.is_empty() || !is_safe_url(s) { return false }
+    if starts_with_ci(s, "mailto:") || starts_with_ci(s, "tel:") { return false }
+    true
+}
+
+priv fn is_safe_tag_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let b0 = name.byte(0u64)
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z')) { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_valid_class_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+/// Escapes `&`, `<`, `>`, `"`, `'` and strips/folds ASCII control bytes for `<head>` text and attributes.
+priv fn push_head_escaped(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    let start: u64 = 0u64
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            if i > start { out.push_str(s[start..i]) }
+            if b == '\t' || b == '\n' || b == '\r' {
+                out.push_byte(' ')
+            }
+            start = i + 1u64
+        } else if b <= '>' {
+            let esc = if b == '&' { "&amp;" }
+                else if b == '<' { "&lt;" }
+                else if b == '>' { "&gt;" }
+                else if b == '"' { "&quot;" }
+                else if b == '\'' { "&#39;" }
+                else { "" }
+            if !esc.is_empty() {
+                if i > start { out.push_str(s[start..i]) }
+                out.push_str(esc)
+                start = i + 1u64
+            }
+        }
+    }
+    if start == 0u64 {
+        out.push_str(s)
+    } else if start < n {
+        out.push_str(s[start..n])
+    }
+}
+
+priv fn push_hex2(mut out: std.bytes.Bytes, b: u8) {
+    let hi = b >> 4u8
+    let lo = b & 15u8
+    out.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+    out.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+}
+
+/// Writes `s` as a double-quoted JavaScript string literal safe to embed inside an inline `<script>`.
+/// Escapes quotes, backslashes, `<`, `>`, `&`, `/`, ASCII control bytes, and U+2028/U+2029 so
+/// neither `</script>` nor `<!--` nor line terminators can break out.
+priv fn push_js_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("\\\""); i += 1u64; continue }
+        if b == '\\' { out.push_str("\\\\"); i += 1u64; continue }
+        if b == '<' { out.push_str("\\u003c"); i += 1u64; continue }
+        if b == '>' { out.push_str("\\u003e"); i += 1u64; continue }
+        if b == '&' { out.push_str("\\u0026"); i += 1u64; continue }
+        if b == '\'' { out.push_str("\\u0027"); i += 1u64; continue }
+        if b == '/' { out.push_str("\\/"); i += 1u64; continue }
+        if b == '\n' { out.push_str("\\n"); i += 1u64; continue }
+        if b == '\r' { out.push_str("\\r"); i += 1u64; continue }
+        if b == '\t' { out.push_str("\\t"); i += 1u64; continue }
+        if b < 32u8 || b == 127u8 {
+            out.push_str("\\u00")
+            push_hex2(mut out, b)
+            i += 1u64
+            continue
+        }
+        // UTF-8 U+2028 (E2 80 A8) and U+2029 (E2 80 A9)
+        if b == 0xe2u8 && i + 2u64 < n && s.byte(i + 1u64) == 0x80u8 {
+            let b2 = s.byte(i + 2u64)
+            if b2 == 0xa8u8 { out.push_str("\\u2028"); i += 3u64; continue }
+            if b2 == 0xa9u8 { out.push_str("\\u2029"); i += 3u64; continue }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if to_lower_ascii(s.byte(off + i)) != to_lower_ascii(suffix.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn font_mime_type(href: str) -> str {
+    let q = href.find("?") ?? href.len()
+    let h = href.find("#") ?? href.len()
+    let end = if q < h { q } else { h }
+    let path = href[0u64..end]
+    if ends_with_ci(path, ".woff2") { return "font/woff2" }
+    if ends_with_ci(path, ".woff") { return "font/woff" }
+    if ends_with_ci(path, ".ttf") { return "font/ttf" }
+    if ends_with_ci(path, ".otf") { return "font/otf" }
+    "font/woff2"
+}
+
+priv fn tag_attr_ci(t: Head.Tag, name: str) -> Option<str> {
+    for i in 0..t.attrs.len() {
+        let (k, v) = t.attrs[i]
+        if eq_ci(k, name) { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn tag_has_attr_ci(t: Head.Tag, name: str) -> bool {
+    for i in 0..t.attrs.len() {
+        if eq_ci(t.attrs[i].0, name) { return true }
+    }
+    false
+}
+
+priv fn rel_has_token(rel: str, token: str) -> bool {
+    let n = rel.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && rel.byte(i) <= 32u8 { i += 1u64 }
+        let start = i
+        while i < n && rel.byte(i) > 32u8 { i += 1u64 }
+        if i > start && eq_ci(rel[start..i], token) { return true }
+    }
+    false
+}
+
+priv fn is_js_script_type(ty: str) -> bool {
+    let t = ty.trim()
+    t.is_empty()
+        || eq_ci(t, "text/javascript")
+        || eq_ci(t, "application/javascript")
+        || eq_ci(t, "module")
+}
+
+/// Returns the Capo.js / Unhead v2 priority weight for an extra `Head.Tag`.
+pub fn Head.Tag.weight(t: Head.Tag) -> i32 {
+    if eq_ci(t.kind, "meta") {
+        if tag_attr_ci(t, "http-equiv") is .Some(he) {
+            if eq_ci(he.trim(), "content-security-policy") { return HEAD_WEIGHT_CSP }
+        }
+        if tag_has_attr_ci(t, "charset") { return HEAD_WEIGHT_CHARSET }
+        if tag_attr_ci(t, "name") is .Some(nm) {
+            if eq_ci(nm.trim(), "viewport") { return HEAD_WEIGHT_VIEWPORT }
+        }
+        return HEAD_WEIGHT_REST
+    }
+    if eq_ci(t.kind, "base") { return HEAD_WEIGHT_BASE }
+    if eq_ci(t.kind, "title") { return HEAD_WEIGHT_TITLE }
+    if eq_ci(t.kind, "style") {
+        if t.body.contains("@import") { return HEAD_WEIGHT_IMPORT_STYLE }
+        return HEAD_WEIGHT_STYLESHEET
+    }
+    if eq_ci(t.kind, "link") {
+        let rel = tag_attr_ci(t, "rel") ?? ""
+        if rel_has_token(rel, "preconnect") { return HEAD_WEIGHT_PRECONNECT }
+        if rel_has_token(rel, "stylesheet") { return HEAD_WEIGHT_STYLESHEET }
+        if rel_has_token(rel, "preload") || rel_has_token(rel, "modulepreload") {
+            return HEAD_WEIGHT_PRELOAD
+        }
+        if rel_has_token(rel, "prefetch")
+            || rel_has_token(rel, "dns-prefetch")
+            || rel_has_token(rel, "prerender")
+        {
+            return HEAD_WEIGHT_PREFETCH
+        }
+        return HEAD_WEIGHT_REST
+    }
+    if eq_ci(t.kind, "script") {
+        let ty = tag_attr_ci(t, "type") ?? ""
+        let trimmed = ty.trim()
+        if eq_ci(trimmed, "importmap") { return HEAD_WEIGHT_SYNC_SCRIPT }
+        if !is_js_script_type(trimmed) { return HEAD_WEIGHT_REST }
+        let has_src = tag_has_attr_ci(t, "src")
+        if has_src && tag_has_attr_ci(t, "async") { return HEAD_WEIGHT_ASYNC_SCRIPT }
+        if eq_ci(trimmed, "module") || (has_src && tag_has_attr_ci(t, "defer")) {
+            return HEAD_WEIGHT_DEFER_SCRIPT
+        }
+        return HEAD_WEIGHT_SYNC_SCRIPT
+    }
+    HEAD_WEIGHT_REST
+}
+
+priv fn social_is_active(s: Social) -> bool {
+    !(s.card is .None)
+        || !s.site.is_empty()
+        || !s.site_name.is_empty()
+        || !s.creator.is_empty()
+        || !s.image.is_empty()
+        || !s.og_type.is_empty()
+}
+
+/// Checks `head` for non-fatal metadata issues (such as a `.LargeImage` card without an image
+/// or unsafe URLs that will be omitted during rendering).
+pub fn Head.validate(h: Head) -> Vec<str> {
+    let out: Vec<str> = []
+    if h.social.card is .LargeImage && h.social.image.trim().is_empty() {
+        out.push("Head.social.card is LargeImage but social.image is empty")
+    }
+    if !h.social.image.is_empty() && !is_safe_head_url(h.social.image) {
+        out.push("Head.social.image omitted (unsafe URL)")
+    }
+    if !h.canonical.is_empty() && !is_safe_head_url(h.canonical) {
+        out.push("Head.canonical omitted (unsafe URL)")
+    }
+    if !h.icon.is_empty() && !is_safe_head_url(h.icon) {
+        out.push("Head.icon omitted (unsafe URL)")
+    }
+    if !h.manifest.is_empty() && !is_safe_head_url(h.manifest) {
+        out.push("Head.manifest omitted (unsafe URL)")
+    }
+    for i in 0..h.styles.len() {
+        if !h.styles[i].is_empty() && !is_safe_head_url(h.styles[i]) {
+            out.push("Head.styles entry omitted (unsafe URL)")
+        }
+    }
+    for i in 0..h.preload_fonts.len() {
+        if !h.preload_fonts[i].is_empty() && !is_safe_head_url(h.preload_fonts[i]) {
+            out.push("Head.preload_fonts entry omitted (unsafe URL)")
+        }
+    }
+    if h.hold is .Some(hold) {
+        if !is_valid_class_token(hold.class) {
+            out.push("Head.hold omitted (class must be a single non-empty token without whitespace)")
+        }
+    }
+    out
+}
+
+priv fn push_meta_name(mut out: std.bytes.Bytes, name: str, content: str) {
+    out.push_str("<meta name=\"")
+    out.push_str(name)
+    out.push_str("\" content=\"")
+    push_head_escaped(mut out, content)
+    out.push_str("\">")
+}
+
+priv fn push_meta_prop(mut out: std.bytes.Bytes, prop: str, content: str) {
+    out.push_str("<meta property=\"")
+    out.push_str(prop)
+    out.push_str("\" content=\"")
+    push_head_escaped(mut out, content)
+    out.push_str("\">")
+}
+
+priv fn push_meta_prop_u32(mut out: std.bytes.Bytes, prop: str, val: u32) {
+    out.push_str("<meta property=\"")
+    out.push_str(prop)
+    out.push_str("\" content=\"")
+    out.push_u64(val.to_u64())
+    out.push_str("\">")
+}
+
+priv fn push_paint_hold(mut out: std.bytes.Bytes, hold: PaintHold) {
+    if hold.timeout_ms == 0u32 || !is_valid_class_token(hold.class) { return }
+    out.push_str("<script>(function(){try{if(matchMedia(\"(prefers-reduced-motion: reduce)\").matches)return;")
+    if !hold.once_key.is_empty() {
+        out.push_str("var k=")
+        push_js_string(mut out, hold.once_key)
+        out.push_byte(';')
+        if hold.on_reload {
+            out.push_str("var n=performance.getEntriesByType(\"navigation\")[0],r=n&&n.type===\"reload\";if(!r&&sessionStorage.getItem(k))return;")
+        } else {
+            out.push_str("if(sessionStorage.getItem(k))return;")
+        }
+        out.push_str("sessionStorage.setItem(k,\"1\")")
+    }
+    out.push_str("}catch(e){}var d=document.documentElement,c=")
+    push_js_string(mut out, hold.class)
+    out.push_str(";d.classList.add(c);setTimeout(function(){d.classList.remove(c)},")
+    out.push_u64(hold.timeout_ms.to_u64())
+    out.push_str(")})()</script>")
+}
+
+priv fn push_icons(mut out: std.bytes.Bytes, icon: str, icons: Icons) {
+    if is_safe_head_url(icon) {
+        out.push_str("<link rel=\"icon\" href=\"")
+        push_head_escaped(mut out, icon.trim())
+        out.push_str("\">")
+    }
+    if is_safe_head_url(icons.ico) {
+        out.push_str("<link rel=\"icon\" href=\"")
+        push_head_escaped(mut out, icons.ico.trim())
+        out.push_str("\" sizes=\"32x32\">")
+    }
+    if is_safe_head_url(icons.svg) {
+        out.push_str("<link rel=\"icon\" type=\"image/svg+xml\" href=\"")
+        push_head_escaped(mut out, icons.svg.trim())
+        out.push_str("\">")
+    }
+    if is_safe_head_url(icons.png32) {
+        out.push_str("<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"")
+        push_head_escaped(mut out, icons.png32.trim())
+        out.push_str("\">")
+    }
+    if is_safe_head_url(icons.apple) {
+        out.push_str("<link rel=\"apple-touch-icon\" href=\"")
+        push_head_escaped(mut out, icons.apple.trim())
+        out.push_str("\">")
+    }
+}
+
+priv fn push_social(mut out: std.bytes.Bytes, head: Head) {
+    let s = head.social
+    if !social_is_active(s) { return }
+    let og_type = if s.og_type.is_empty() { "website" } else { s.og_type }
+    push_meta_prop(mut out, "og:type", og_type)
+    if !s.site_name.is_empty() { push_meta_prop(mut out, "og:site_name", s.site_name) }
+    if !head.title.is_empty() { push_meta_prop(mut out, "og:title", head.title) }
+    if !head.description.is_empty() { push_meta_prop(mut out, "og:description", head.description) }
+    if is_safe_head_url(head.canonical) {
+        push_meta_prop(mut out, "og:url", head.canonical.trim())
+    }
+    let has_img = is_safe_head_url(s.image)
+    if has_img {
+        push_meta_prop(mut out, "og:image", s.image.trim())
+        if s.image_width > 0u32 { push_meta_prop_u32(mut out, "og:image:width", s.image_width) }
+        if s.image_height > 0u32 { push_meta_prop_u32(mut out, "og:image:height", s.image_height) }
+        if !s.image_alt.is_empty() { push_meta_prop(mut out, "og:image:alt", s.image_alt) }
+    }
+    match s.card {
+        .None => (),
+        .Summary => push_meta_name(mut out, "twitter:card", "summary"),
+        .LargeImage => push_meta_name(mut out, "twitter:card", "summary_large_image"),
+    }
+    if !s.site.is_empty() { push_meta_name(mut out, "twitter:site", s.site) }
+    if !s.creator.is_empty() { push_meta_name(mut out, "twitter:creator", s.creator) }
+    if !head.title.is_empty() { push_meta_name(mut out, "twitter:title", head.title) }
+    if !head.description.is_empty() { push_meta_name(mut out, "twitter:description", head.description) }
+    if has_img {
+        push_meta_name(mut out, "twitter:image", s.image.trim())
+        if !s.image_alt.is_empty() { push_meta_name(mut out, "twitter:image:alt", s.image_alt) }
+    }
+}
+
+priv fn push_head_tag(mut out: std.bytes.Bytes, t: Head.Tag) {
+    if !is_safe_tag_name(t.kind) { return }
+    out.push_byte('<')
+    out.push_str(t.kind)
+    for j in 0..t.attrs.len() {
+        let (k, val) = t.attrs[j]
+        if is_safe_attr_name(k) && (!is_url_attr(k) || (is_safe_url(val) && !has_ascii_control(val))) {
+            out.push_byte(' ')
+            out.push_str(k)
+            if !val.is_empty() || !(eq_ci(k, "async") || eq_ci(k, "defer") || eq_ci(k, "crossorigin") || eq_ci(k, "nomodule")) {
+                out.push_str("=\"")
+                push_head_escaped(mut out, val)
+                out.push_byte('"')
+            }
+        }
+    }
+    out.push_byte('>')
+    if !is_void_tag(t.kind) {
+        out.push_str(t.body)
+        out.push_str("</")
+        out.push_str(t.kind)
+        out.push_byte('>')
+    }
+}
+
+priv fn emit_more_tier(more: [Head.Tag], weights: [i32], tier: i32, mut out: std.bytes.Bytes) {
+    for i in 0..more.len() {
+        if weights[i] == tier {
+            push_head_tag(mut out, more[i])
+        }
+    }
+}
+
+/// Writes `<!doctype html><html ...><head>...</head><body>` in deterministic 14-tier Capo.js order.
+priv fn write_page_head(head: Head, mut out: std.bytes.Bytes) {
+    out.push_str("<!doctype html><html lang=\"")
+    if head.lang.is_empty() { out.push_str("en") } else { push_head_escaped(mut out, head.lang) }
+    out.push_byte('"')
+    match head.dir {
+        .Rtl => out.push_str(" dir=\"rtl\""),
+        .Auto => out.push_str(" dir=\"auto\""),
+        _ => (),
+    }
+    out.push_str("><head>")
+
+    let weights = Vec.with_capacity<i32>(head.more.len())
+    for i in 0..head.more.len() {
+        weights.push(head.more[i].weight())
+    }
+
+    // -30: Content-Security-Policy
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_CSP, mut out)
+
+    // -20: charset
+    out.push_str("<meta charset=\"utf-8\">")
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_CHARSET, mut out)
+
+    // -15: viewport
+    out.push_str("<meta name=\"viewport\" content=\"")
+    if head.viewport.is_empty() {
+        out.push_str("width=device-width, initial-scale=1")
+    } else {
+        push_head_escaped(mut out, head.viewport)
+    }
+    out.push_str("\">")
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_VIEWPORT, mut out)
+
+    // -10: base
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_BASE, mut out)
+
+    // 10: title
+    if !head.title.is_empty() {
+        out.push_str("<title>")
+        push_head_escaped(mut out, head.title)
+        out.push_str("</title>")
+    }
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_TITLE, mut out)
+
+    // 20: preconnect
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_PRECONNECT, mut out)
+
+    // 30: async script
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_ASYNC_SCRIPT, mut out)
+
+    // 40: <style> containing @import
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_IMPORT_STYLE, mut out)
+
+    // 50: sync script (including pre-paint hold and importmap)
+    if head.hold is .Some(hold) {
+        push_paint_hold(mut out, hold)
+    }
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_SYNC_SCRIPT, mut out)
+
+    // 60: stylesheets
+    for i in 0..head.styles.len() {
+        let href = head.styles[i]
+        if is_safe_head_url(href) {
+            out.push_str("<link rel=\"stylesheet\" href=\"")
+            push_head_escaped(mut out, href.trim())
+            out.push_str("\">")
+        }
+    }
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_STYLESHEET, mut out)
+
+    // 70: preload (fonts, fetch, modulepreload)
+    for i in 0..head.preload_fonts.len() {
+        let href = head.preload_fonts[i]
+        if is_safe_head_url(href) {
+            let trimmed = href.trim()
+            out.push_str("<link rel=\"preload\" as=\"font\" type=\"")
+            out.push_str(font_mime_type(trimmed))
+            out.push_str("\" href=\"")
+            push_head_escaped(mut out, trimmed)
+            out.push_str("\" crossorigin>")
+        }
+    }
+    if is_safe_head_url(head.preload) {
+        out.push_str("<link rel=\"preload\" href=\"")
+        push_head_escaped(mut out, head.preload.trim())
+        out.push_str("\" as=\"fetch\" crossorigin>")
+    }
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_PRELOAD, mut out)
+
+    // 80: defer / module scripts
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_DEFER_SCRIPT, mut out)
+
+    // 90: prefetch / dns-prefetch / prerender
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_PREFETCH, mut out)
+
+    // 100: rest (meta, canonical, icons, social, JSON-LD, manifest, alternate, ...)
+    if !head.description.is_empty() {
+        push_meta_name(mut out, "description", head.description)
+    }
+    if !head.color_scheme.is_empty() {
+        push_meta_name(mut out, "color-scheme", head.color_scheme)
+    }
+    if !head.theme_color.is_empty() {
+        push_meta_name(mut out, "theme-color", head.theme_color)
+    }
+    if head.noindex {
+        out.push_str("<meta name=\"robots\" content=\"noindex\">")
+    }
+    if is_safe_head_url(head.canonical) {
+        out.push_str("<link rel=\"canonical\" href=\"")
+        push_head_escaped(mut out, head.canonical.trim())
+        out.push_str("\">")
+    }
+    push_icons(mut out, head.icon, head.icons)
+    if is_safe_head_url(head.manifest) {
+        out.push_str("<link rel=\"manifest\" href=\"")
+        push_head_escaped(mut out, head.manifest.trim())
+        out.push_str("\">")
+    }
+    push_social(mut out, head)
+    emit_more_tier(head.more, weights, HEAD_WEIGHT_REST, mut out)
+
+    if head.body_style.is_empty() {
+        out.push_str("</head><body>")
+    } else {
+        out.push_str("</head><body style=\"")
+        push_head_escaped(mut out, head.body_style)
+        out.push_str("\">")
+    }
+}

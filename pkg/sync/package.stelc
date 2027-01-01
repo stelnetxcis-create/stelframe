@@ -1,0 +1,12 @@
+/// `sync`: pure, transport-neutral, `caps: []` push/pull/poke sync core (Replicache-style).
+///
+/// Zero `unsafe`, zero `dyn`, zero closures in state (`std.Storable`), and no transport or UI
+/// dependency, so both freestanding `wasm32` web apps and native desktop/mobile apps share it.
+Package {
+    name: "sync"
+    caps: []
+    test_caps: [.Stdio]
+    test_deps: [
+        Dep { name: "verify", source: .Stelc }
+    ]
+}

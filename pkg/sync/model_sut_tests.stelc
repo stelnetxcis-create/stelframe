@@ -1,0 +1,438 @@
+/// Conformance `verify.Sut` wrapping the real `Room`, `Overlay`, and `ServerCore`.
+namespace sync
+
+// ============================================================================
+// 3. Conformance SUT: REAL `Room` + `Overlay` + `ServerCore`
+// ============================================================================
+
+priv fn cid_for_gen(gen: u8) -> ClientId {
+    ClientId.new(100u64, gen.to_u64() + 1u64)
+}
+
+priv struct SutSlot {
+    priv room: Room<u8, MOp>,
+    priv gen: u8,
+    priv epoch: u8,
+    priv next_op: u8,
+    priv bad_mask: u8,
+    priv push_req: Option<(AttemptId, PushRequest<MOp>)>,
+    priv push_resp: Option<(AttemptId, PushRequest<MOp>, PushResponse)>,
+    priv pull_req: Option<(AttemptId, PullRequest)>,
+    priv pull_resp: Option<(AttemptId, PullResponse<u8, MOp>, u8, bool)>,
+    priv saw_schema_err: bool,
+    priv rej_reported: u8,
+    priv rej_dup: bool,
+}
+
+priv fn SutSlot.new(slot: u8) -> SutSlot {
+    SutSlot {
+        room: Room.new(cid_for_gen(slot), 0u8),
+        gen: slot,
+        epoch: 0u8,
+        next_op: 1u8,
+        bad_mask: 0u8,
+        push_req: .None,
+        push_resp: .None,
+        pull_req: .None,
+        pull_resp: .None,
+        saw_schema_err: false,
+        rej_reported: 0u8,
+        rej_dup: false,
+    }
+}
+
+priv fn absorb_step(mut sl: SutSlot, move st: Step<MOp>) {
+    let Step { effects, outcomes } = move st
+    for ef in move effects {
+        match ef {
+            .Push { attempt, request } => {
+                sl.push_req = .Some((attempt, move request))
+                sl.push_resp = .None
+            },
+            .Pull { attempt, request } => {
+                sl.pull_req = .Some((attempt, request))
+                sl.pull_resp = .None
+            },
+            _ => {},
+        }
+    }
+    for oc in move outcomes {
+        if oc is .Rejected { id, .. } {
+            let b: u8 = bit_u8(id.raw.to_u8())
+            if (sl.rej_reported & b) != 0u8 {
+                sl.rej_dup = true
+            }
+            sl.rej_reported = sl.rej_reported | b
+        }
+    }
+}
+
+priv fn rej_mask_of(resp: PushResponse) -> u8 {
+    let m: u8 = 0u8
+    for i in 0u64..resp.rejected.len() {
+        m = m | bit_u8(resp.rejected[i].id.to_u8())
+    }
+    m
+}
+
+priv fn observe_slot(sl: SutSlot) -> MClient {
+    let pmask: u8 = 0u8
+    let pv: [Pending<MOp>] = sl.room.overlay.pending_view()
+    for i in 0u64..pv.len() {
+        pmask = pmask | bit_u8(pv[i].id.raw.to_u8())
+    }
+    let (pstage, plo, phi, prth, prrej): (u8, u8, u8, u8, u8) = match sl.push_resp {
+        .Some((_a, req, resp)) => {
+            let lo: u8 = req.ops[0].id.to_u8()
+            let hi: u8 = req.ops[req.ops.len() - 1u64].id.to_u8()
+            (2u8, lo, hi, resp.through.to_u8(), rej_mask_of(resp))
+        },
+        .None => match sl.push_req {
+            .Some((_a, req)) => {
+                let lo: u8 = req.ops[0].id.to_u8()
+                let hi: u8 = req.ops[req.ops.len() - 1u64].id.to_u8()
+                (1u8, lo, hi, 0u8, 0u8)
+            },
+            .None => (0u8, 0u8, 0u8, 0u8, 0u8),
+        },
+    }
+    let (qstage, qsince, qrseq, qrth, qrval, qrsnap): (u8, u8, u8, u8, u8, bool) = match sl.pull_resp {
+        .Some((_a, resp, val, is_snap)) => {
+            let since: u8 = match sl.pull_req {
+                .Some((_pa, pr)) => pr.since.to_u8(),
+                .None => 0u8,
+            }
+            (2u8, since, resp.seq.to_u8(), resp.through.to_u8(), val, is_snap)
+        },
+        .None => match sl.pull_req {
+            .Some((_a, pr)) => (1u8, pr.since.to_u8(), 0u8, 0u8, 0u8, false),
+            .None => (0u8, 0u8, 0u8, 0u8, 0u8, false),
+        },
+    }
+    let st: Status = sl.room.status()
+    MClient {
+        gen: sl.gen,
+        epoch: sl.epoch,
+        base_val: sl.room.base().to_owned(),
+        base_seq: sl.room.base_seq().to_u8(),
+        pulled_through: sl.room.pulled_through().to_u8(),
+        pushed_through: sl.room.pushed_through().to_u8(),
+        next_op: sl.next_op,
+        pending_mask: pmask,
+        bad_mask: sl.bad_mask,
+        view_val: sl.room.get().to_owned(),
+        push_stage: pstage,
+        push_req_lo: plo,
+        push_req_hi: phi,
+        push_resp_through: prth,
+        push_resp_rej: prrej,
+        pull_stage: qstage,
+        pull_req_since: qsince,
+        pull_resp_seq: qrseq,
+        pull_resp_through: qrth,
+        pull_resp_val: qrval,
+        pull_resp_snap: qrsnap,
+        pull_dirty: sl.room.is_pull_dirty(),
+        wanted_seq: sl.room.wanted_seq().to_u8(),
+        push_backoff: sl.room.is_push_backoff(),
+        pull_backoff: sl.room.is_pull_backoff(),
+        auth_paused: st is .AuthPaused { .. },
+        schema_paused: st is .SchemaMismatch { .. },
+        saw_schema_err: sl.saw_schema_err,
+        rej_reported: sl.rej_reported,
+        rej_dup: sl.rej_dup,
+    }
+}
+
+priv struct RealSyncSut {
+    priv max_faults: u8,
+    priv srv: ServerCore<u8, MOp>,
+    priv srv_hist: [u8; 7],
+    priv srv_rej: [u8; 4],
+    priv srv_applied: u16,
+    priv s0: SutSlot,
+    priv s1: SutSlot,
+    priv faults_left: u8,
+    priv poke_pending: [u8; 2],
+}
+
+priv fn real_sync_sut_new(max_faults: u8) -> RealSyncSut {
+    RealSyncSut {
+        max_faults,
+        srv: ServerCore.new(0u8, ServerConfig { schema: 1u32, max_tail: 64u64 }),
+        srv_hist: [0u8; 7],
+        srv_rej: [0u8; 4],
+        srv_applied: 0u16,
+        s0: SutSlot.new(0u8),
+        s1: SutSlot.new(1u8),
+        faults_left: max_faults,
+        poke_pending: [0u8; 2],
+    }
+}
+
+priv fn sut_apply_slot(
+    mut srv: ServerCore<u8, MOp>,
+    mut srv_hist: [u8; 7],
+    mut srv_rej: [u8; 4],
+    mut srv_applied: u16,
+    mut faults_left: u8,
+    mut poke_pending: [u8; 2],
+    slot: u8,
+    mut sl: SutSlot,
+    a: MAct,
+) fails { verify.Refused } {
+    let user: UserId = UserId.new(1u64)
+    match a {
+        .SubmitGood { .. } => {
+            let id: u8 = sl.next_op
+            sl.next_op += 1u8
+            let (_oid, st) = sl.room.submit(.Set { val: val_of(slot, sl.epoch, id) })
+            absorb_step(mut sl, move st)
+        },
+        .SubmitBad { .. } => {
+            let id: u8 = sl.next_op
+            sl.next_op += 1u8
+            sl.bad_mask = sl.bad_mask | bit_u8(id)
+            let (_oid, st) = sl.room.submit(.Bad)
+            absorb_step(mut sl, move st)
+        },
+        .PushArrive { .. } => {
+            let .Some((att, req)) = std.mem.replace(mut sl.push_req, .None) else {
+                fail verify.Refused {}
+            }
+            let prev_seq: u64 = srv.seq()
+            let out: PushOutcome = try { srv.push(MPolicy {}, user, req)? } catch {
+                ServerError.SchemaMismatch { .. } => fail verify.Refused {},
+                ServerError.Gap { .. } => fail verify.Refused {},
+            }
+            // Record history for any newly committed events from the server's tail.
+            for i in 0u64..srv.tail.len() {
+                let sq: u64 = srv.tail[i].seq
+                if sq > prev_seq {
+                    if srv.tail[i].event is .Set { val } {
+                        srv_hist[sq] = val
+                        srv_applied = srv_applied | (1u16 << val.to_u16())
+                    }
+                }
+            }
+            let g: u64 = sl.gen.to_u64()
+            srv_rej[g] = srv_rej[g] | rej_mask_of(out.response)
+            if out.poke is .Some(pk) {
+                poke_pending[0] = pk.seq.to_u8()
+                poke_pending[1] = pk.seq.to_u8()
+            }
+            sl.push_resp = .Some((att, move req, out.response))
+        },
+        .DupPush { .. } => {
+            if faults_left == 0u8 { fail verify.Refused {} }
+            let .Some((att, req, _old)) = std.mem.replace(mut sl.push_resp, .None) else {
+                fail verify.Refused {}
+            }
+            faults_left -= 1u8
+            let out: PushOutcome = try { srv.push(MPolicy {}, user, req)? } catch {
+                ServerError.SchemaMismatch { .. } => fail verify.Refused {},
+                ServerError.Gap { .. } => fail verify.Refused {},
+            }
+            sl.push_resp = .Some((att, move req, out.response))
+        },
+        .PushDeliver { .. } => {
+            let .Some((att, _req, resp)) = std.mem.replace(mut sl.push_resp, .None) else {
+                fail verify.Refused {}
+            }
+            let st: Step<MOp> = sl.room.on_push_ok(att, resp)
+            absorb_step(mut sl, move st)
+        },
+        .PushFail429 { .. } => {
+            if faults_left == 0u8 { fail verify.Refused {} }
+            let att_opt: Option<AttemptId> = match std.mem.replace(mut sl.push_resp, .None) {
+                .Some((a0, _r, _p)) => .Some(a0),
+                .None => match std.mem.replace(mut sl.push_req, .None) {
+                    .Some((a0, _r)) => .Some(a0),
+                    .None => .None,
+                },
+            }
+            let .Some(att) = att_opt else { fail verify.Refused {} }
+            faults_left -= 1u8
+            let st: Step<MOp> = sl.room.on_push_err(att, .RateLimited)
+            absorb_step(mut sl, move st)
+        },
+        .PushFail401 { .. } => {
+            if faults_left == 0u8 { fail verify.Refused {} }
+            let .Some((att, _req)) = std.mem.replace(mut sl.push_req, .None) else {
+                fail verify.Refused {}
+            }
+            faults_left -= 1u8
+            let st: Step<MOp> = sl.room.on_push_err(att, .Unauthorized)
+            absorb_step(mut sl, move st)
+        },
+        .PushFailSchema { .. } => {
+            if faults_left == 0u8 { fail verify.Refused {} }
+            let .Some((att, _req)) = std.mem.replace(mut sl.push_req, .None) else {
+                fail verify.Refused {}
+            }
+            faults_left -= 1u8
+            sl.saw_schema_err = true
+            let st: Step<MOp> = sl.room.on_push_err(att, .SchemaMismatch { server_schema: 2u32 })
+            absorb_step(mut sl, move st)
+        },
+        .PushRetry { .. } => {
+            let st: Step<MOp> = sl.room.on_timer(.PushRetry)
+            absorb_step(mut sl, move st)
+        },
+        .PullArrive { .. } => {
+            let .Some((att, req)) = sl.pull_req else { fail verify.Refused {} }
+            if sl.pull_resp.is_some() { fail verify.Refused {} }
+            let resp: PullResponse<u8, MOp> = try { srv.pull(MPolicy {}, user, req)? } catch {
+                ServerError.SchemaMismatch { .. } => fail verify.Refused {},
+                ServerError.Gap { .. } => fail verify.Refused {},
+            }
+            let is_snap: bool = resp.body is .Snapshot { .. }
+            let sval: u8 = srv.state().to_owned()
+            sl.pull_resp = .Some((att, move resp, sval, is_snap))
+        },
+        .PullDeliver { .. } => {
+            let .Some((att, resp, _v, _sn)) = std.mem.replace(mut sl.pull_resp, .None) else {
+                fail verify.Refused {}
+            }
+            sl.pull_req = .None
+            let st: Step<MOp> = sl.room.on_pull_ok(att, move resp)
+            absorb_step(mut sl, move st)
+        },
+        .PullFail500 { .. } => {
+            if faults_left == 0u8 { fail verify.Refused {} }
+            let .Some((att, _req)) = std.mem.replace(mut sl.pull_req, .None) else {
+                fail verify.Refused {}
+            }
+            faults_left -= 1u8
+            let st: Step<MOp> = sl.room.on_pull_err(att, .ServerError { status: 500u16 })
+            absorb_step(mut sl, move st)
+        },
+        .PullRetry { .. } => {
+            let st: Step<MOp> = sl.room.on_timer(.PullRetry)
+            absorb_step(mut sl, move st)
+        },
+        .DeliverPoke { .. } => {
+            let pseq: u8 = poke_pending[slot.to_u64()]
+            let st: Step<MOp> = sl.room.on_poke(Poke { seq: pseq.to_u64() })
+            absorb_step(mut sl, move st)
+        },
+        .FallbackPoll { .. } => {
+            let st: Step<MOp> = sl.room.on_timer(.FallbackPoll)
+            absorb_step(mut sl, move st)
+        },
+        .Resume { .. } => {
+            let st: Step<MOp> = sl.room.resume()
+            absorb_step(mut sl, move st)
+        },
+        .HmrRestore { .. } => {
+            if faults_left == 0u8 { fail verify.Refused {} }
+            faults_left -= 1u8
+            sl.push_req = .None
+            sl.push_resp = .None
+            sl.pull_req = .None
+            sl.pull_resp = .None
+            let st: Step<MOp> = sl.room.restore([])
+            absorb_step(mut sl, move st)
+        },
+        .ResetClient { .. } => {
+            if faults_left == 0u8 || sl.epoch != 0u8 { fail verify.Refused {} }
+            faults_left -= 1u8
+            let new_gen: u8 = slot + 2u8
+            let st: Step<MOp> = try { sl.room.reset(cid_for_gen(new_gen), 0u8)? } catch {
+                SameClientId {} => fail verify.Refused {},
+            }
+            sl.gen = new_gen
+            sl.epoch = 1u8
+            sl.next_op = 1u8
+            sl.bad_mask = 0u8
+            sl.push_req = .None
+            sl.push_resp = .None
+            sl.pull_req = .None
+            sl.pull_resp = .None
+            sl.saw_schema_err = false
+            sl.rej_reported = 0u8
+            sl.rej_dup = false
+            absorb_step(mut sl, move st)
+        },
+        _ => fail verify.Refused {},
+    }
+}
+
+priv fn act_slot(a: MAct) -> Option<u8> {
+    match a {
+        .SubmitGood { c } => .Some(c),
+        .SubmitBad { c } => .Some(c),
+        .PushArrive { c } => .Some(c),
+        .PushDeliver { c } => .Some(c),
+        .PushFail429 { c } => .Some(c),
+        .PushFail401 { c } => .Some(c),
+        .PushFailSchema { c } => .Some(c),
+        .PushRetry { c } => .Some(c),
+        .PullArrive { c } => .Some(c),
+        .PullDeliver { c } => .Some(c),
+        .PullFail500 { c } => .Some(c),
+        .PullRetry { c } => .Some(c),
+        .DeliverPoke { c } => .Some(c),
+        .FallbackPoll { c } => .Some(c),
+        .Resume { c } => .Some(c),
+        .HmrRestore { c } => .Some(c),
+        .ResetClient { c } => .Some(c),
+        .DupPush { c } => .Some(c),
+        .TruncateTail => .None,
+        .IdleTick => .None,
+    }
+}
+
+impl verify.Sut<MState, MAct> for RealSyncSut {
+    fn reset(mut sut: Self) {
+        let mf: u8 = sut.max_faults
+        sut = real_sync_sut_new(mf)
+    }
+
+    fn apply(mut sut: Self, a: MAct) fails { verify.Refused } {
+        match a {
+            .IdleTick => {},
+            .TruncateTail => {
+                if sut.faults_left == 0u8 { fail verify.Refused {} }
+                sut.faults_left -= 1u8
+                sut.srv.truncate_tail(0u64)
+            },
+            _ => {
+                let .Some(slot) = act_slot(a) else { fail verify.Refused {} }
+                if slot == 0u8 {
+                    sut_apply_slot(
+                        mut sut.srv, mut sut.srv_hist, mut sut.srv_rej, mut sut.srv_applied,
+                        mut sut.faults_left, mut sut.poke_pending, 0u8, mut sut.s0, a,
+                    )?
+                } else {
+                    sut_apply_slot(
+                        mut sut.srv, mut sut.srv_hist, mut sut.srv_rej, mut sut.srv_applied,
+                        mut sut.faults_left, mut sut.poke_pending, 1u8, mut sut.s1, a,
+                    )?
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> MState {
+        let u: UserId = UserId.new(1u64)
+        MState {
+            srv_val: sut.srv.state().to_owned(),
+            srv_seq: sut.srv.seq().to_u8(),
+            srv_tail_from: sut.srv.tail_from().to_u8(),
+            srv_hist: sut.srv_hist,
+            srv_through: [
+                sut.srv.through_for(u, cid_for_gen(0u8)).to_u8(),
+                sut.srv.through_for(u, cid_for_gen(1u8)).to_u8(),
+                sut.srv.through_for(u, cid_for_gen(2u8)).to_u8(),
+                sut.srv.through_for(u, cid_for_gen(3u8)).to_u8(),
+            ],
+            srv_rej: sut.srv_rej,
+            srv_applied: sut.srv_applied,
+            c0: observe_slot(sut.s0),
+            c1: observe_slot(sut.s1),
+            faults_left: sut.faults_left,
+            poke_pending: sut.poke_pending,
+        }
+    }
+}

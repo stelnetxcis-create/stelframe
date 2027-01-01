@@ -1,0 +1,619 @@
+/// Regression and `std.Tape` property tests for v4.1b rendering and motion fixes:
+/// `diff_extras` stale prop removal, `push_f32_2`/`push_f32_3`, `View.animate`,
+/// reduced-motion `Prop x Lane` policy, and `apply_layout_measures` directional springs.
+namespace web
+
+// ── Minimal ASCII BWOP v4 reader helpers (for test-only inspection) ──────────
+
+priv fn t_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn t_var(b: [u8], mut p: u64) -> u32 {
+    let out: u32 = 0u32
+    let shift: u32 = 0u32
+    while p < b.len() {
+        let byte = b[p]
+        p += 1u64
+        out = out | ((byte & 127u8).to_u32() << shift)
+        if byte < 128u8 { break }
+        shift += 7u32
+    }
+    out
+}
+
+/// Reads an ASCII `sref` from `ops` (valid when `ops.strs` is pure ASCII, so UTF-16 off == byte off).
+priv fn t_sref_ascii(ops: OpBuffer, mut p: u64) -> str {
+    let body = ops.body.view_of()
+    let off = t_var(body, mut p).to_u64()
+    let len = t_var(body, mut p).to_u64()
+    if len == 0u64 { return "" }
+    let sv = ops.strs.view_of()
+    std.text.from_utf8_lossy(sv[off..(off + len)])
+}
+
+priv fn collect_styles_and_collapse(ops: OpBuffer) -> (Vec<(str, str)>, Vec<f32>) {
+    let styles: Vec<(str, str)> = []
+    let collapses: Vec<f32> = []
+    let body = ops.body.view_of()
+    let p: u64 = 0u64
+    while p < body.len() {
+        let op = body[p]
+        p += 1u64
+        if op == web.internal.OP_SET_STYLE {
+            p += 4u64
+            let name = t_sref_ascii(ops, mut p)
+            let val = t_sref_ascii(ops, mut p)
+            styles.push((move name, move val))
+        } else if op == web.internal.OP_SET_COLLAPSE {
+            p += 4u64
+            let bits = t_u32(body, p)
+            p += 4u64
+            collapses.push(std.f32.from_bits(bits))
+        } else {
+            assert false
+        }
+    }
+    (styles, collapses)
+}
+
+priv fn replay_prop_ops(ops: OpBuffer, mut str_dom: Map<str, str>, mut bool_dom: Map<str, bool>) {
+    let body = ops.body.view_of()
+    let p: u64 = 0u64
+    while p < body.len() {
+        let op = body[p]
+        p += 1u64
+        if op == web.internal.OP_CREATE_EL {
+            p += 4u64
+            let _ = t_sref_ascii(ops, mut p)
+            p += 8u64
+        } else if op == web.internal.OP_APPEND {
+            p += 8u64
+        } else if op == web.internal.OP_SET_PROP_STR {
+            p += 4u64
+            let name = t_sref_ascii(ops, mut p)
+            let val = t_sref_ascii(ops, mut p)
+            str_dom.insert(move name, move val)
+        } else if op == web.internal.OP_SET_PROP_BOOL {
+            p += 4u64
+            let name = t_sref_ascii(ops, mut p)
+            let val = body[p] == 1u8
+            p += 1u64
+            bool_dom.insert(move name, val)
+        } else {
+            assert false
+        }
+    }
+}
+
+priv fn mk_prop_tree(strs: [(str, str)], bools: [(str, bool)]) -> Tree {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.el("input") { v =>
+        for i in 0..strs.len() {
+            let (k, val) = strs[i]
+            ViewCore.set_str_prop(mut v.core, k, val)
+        }
+        for i in 0..bools.len() {
+            let (k, val) = bools[i]
+            ViewCore.set_bool_prop(mut v.core, k, val)
+        }
+    }
+    v.core.tree
+}
+
+// ── 1. diff_extras stale props ───────────────────────────────────────────────
+
+test "diff_extras resets removed str_props and bool_props (partial and full)" {
+    let rec = Reconciler.new()
+    let str_dom = Map.new<str, str>()
+    let bool_dom = Map.new<str, bool>()
+
+    // Initial mount with 2 str_props and 2 bool_props.
+    let o0 = OpBuffer.new()
+    Reconciler.commit(
+        mut rec,
+        mk_prop_tree([("value", "hello"), ("defaultValue", "init")], [("checked", true), ("disabled", true)]),
+        mut o0,
+    )
+    replay_prop_ops(o0, mut str_dom, mut bool_dom)
+    assert str_dom.lookup("value") == .Some("hello")
+    assert str_dom.lookup("defaultValue") == .Some("init")
+    assert bool_dom.lookup("checked") == .Some(true)
+    assert bool_dom.lookup("disabled") == .Some(true)
+
+    // Unchanged render emits 0 ops.
+    let o_same = OpBuffer.new()
+    Reconciler.commit(
+        mut rec,
+        mk_prop_tree([("value", "hello"), ("defaultValue", "init")], [("checked", true), ("disabled", true)]),
+        mut o_same,
+    )
+    assert o_same.count == 0u32
+
+    // Partial removal + update (new node still has an extra_idx).
+    let o1 = OpBuffer.new()
+    Reconciler.commit(
+        mut rec,
+        mk_prop_tree([("value", "world")], [("checked", true)]),
+        mut o1,
+    )
+    replay_prop_ops(o1, mut str_dom, mut bool_dom)
+    assert str_dom.lookup("value") == .Some("world")
+    assert str_dom.lookup("defaultValue") == .Some("")
+    assert bool_dom.lookup("checked") == .Some(true)
+    assert bool_dom.lookup("disabled") == .Some(false)
+
+    // Full removal (new node has extra_idx == NO_NODE).
+    let o2 = OpBuffer.new()
+    let no_s: [(str, str); 0] = []
+    let no_b: [(str, bool); 0] = []
+    Reconciler.commit(mut rec, mk_prop_tree(no_s, no_b), mut o2)
+    replay_prop_ops(o2, mut str_dom, mut bool_dom)
+    assert str_dom.lookup("value") == .Some("")
+    assert bool_dom.lookup("checked") == .Some(false)
+}
+
+test "tape: diff_extras randomized add/update/remove matches DOM model" (_seed: u64, mut t: std.Tape) {
+    let s_names: [str; 3] = ["value", "placeholder", "title"]
+    let b_names: [str; 3] = ["checked", "disabled", "readOnly"]
+    let s_vals: [str; 4] = ["", "a", "hello", "42"]
+
+    let rec = Reconciler.new()
+    let str_dom = Map.new<str, str>()
+    let bool_dom = Map.new<str, bool>()
+    let steps = 1u64 + t.pick(20u64)
+
+    for _step in 0..steps {
+        let strs: Vec<(str, str)> = []
+        let bools: Vec<(str, bool)> = []
+        let exp_s = Map.new<str, str>()
+        let exp_b = Map.new<str, bool>()
+        for i in 0..3u64 {
+            if t.bool() {
+                let v = s_vals[t.pick(4u64)]
+                strs.push((s_names[i].clone(), v.clone()))
+                exp_s.insert(s_names[i].clone(), v.clone())
+            }
+            if t.bool() {
+                let v = t.bool()
+                bools.push((b_names[i].clone(), v))
+                exp_b.insert(b_names[i].clone(), v)
+            }
+        }
+        let ops = OpBuffer.new()
+        Reconciler.commit(mut rec, mk_prop_tree(strs.view_of(), bools.view_of()), mut ops)
+        replay_prop_ops(ops, mut str_dom, mut bool_dom)
+        for i in 0..3u64 {
+            let want_s = exp_s.lookup(s_names[i]) ?? ""
+            let got_s = str_dom.lookup(s_names[i]) ?? ""
+            assert got_s == want_s
+            let want_b = exp_b.lookup(b_names[i]) ?? false
+            let got_b = bool_dom.lookup(b_names[i]) ?? false
+            assert got_b == want_b
+        }
+    }
+}
+
+// ── 2. push_f32_2 / push_f32_3 ───────────────────────────────────────────────
+
+priv fn f2(x: f32) -> str {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    push_f32_2(mut b, x)
+    b.to_str_ascii() ?? "BAD"
+}
+
+priv fn f3(x: f32) -> str {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    push_f32_3(mut b, x)
+    b.to_str_ascii() ?? "BAD"
+}
+
+priv fn ref_fmt_2(x: f32) -> str {
+    let neg = x < 0.0
+    let ax = if neg { 0.0 - x } else { x }
+    let scaled: u64 = (ax * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let sign = if neg && scaled > 0u64 { "-" } else { "" }
+    if frac == 0u64 { "${sign}${whole}" }
+    else if frac < 10u64 { "${sign}${whole}.0${frac}" }
+    else if frac % 10u64 == 0u64 { "${sign}${whole}.${frac / 10u64}" }
+    else { "${sign}${whole}.${frac}" }
+}
+
+priv fn ref_fmt_3(x: f32) -> str {
+    let neg = x < 0.0
+    let ax = if neg { 0.0 - x } else { x }
+    let scaled: u64 = (ax * 1000.0 + 0.5).to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    let sign = if neg && scaled > 0u64 { "-" } else { "" }
+    if frac == 0u64 { "${sign}${whole}" }
+    else if frac < 10u64 { "${sign}${whole}.00${frac}" }
+    else if frac < 100u64 { "${sign}${whole}.0${frac}" }
+    else { "${sign}${whole}.${frac}" }
+}
+
+test "push_f32_2 and push_f32_3 rounding, sign, negative-zero, and append parity" {
+    let neg_zero = 0.0 * -1.0
+    assert f2(0.0) == "0"
+    assert f2(neg_zero) == "0"
+    assert f2(-0.004) == "0"
+    assert f2(-0.006) == "-0.01"
+    assert f2(0.004) == "0"
+    assert f2(0.006) == "0.01"
+    assert f2(0.09) == "0.09"
+    assert f2(0.1) == "0.1"
+    assert f2(0.5) == "0.5"
+    assert f2(0.99) == "0.99"
+    assert f2(0.999) == "1"
+    assert f2(-1.25) == "-1.25"
+    assert f2(12.34) == "12.34"
+    assert f2(100.0) == "100"
+
+    assert f3(0.0) == "0"
+    assert f3(neg_zero) == "0"
+    assert f3(-0.0004) == "0"
+    assert f3(-0.0006) == "-0.001"
+    assert f3(0.001) == "0.001"
+    assert f3(0.012) == "0.012"
+    assert f3(0.123) == "0.123"
+    assert f3(0.5) == "0.500"
+    assert f3(1.0) == "1"
+    assert f3(1.9999) == "2"
+
+    // Appends directly into an existing buffer without overwriting earlier bytes.
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("translateX(")
+    push_f32_2(mut buf, -3.5)
+    buf.push_str("px) scale(")
+    push_f32_3(mut buf, 0.75)
+    buf.push_byte(')')
+    assert (buf.to_str_ascii() ?? "") == "translateX(-3.5px) scale(0.750)"
+}
+
+test "tape: push_f32_2 and push_f32_3 match reference oracle and never emit -0" (_seed: u64, mut t: std.Tape) {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    for _i in 0..16u64 {
+        let mag = t.pick(10_000_000u64).to_f32() / 10_000.0
+        let x = if t.bool() { 0.0 - mag } else { mag }
+        buf.clear()
+        push_f32_2(mut buf, x)
+        let s2 = buf.to_str_ascii() ?? "BAD"
+        assert s2 == ref_fmt_2(x) && s2 != "-0"
+
+        buf.clear()
+        push_f32_3(mut buf, x)
+        let s3 = buf.to_str_ascii() ?? "BAD"
+        assert s3 == ref_fmt_3(x) && s3 != "-0"
+    }
+}
+
+// ── 3. View.animate ──────────────────────────────────────────────────────────
+
+test "View.animate gives distinct spring IDs to siblings and same-element props" {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.div { v =>
+        v.div { v =>
+            v.animate(.X(.Px), 10.0)
+            v.animate(.Opacity, 0.5)
+        }
+        v.div { v =>
+            v.animate(.X(.Px), 50.0)
+        }
+    }
+    assert v.core.faults.is_empty()
+    assert v.core.store.springs.len() == 3u64
+    let id0 = v.core.store.springs[0u64].id
+    let id1 = v.core.store.springs[1u64].id
+    let id2 = v.core.store.springs[2u64].id
+    assert id0 != id1 && id1 != id2 && id0 != id2
+    assert v.core.store.springs[0u64].val.to == 10.0
+    assert v.core.store.springs[1u64].val.to == 0.5
+    assert v.core.store.springs[2u64].val.to == 50.0
+}
+
+test "View.animate preserves keyed sibling spring IDs across reorder" {
+    let v1 = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v1.div { v =>
+        v.div(key: "a") { v => v.animate(.X(.Px), 10.0) }
+        v.div(key: "b") { v => v.animate(.X(.Px), 20.0) }
+    }
+    let id_a = v1.core.store.springs[0u64].id
+    let id_b = v1.core.store.springs[1u64].id
+    assert id_a != id_b
+
+    let View { core: c1, routed: _ } = v1
+    let ViewCore { store: s1, .. } = c1
+    let v2 = view_from_core<()>(ViewCore.new_render(move s1, false))
+    v2.div { v =>
+        v.div(key: "b") { v => v.animate(.X(.Px), 25.0) }
+        v.div(key: "a") { v => v.animate(.X(.Px), 15.0) }
+    }
+    assert v2.core.store.springs.len() == 2u64
+    let ia = v2.core.store.spring_idx.lookup(id_a) ?? 99u64
+    let ib = v2.core.store.spring_idx.lookup(id_b) ?? 99u64
+    assert v2.core.store.springs[ia].val.to == 15.0
+    assert v2.core.store.springs[ib].val.to == 25.0
+}
+
+priv fn draw_anim_triggers(mut v: View<u32>) {
+    v.div { v =>
+        v.animate(.X(.Px), 4.0)
+        v.el("button") { v =>
+            v.animate(.Scale, 0.9, AnimateOptions { when: .Press })
+            v.on_click(7u32)
+        }
+        v.el("input") { v =>
+            v.animate(.Y(.Px), 8.0, AnimateOptions { when: .Focus })
+        }
+    }
+}
+
+priv fn find_handler(tree: Tree, ev_code: u8) -> u64 {
+    for i in 0..tree.handlers.len() {
+        if tree.handlers[i].ev_code == ev_code { return tree.handlers[i].id }
+    }
+    0u64
+}
+
+priv fn route_anim(move st: Store, hid: u64, ev_code: u8) -> (Store, bool, Vec<u32>) {
+    let rv = view_from_core<u32>(ViewCore.new_route(move st, .Dom { handler_id: hid, ev_code }, []))
+    draw_anim_triggers(mut rv)
+    let View { core, routed } = rv
+    let ViewCore { store, local_dirty, .. } = core
+    (store, local_dirty, routed)
+}
+
+test "View.animate wires Press, Focus, and Hover and aligns handler IDs" {
+    let v0 = view_from_core<u32>(ViewCore.new_render(Store.new(), false))
+    draw_anim_triggers(mut v0)
+    assert v0.core.store.springs.len() == 3u64
+    let press_id = v0.core.store.springs[1u64].id
+    let focus_id = v0.core.store.springs[2u64].id
+    assert v0.core.store.springs[1u64].val.to == 1.0
+    assert v0.core.store.springs[2u64].val.to == 0.0
+
+    let h_down = find_handler(v0.core.tree, EV_POINTER_DOWN)
+    let h_up = find_handler(v0.core.tree, EV_POINTER_UP)
+    let h_cancel = find_handler(v0.core.tree, EV_POINTER_CANCEL)
+    let h_click = find_handler(v0.core.tree, EV_CLICK)
+    let h_fin = find_handler(v0.core.tree, EV_FOCUS_IN)
+    let h_fout = find_handler(v0.core.tree, EV_FOCUS_OUT)
+    assert h_down != 0u64 && h_up != 0u64 && h_cancel != 0u64 && h_click != 0u64
+    assert h_fin != 0u64 && h_fout != 0u64
+
+    let View { core: c0, routed: _ } = v0
+    let ViewCore { store: st, .. } = c0
+
+    // Subsequent on_click stays aligned between Render and Route.
+    let (st, ld, msgs) = route_anim(move st, h_click, EV_CLICK)
+    assert !ld && msgs == [7u32]
+
+    // Press down -> 0.9, up -> 1.0, down -> cancel -> 1.0.
+    let (st, ld, _) = route_anim(move st, h_down, EV_POINTER_DOWN)
+    assert ld
+    let v1 = view_from_core<u32>(ViewCore.new_render(move st, false))
+    draw_anim_triggers(mut v1)
+    assert v1.core.store.springs[v1.core.store.spring_idx.lookup(press_id) ?? 99u64].val.to == 0.9
+    let View { core: c1, routed: _ } = v1
+    let ViewCore { store: st, .. } = c1
+
+    let (st, ld, _) = route_anim(move st, h_up, EV_POINTER_UP)
+    assert ld
+    let v2 = view_from_core<u32>(ViewCore.new_render(move st, false))
+    draw_anim_triggers(mut v2)
+    assert v2.core.store.springs[v2.core.store.spring_idx.lookup(press_id) ?? 99u64].val.to == 1.0
+    let View { core: c2, routed: _ } = v2
+    let ViewCore { store: st, .. } = c2
+
+    let (st, _, _) = route_anim(move st, h_down, EV_POINTER_DOWN)
+    let (st, ld, _) = route_anim(move st, h_cancel, EV_POINTER_CANCEL)
+    assert ld
+    let v3 = view_from_core<u32>(ViewCore.new_render(move st, false))
+    draw_anim_triggers(mut v3)
+    assert v3.core.store.springs[v3.core.store.spring_idx.lookup(press_id) ?? 99u64].val.to == 1.0
+    let View { core: c3, routed: _ } = v3
+    let ViewCore { store: st, .. } = c3
+
+    // Focus in -> 8.0, focus out -> 0.0.
+    let (st, ld, _) = route_anim(move st, h_fin, EV_FOCUS_IN)
+    assert ld
+    let v4 = view_from_core<u32>(ViewCore.new_render(move st, false))
+    draw_anim_triggers(mut v4)
+    assert v4.core.store.springs[v4.core.store.spring_idx.lookup(focus_id) ?? 99u64].val.to == 8.0
+    let View { core: c4, routed: _ } = v4
+    let ViewCore { store: st, .. } = c4
+
+    let (st, ld, _) = route_anim(move st, h_fout, EV_FOCUS_OUT)
+    assert ld
+    let v5 = view_from_core<u32>(ViewCore.new_render(move st, false))
+    draw_anim_triggers(mut v5)
+    assert v5.core.store.springs[v5.core.store.spring_idx.lookup(focus_id) ?? 99u64].val.to == 0.0
+
+    // Hover registers pointerenter/pointerleave handlers and binds a spring with zero faults.
+    let vh = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    vh.div { v => v.animate(.Scale, 1.05, AnimateOptions { when: .Hover }) }
+    assert vh.core.faults.is_empty()
+    assert vh.core.store.springs.len() == 1u64
+    assert vh.core.store.springs[0u64].val.to == 1.0
+    assert vh.core.tree.bound_nodes.len() == 1u64
+}
+
+// ── 4. Reduced-motion Prop x Lane matrix ─────────────────────────────────────
+
+priv fn emit_single_prop(prop_kind: u64, lane: Lane, reduced: bool, x: f32, to: f32) -> (Vec<(str, str)>, Vec<f32>) {
+    let st = Store.new()
+    st.reduced_motion = reduced
+    let sid: u64 = 42u64
+    st.springs.push(SpringSlot {
+        id: sid,
+        val: motion.Value { x, v: 0.0, to },
+        spring: motion.SETTLE.enter,
+        spring_neg: motion.SETTLE.exit,
+        lane,
+        delay_s: 0.0,
+        is_presence: false,
+        initialized: true,
+        dirty: true,
+        seen: true,
+    })
+    Store.rebuild_spring_idx(mut st)
+
+    let v = view_from_core<()>(ViewCore.new_render(move st, false))
+    v.div { v => v.bind(make_prop(prop_kind), Num.spring(sid)) }
+    let View { core, routed: _ } = v
+    let ViewCore { tree, store, .. } = core
+    let rec = Reconciler.new()
+    let mount_ops = OpBuffer.new()
+    Reconciler.commit(mut rec, move tree, mut mount_ops)
+
+    let ops = OpBuffer.new()
+    emit_bindings(rec.current, mut store, mut ops, true)
+    collect_styles_and_collapse(ops)
+}
+
+priv fn make_prop(kind: u64) -> Prop {
+    match kind {
+        0u64 => .X(.Px),
+        1u64 => .Y(.Px),
+        2u64 => .Scale,
+        3u64 => .Opacity,
+        4u64 => .Blur,
+        5u64 => .Collapse,
+        6u64 => .Width(.Px),
+        7u64 => .Height(.Px),
+        _ => .Style("--gap", .Px),
+    }
+}
+
+test "reduced-motion matrix covers all 9 Prop x 3 Lane combinations" {
+    let lanes: [Lane; 3] = [.Geometry, .Fade, .Essential]
+    // Mid-flight values chosen so both live (0.25) and target (0.75) are non-identity for every Prop.
+    let live_x: f32 = 0.25
+    let target_to: f32 = 0.75
+    for ri in 0..2u64 {
+        let reduced = ri == 1u64
+        for li in 0..3u64 {
+            let lane = lanes[li]
+            for pk in 0..9u64 {
+                let is_opacity = pk == 3u64
+                let expect_live = !reduced || (lane is .Essential) || ((lane is .Fade) && is_opacity)
+                let (styles, collapses) = emit_single_prop(pk, lane, reduced, live_x, target_to)
+                if pk == 5u64 {
+                    assert styles.is_empty() && collapses.len() == 1u64
+                    let want = if expect_live { live_x } else { target_to }
+                    assert collapses[0u64] == want
+                } else {
+                    assert collapses.is_empty() && styles.len() == 1u64
+                    let (name, val) = styles[0u64]
+                    let (wn, wv): (str, str) = match pk {
+                        0u64 => ("transform", if expect_live { "translateX(0.25px)" } else { "translateX(0.75px)" }),
+                        1u64 => ("transform", if expect_live { "translateY(0.25px)" } else { "translateY(0.75px)" }),
+                        2u64 => ("transform", if expect_live { "scale(0.250)" } else { "scale(0.750)" }),
+                        3u64 => ("opacity", if expect_live { "0.250" } else { "0.750" }),
+                        4u64 => ("filter", if expect_live { "blur(0.25px)" } else { "blur(0.75px)" }),
+                        6u64 => ("width", if expect_live { "0.25px" } else { "0.75px" }),
+                        7u64 => ("height", if expect_live { "0.25px" } else { "0.75px" }),
+                        _ => ("--gap", if expect_live { "0.25px" } else { "0.75px" }),
+                    }
+                    assert name == wn && val == wv
+                }
+            }
+        }
+    }
+}
+
+test "reduced-motion preserves constant Num, transform order, and mixed-lane sums" {
+    let st = Store.new()
+    st.reduced_motion = true
+    // Spring 1: Essential (live=10, to=100); Spring 2: Fade (live=5, to=20).
+    st.springs.push(SpringSlot {
+        id: 1u64, val: motion.Value { x: 10.0, v: 0.0, to: 100.0 },
+        spring: motion.SETTLE.enter, spring_neg: motion.SETTLE.exit,
+        lane: .Essential, delay_s: 0.0, is_presence: false, initialized: true, dirty: true, seen: true,
+    })
+    st.springs.push(SpringSlot {
+        id: 2u64, val: motion.Value { x: 5.0, v: 0.0, to: 20.0 },
+        spring: motion.SETTLE.enter, spring_neg: motion.SETTLE.exit,
+        lane: .Fade, delay_s: 0.0, is_presence: false, initialized: true, dirty: true, seen: true,
+    })
+    Store.rebuild_spring_idx(mut st)
+
+    let v = view_from_core<()>(ViewCore.new_render(move st, false))
+    v.div { v =>
+        v.bind(.Scale, Num.of(0.5))
+        v.bind(.X(.Px), Num.spring(1u64).add(Num.spring(2u64)))
+        v.bind(.Y(.Px), Num.of(12.0))
+    }
+    let View { core, routed: _ } = v
+    let ViewCore { tree, store, .. } = core
+    let rec = Reconciler.new()
+    let mops = OpBuffer.new()
+    Reconciler.commit(mut rec, move tree, mut mops)
+    let ops = OpBuffer.new()
+    emit_bindings(rec.current, mut store, mut ops, true)
+    let (styles, _) = collect_styles_and_collapse(ops)
+    assert styles.len() == 1u64
+    // X = 10 (Essential live) + 20 (Fade snapped) = 30; order = scale, translateX, translateY.
+    assert styles[0u64] == ("transform", "scale(0.500) translateX(30px) translateY(12px)")
+}
+
+// ── 5. apply_layout_measures directional spring preservation ─────────────────
+
+priv fn enc_measure(sid: u64, val: f32) -> Vec<u8> {
+    let w = WireOut.new()
+    w.u32(1u32)
+    w.u64(sid)
+    w.f32(val)
+    w.into_vec()
+}
+
+test "apply_layout_measures preserves forward and reverse springs across left-right-left" {
+    let tok = motion.Token {
+        enter: motion.Spring { duration: 0.8, bounce: 0.0 },
+        exit: motion.Spring { duration: 0.15, bounce: 0.0 },
+    }
+    let st = Store.new()
+    let sid: u64 = 77u64
+    Store.touch_spring(mut st, sid, 0.0, tok.enter, .Geometry, .None, is_follow: true)
+    Store.set_follow_token(mut st, sid, tok)
+    let tree = Tree.new()
+
+    // Initial measure snaps to 100.
+    let _ = apply_layout_measures(mut st, tree, 1u32, enc_measure(sid, 100.0))
+    assert st.springs[0u64].val.x == 100.0
+
+    // 1. Move left (100 -> 20): must use tok.exit without overwriting slot.spring.
+    let _ = apply_layout_measures(mut st, tree, 2u32, enc_measure(sid, 20.0))
+    assert st.springs[0u64].spring == tok.enter
+    assert st.springs[0u64].spring_neg == tok.exit
+    let exp_l1 = st.springs[0u64].val
+    let _ = motion.advance(mut exp_l1, tok.exit, 0.02, 0.002)
+    let _ = step_springs_frame(mut st, tree, 2u32, 0.02)
+    assert st.springs[0u64].val.x == exp_l1.x
+
+    // 2. Reverse right (-> 150) with no intervening touch_spring: must use tok.enter.
+    let _ = apply_layout_measures(mut st, tree, 3u32, enc_measure(sid, 150.0))
+    assert st.springs[0u64].spring == tok.enter
+    assert st.springs[0u64].spring_neg == tok.exit
+    let exp_r = st.springs[0u64].val
+    let wrong_r = st.springs[0u64].val
+    let _ = motion.advance(mut exp_r, tok.enter, 0.02, 0.002)
+    let _ = motion.advance(mut wrong_r, tok.exit, 0.02, 0.002)
+    assert exp_r.x != wrong_r.x
+    let _ = step_springs_frame(mut st, tree, 3u32, 0.02)
+    assert st.springs[0u64].val.x == exp_r.x
+
+    // 3. Reverse left again (-> 10): must use tok.exit again.
+    let _ = apply_layout_measures(mut st, tree, 4u32, enc_measure(sid, 10.0))
+    assert st.springs[0u64].spring == tok.enter
+    assert st.springs[0u64].spring_neg == tok.exit
+    let exp_l2 = st.springs[0u64].val
+    let _ = motion.advance(mut exp_l2, tok.exit, 0.02, 0.002)
+    let _ = step_springs_frame(mut st, tree, 4u32, 0.02)
+    assert st.springs[0u64].val.x == exp_l2.x
+}

@@ -1,0 +1,380 @@
+/// Site validation, route-island matching, staged clean-swap, and full-site emission.
+namespace web.build
+
+priv fn normalize_route_key(route: str) -> str {
+    let r = route.trim()
+    let rooted = if r.starts_with("/") { r.clone() } else { "/${r}" }
+    let trimmed = trim_trailing_slash(rooted)
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
+/// Returns a specificity score when `prefix` matches `route` on a segment boundary.
+/// Exact routes outrank wildcard prefixes of the same length.
+priv fn route_prefix_score(prefix: str, route: str) -> Option<u64> {
+    let p_raw = prefix.trim()
+    if p_raw.is_empty() { return .None }
+    let p = if p_raw.starts_with("/") { p_raw.clone() } else { "/${p_raw}" }
+    let r = normalize_route_key(route)
+    if p == "/*" { return .Some(1u64) }
+    if p.ends_with("/*") {
+        let base = trim_trailing_slash(p[0u64..(p.len() - 2u64)])
+        if base.is_empty() { return .Some(1u64) }
+        if r == base || r.starts_with("${base}/") {
+            return .Some(base.len() * 2u64)
+        }
+        return .None
+    }
+    if p.len() > 1u64 && p.ends_with("/") {
+        let base = trim_trailing_slash(p)
+        if r == base || r.starts_with("${base}/") {
+            return .Some(base.len() * 2u64)
+        }
+        return .None
+    }
+    if r == p { .Some(p.len() * 2u64 + 1u64) } else { .None }
+}
+
+priv fn match_route_island(rules: [RouteIsland], route: str) -> Option<RouteIsland> {
+    let best_score: u64 = 0u64
+    let best: Option<RouteIsland> = .None
+    for i in 0..rules.len() {
+        if route_prefix_score(rules[i].prefix, route) is .Some(score) {
+            if score >= best_score {
+                best_score = score
+                best = .Some(rules[i].clone())
+            }
+        }
+    }
+    best
+}
+
+priv fn validate_site(s: Site, flavor: std.path.PathFlavor) -> str fails { std.sys.IoError } {
+    if s.clean {
+        if !is_safe_clean_dir_in(flavor, s.out_dir) {
+            fail std.sys.io(.Invalid, s.out_dir)
+        }
+    } else if !is_safe_out_dir_in(flavor, s.out_dir) {
+        fail std.sys.io(.Invalid, s.out_dir)
+    }
+    let out_dir = std.path.trim_dir_in(flavor, s.out_dir)
+    if s.clean && !s.public_dir.is_empty() {
+        let norm_out = std.path.normalize_in(flavor, out_dir)
+        let norm_pub = std.path.normalize_in(flavor, std.path.trim_dir_in(flavor, s.public_dir))
+        if norm_out == norm_pub || std.path.is_under_in(flavor, norm_pub, norm_out) {
+            fail std.sys.io(.Invalid, s.out_dir)
+        }
+    }
+    for i in 0..s.assets.len() {
+        let a = s.assets[i]
+        let leaf = asset_leaf_name(a.logical)
+        if !is_safe_rel_segment(leaf) || !is_safe_rel_path(a.out_rel) {
+            fail std.sys.io(.Invalid, a.out_rel)
+        }
+    }
+    for i in 0..s.pages.len() {
+        let p = s.pages[i]
+        if !is_safe_page_route(p.route) || !is_safe_rel_path(p.out_rel) {
+            fail std.sys.io(.Invalid, p.route)
+        }
+    }
+    for i in 0..s.raws.len() {
+        let r = s.raws[i]
+        if !is_safe_rel_path(r.out_rel) || r.out_rel == PRUNE_MANIFEST_NAME {
+            fail std.sys.io(.Invalid, r.out_rel)
+        }
+    }
+    for i in 0..s.headers.len() {
+        let h = s.headers[i]
+        if !is_safe_header_rule(h.pattern, h.name, h.value) {
+            fail std.sys.io(.Invalid, h.name)
+        }
+    }
+    if s.emit_manifest && !s.manifest_path.is_empty() {
+        let last = s.manifest_path.byte(s.manifest_path.len() - 1u64)
+        if !is_safe_out_dir_in(flavor, s.manifest_path) || is_any_sep(last) {
+            fail std.sys.io(.Invalid, s.manifest_path)
+        }
+    }
+    out_dir
+}
+
+priv fn check_existing_clean_target(out_dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(out_dir) catch {
+        e => {
+            if e.kind is .NotFound { return false }
+            fail e
+        }
+    }
+    if !(st.kind is .Dir) {
+        fail std.sys.io(.Invalid, out_dir)
+    }
+    true
+}
+
+priv fn swap_staged_dir(stage_dir: str, old_dir: str, out_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let had_existing = check_existing_clean_target(out_dir)?
+    if had_existing {
+        std.sys.Fs.rename(out_dir, old_dir)?
+        let move_err: Option<std.sys.IoError> = try {
+            std.sys.Fs.rename(stage_dir, out_dir)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if move_err is .Some(e) {
+            let _restored = try { std.sys.Fs.rename(old_dir, out_dir)?; true } catch { std.sys.IoError { .. } => false }
+            remove_tree_quiet(stage_dir)
+            fail e
+        }
+        std.sys.Fs.remove_tree(old_dir)?
+    } else {
+        std.sys.Fs.rename(stage_dir, out_dir)?
+    }
+}
+
+priv fn collect_tracked_user_files(s: Site, mut tracked: Vec<TrackedFile>) -> (ByteSize, ByteSize) {
+    for i in 0..s.assets.len() {
+        let a = s.assets[i]
+        if !a.is_runtime {
+            if classify_tracked(a.out_rel) is .Some(kind) {
+                tracked.push(TrackedFile {
+                    url: a.url.clone(),
+                    rel_url: "/${a.out_rel}",
+                    kind,
+                    size: ByteSize.of(a.bytes),
+                })
+            }
+        }
+    }
+    for i in 0..s.raws.len() {
+        let r = s.raws[i]
+        if classify_tracked(r.out_rel) is .Some(kind) {
+            let rel_url = "/${r.out_rel}"
+            tracked.push(TrackedFile {
+                url: join_base(s.base_path, rel_url),
+                rel_url,
+                kind,
+                size: ByteSize.of(r.bytes),
+            })
+        }
+    }
+    let user_js = ByteSize {}
+    let wasm = ByteSize {}
+    for i in 0..tracked.len() {
+        match tracked[i].kind {
+            .UserJs => user_js.add(tracked[i].size),
+            .Wasm => wasm.add(tracked[i].size),
+        }
+    }
+    (user_js, wasm)
+}
+
+priv fn write_site_into(
+    mut s: Site,
+    flavor: std.path.PathFlavor,
+    write_dir: str,
+    report_out_dir: str,
+    is_staged: bool,
+) -> (Report, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(write_dir)?
+
+    let tracked: Vec<TrackedFile> = []
+    let emitted: std.BTreeSet<str> = std.BTreeSet.new()
+
+    // 1. Copy public/ directory recursively if configured and present.
+    let copied: u64 = 0u64
+    if !s.public_dir.is_empty() && std.sys.Fs.exists(s.public_dir)? {
+        let ctx = CopyContext { flavor, base_path: s.base_path.clone() }
+        copied = copy_dir_recursive(ctx, s.public_dir, write_dir, "", mut tracked, mut emitted)?
+    }
+
+    let (user_js_total, wasm_total) = collect_tracked_user_files(s, mut tracked)
+
+    // 2. Resolve per-page runtime needs and emit only the required bundles.
+    let needs_tap = false
+    let page_boot_files: Vec<str> = Vec.with_capacity(s.pages.len())
+    let page_preloads: Vec<str> = Vec.with_capacity(s.pages.len())
+    for i in 0..s.pages.len() {
+        let p = s.pages[i]
+        if p.has_tap { needs_tap = true }
+        if p.island_count > 0u64 {
+            let matched = match_route_island(s.route_islands, p.route)
+            let boot_file = match p.runtime {
+                .Some(kind) => kind.file_path(),
+                .None => match matched {
+                    .Some(rule) => match rule.runtime {
+                        .Some(kind) => kind.file_path(),
+                        .None => s.runtime_file.clone(),
+                    },
+                    .None => s.runtime_file.clone(),
+                },
+            }
+            let preload = match matched {
+                .Some(rule) => if rule.preload { rule.wasm_url.clone() } else { "" },
+                .None => "",
+            }
+            page_boot_files.push(move boot_file)
+            page_preloads.push(move preload)
+        } else {
+            page_boot_files.push("")
+            page_preloads.push("")
+        }
+    }
+
+    let warnings: Vec<str> = []
+    for i in 0..s.page_warnings.len() {
+        warnings.push(s.page_warnings[i].clone())
+    }
+
+    let rt = emit_runtimes(mut s, needs_tap, page_boot_files, mut warnings)?
+
+    // 3. Write content-hashed assets (including hashed runtime and lazy chunks).
+    for i in 0..s.assets.len() {
+        let a = s.assets[i]
+        let dst = join_host_rel(flavor, write_dir, a.out_rel)
+        ensure_parent(flavor, dst)?
+        write_file(dst, a.bytes)?
+        let _ = emitted.insert(a.out_rel.clone())
+    }
+
+    // 4. Write pages (injecting hashed runtime scripts and route-island preloads only where used).
+    let reports: Vec<PageReport> = []
+    for i in 0..s.pages.len() {
+        let p = s.pages[i]
+        let include_tap = p.has_tap && rt.tap_emitted
+        let boot_key = page_boot_files[i]
+        let eb_opt: Option<EmittedBoot> = if !boot_key.is_empty() { rt.boots.get_cloned_str(boot_key) } else { .None }
+        let page_boot = match eb_opt {
+            .Some(eb) => eb.url.clone(),
+            .None => "",
+        }
+        let scripts = PageScripts { include_tap, boot_src: page_boot }
+        let html = inject_head_assets(p.html, page_preloads[i], scripts, rt.tap_url)
+        let html_bytes = html.len()
+        let dst = join_host_rel(flavor, write_dir, p.out_rel)
+        ensure_parent(flavor, dst)?
+        write_file(dst, html)?
+        let _ = emitted.insert(p.out_rel.clone())
+
+        let p_rt = ByteSize {}
+        if include_tap { p_rt.add(rt.tap_size) }
+        let p_lazy = match eb_opt {
+            .Some(eb) => {
+                p_rt.add(eb.size)
+                eb.lazy_size
+            }
+            .None => ByteSize {},
+        }
+        let p_user = ByteSize {}
+        let p_wasm = ByteSize {}
+        for j in 0..tracked.len() {
+            if page_references(html, tracked[j]) {
+                match tracked[j].kind {
+                    .UserJs => p_user.add(tracked[j].size),
+                    .Wasm => p_wasm.add(tracked[j].size),
+                }
+            }
+        }
+        let js_b = p_rt.raw + p_user.raw
+        reports.push(PageReport {
+            route: p.route.clone(),
+            out_rel: p.out_rel.clone(),
+            tier: p.tier,
+            html_bytes,
+            js_bytes: js_b,
+            runtime_js: p_rt,
+            lazy_js: p_lazy,
+            user_js: p_user,
+            wasm: p_wasm,
+            island_count: p.island_count,
+        })
+    }
+
+    // 5. Write raw files.
+    for i in 0..s.raws.len() {
+        let r = s.raws[i]
+        let dst = join_host_rel(flavor, write_dir, r.out_rel)
+        ensure_parent(flavor, dst)?
+        write_file(dst, r.bytes)?
+        let _ = emitted.insert(r.out_rel.clone())
+    }
+
+    let runtime_emitted = rt.tap_emitted || rt.boot_emitted
+    let runtime_url = if rt.boot_emitted { rt.primary_boot_url.clone() } else { rt.tap_url.clone() }
+    let runtime_js_total = ByteSize {}
+    runtime_js_total.add(rt.tap_size)
+    runtime_js_total.add(rt.boot_total)
+
+    // 6. Optional sitemap.xml, robots.txt, _headers, build-manifest.json.
+    if s.emit_sitemap && !s.origin.is_empty() {
+        write_file(std.path.join_in(flavor, write_dir, "sitemap.xml"), render_sitemap(s))?
+        let _ = emitted.insert("sitemap.xml")
+    }
+    if s.emit_robots {
+        write_file(std.path.join_in(flavor, write_dir, "robots.txt"), render_robots(s))?
+        let _ = emitted.insert("robots.txt")
+    }
+    let write_headers = s.emit_cf_headers || !s.headers.is_empty()
+    if write_headers {
+        let hdr = render_headers(s.emit_cf_headers, s.headers)
+        write_file(std.path.join_in(flavor, write_dir, "_headers"), hdr)?
+        let _ = emitted.insert("_headers")
+    }
+    let external_manifest = ""
+    if s.emit_manifest {
+        let man = render_manifest(
+            s, reports, runtime_url, rt.tap_url, rt.primary_boot_url,
+            runtime_js_total, rt.lazy_total, user_js_total, wasm_total,
+        )
+        if s.manifest_path.is_empty() {
+            write_file(std.path.join_in(flavor, write_dir, "build-manifest.json"), man)?
+            let _ = emitted.insert("build-manifest.json")
+        } else {
+            external_manifest = man
+        }
+    }
+
+    // 7. Prune stale outputs from the previous build in O(n) and record the new `.bw-manifest`.
+    if s.prune {
+        let retained: Vec<str> = if !is_staged {
+            prune_stale_outputs(flavor, write_dir, s.assets, emitted, mut warnings)?
+        } else {
+            []
+        }
+        write_prune_manifest(flavor, write_dir, emitted, retained, mut warnings)?
+    }
+
+    let bp = s.base_path.trim()
+    if !bp.is_empty() && bp != "/" {
+        let root_files = std.bytes.Bytes.new()
+        if s.emit_robots { push_csv(mut root_files, "robots.txt") }
+        if write_headers { push_csv(mut root_files, "_headers") }
+        if s.emit_manifest && s.manifest_path.is_empty() { push_csv(mut root_files, "build-manifest.json") }
+        if root_files.len() > 0u64 {
+            let names = std.text.from_utf8_lossy(root_files.view_of())
+            warnings.push("base_path is \"${bp}\": wrote ${names} inside ${report_out_dir}; if ${report_out_dir} is a subfolder of a larger site rather than the site root, use Site.for_subpath (and set manifest_path to write the manifest outside out_dir)")
+        }
+    }
+
+    let rep = Report {
+        out_dir: report_out_dir.clone(),
+        pages: move reports,
+        assets_written: s.assets.len(),
+        public_files_copied: copied,
+        runtime_emitted,
+        runtime_url,
+        runtime_bytes: runtime_js_total.raw,
+        tap_emitted: rt.tap_emitted,
+        tap_url: rt.tap_url,
+        tap_bytes: rt.tap_size.raw,
+        boot_emitted: rt.boot_emitted,
+        boot_url: rt.primary_boot_url,
+        boot_bytes: rt.boot_total.raw,
+        runtime_js: runtime_js_total,
+        lazy_js: rt.lazy_total,
+        user_js: user_js_total,
+        wasm: wasm_total,
+        warnings: move warnings,
+    }
+    (rep, external_manifest)
+}

@@ -1,0 +1,472 @@
+/// Tests for `Endpoint`, `RpcError`, JSON/Wire RPC codecs, and `Mutation`.
+namespace web
+
+@derive(Eq, Show, std.Json, Wire)
+priv struct CreateItem {
+    pub title: str
+    pub count: u32
+}
+
+@derive(Eq, Show, std.Json, Wire)
+priv struct Item {
+    pub id: u64
+    pub title: str
+}
+
+@derive(Eq, Show, std.Json, Wire)
+priv struct ItemErr {
+    pub code: str
+    pub field: str
+}
+
+@derive(Copy, Eq, Show, Wire)
+priv struct OtherWire {
+    pub flag: bool
+}
+
+priv const CREATE_ITEM_JSON: Endpoint<CreateItem, Item, ItemErr> = Endpoint {
+    method: .Post,
+    path: "/api/items",
+    codec: .Json,
+    timeout_ms: 5000u32,
+}
+
+priv fn create_item_wire() -> Endpoint<CreateItem, Item, ItemErr> {
+    Endpoint.post<CreateItem, Item, ItemErr>("/api/items.wire").wire().with_timeout_ms(2500u32)
+}
+
+priv fn ok_json_resp<T: std.Json>(status: u16, v: T) -> Result<Response, NetError> {
+    .Ok(Response { status, headers: [], body: std.bytes.of_str(std.json.encode(v)) })
+}
+
+priv fn ok_wire_resp<T: Wire>(status: u16, v: T) -> Result<Response, NetError> {
+    .Ok(Response { status, headers: [], body: encode<T>(v) })
+}
+
+priv fn find_header(headers: [(str, str)], name: str) -> Option<str> {
+    for i in 0..headers.len() {
+        if headers[i].0 == name { return .Some(headers[i].1.clone()) }
+    }
+    .None
+}
+
+test "Endpoint builds empty, query, JSON, and Wire requests with options" {
+    let list_ep = Endpoint.get<Vec<Item>, ItemErr>("/api/items")
+    let r0 = list_ep.request_empty()
+    assert r0.method == .Get
+    assert r0.url == "/api/items"
+    assert r0.body == .None
+    assert find_header(r0.headers.view_of(), "Accept") == .Some("application/json")
+    assert r0.timeout_ms == 0u32
+
+    let rq = list_ep.request_query([("q", "hello world"), ("tag", "a&b=c")])
+    assert rq.url == "/api/items?q=hello+world&tag=a%26b%3Dc"
+
+    let rq_empty = list_ep.request_query([])
+    assert rq_empty.url == "/api/items"
+
+    let with_q = Endpoint.get<Vec<Item>, ItemErr>("/api/items?v=1")
+    assert with_q.request_query([("p", "2")]).url == "/api/items?v=1&p=2"
+
+    // Fragment (including any '?' inside it) is stripped before appending query pairs.
+    let with_frag = Endpoint.get<Vec<Item>, ItemErr>("/items#sec?x=1")
+    assert with_frag.request_query([("p", "2")]).url == "/items?p=2"
+    assert with_frag.request_query([]).url == "/items"
+    let with_q_frag = Endpoint.get<Vec<Item>, ItemErr>("/items?v=1#sec")
+    assert with_q_frag.request_query([("p", "2")]).url == "/items?v=1&p=2"
+
+    let rj = CREATE_ITEM_JSON.request_json(
+        CreateItem { title: "Milk", count: 2u32 },
+        RpcOptions { headers: [("X-Trace", "t1")], timeout_ms: 0u32 },
+    )
+    assert rj.method == .Post
+    assert rj.url == "/api/items"
+    assert rj.timeout_ms == 5000u32
+    assert find_header(rj.headers.view_of(), "X-Trace") == .Some("t1")
+    assert find_header(rj.headers.view_of(), "Accept") == .Some("application/json")
+    match rj.body {
+        .Json(raw) => assert std.json.decode<CreateItem>(raw)? == CreateItem { title: "Milk", count: 2u32 },
+        _ => assert false,
+    }
+
+    // Per-call timeout overrides endpoint default; Wire sets exact Content-Type header.
+    let wep = create_item_wire()
+    let rw = wep.request_wire(
+        CreateItem { title: "Bread", count: 1u32 },
+        RpcOptions { timeout_ms: 900u32 },
+    )
+    assert rw.timeout_ms == 900u32
+    assert find_header(rw.headers.view_of(), "Content-Type") == .Some(WIRE_CONTENT_TYPE)
+    assert find_header(rw.headers.view_of(), "Accept") == .Some(WIRE_CONTENT_TYPE)
+    match rw.body {
+        .Bytes(raw) => assert decode<CreateItem>(raw)? == CreateItem { title: "Bread", count: 1u32 },
+        _ => assert false,
+    }
+
+    // Caller-supplied Accept / Content-Type is not duplicated, and content-type casing is normalized.
+    let rw_custom = wep.request_wire(
+        CreateItem { title: "Tea", count: 1u32 },
+        RpcOptions { headers: [("Accept", "application/octet-stream"), ("content-type", "application/x-stelc-wire; v=1")] },
+    )
+    assert rw_custom.headers.len() == 2u64
+    assert find_header(rw_custom.headers.view_of(), "Content-Type") == .Some("application/x-stelc-wire; v=1")
+    assert find_header(rw_custom.headers.view_of(), "content-type") is .None
+
+    let rj_custom = CREATE_ITEM_JSON.request_json(
+        CreateItem { title: "Tea", count: 1u32 },
+        RpcOptions { headers: [("content-type", "application/merge-patch+json")] },
+    )
+    assert rj_custom.headers.len() == 2u64
+    assert find_header(rj_custom.headers.view_of(), "Content-Type") == .Some("application/merge-patch+json")
+    assert find_header(rj_custom.headers.view_of(), "content-type") is .None
+
+    // Other HTTP method constructors.
+    assert Endpoint.put<CreateItem, Item, ItemErr>("/api/items/1").method == .Put
+    assert Endpoint.patch<CreateItem, Item, ItemErr>("/api/items/1").method == .Patch
+    let del = Endpoint.delete<(), str>("/api/items/1").wire().request_empty()
+    assert del.method == .Delete
+    assert find_header(del.headers.view_of(), "Accept") == .Some(WIRE_CONTENT_TYPE)
+}
+
+test "decode_json and decode_json_ok round-trip values, Domain errors, and malformed bodies" {
+    let item = Item { id: 7u64, title: "Eggs" }
+    assert CREATE_ITEM_JSON.decode_json(ok_json_resp(201u16, item.clone())) == .Ok(item.clone())
+    assert CREATE_ITEM_JSON.decode_json_ok(ok_json_resp(200u16, item.clone())) == .Ok(item)
+
+    let bad = Response { status: 200u16, headers: [], body: std.bytes.of_str("{nope") }
+    assert decode_json<Item, ItemErr>(.Ok(bad)) is .Err(.Net(.Decode(_)))
+
+    let derr = ItemErr { code: "duplicate", field: "title" }
+    let derr_raw = std.json.encode(derr)
+    assert CREATE_ITEM_JSON.decode_json(.Err(.Status(409u16, derr_raw.clone()))) == .Err(.Domain(409u16, derr.clone()))
+    assert decode_json<Item, ItemErr>(.Err(.Status(422u16, derr_raw.clone()))) == .Err(.Domain(422u16, derr))
+
+    // 5xx is never decoded as Domain even if the body happens to match Err.
+    assert decode_json<Item, ItemErr>(.Err(.Status(500u16, derr_raw))) is .Err(.Server(500u16, _))
+
+    // decode_json_ok maps 4xx straight to status variants without Domain.
+    assert decode_json_ok<Item>(.Err(.Status(401u16, "\"nope\""))) == .Err(.Unauthorized("\"nope\""))
+
+    // Defensive handling when a non-2xx Response arrives wrapped in .Ok.
+    let raw_404 = Response { status: 404u16, headers: [], body: std.bytes.of_str("missing") }
+    assert decode_json<Item, ItemErr>(.Ok(raw_404)) == .Err(.NotFound("missing"))
+}
+
+test "decode_wire and decode_wire_ok round-trip values, bww: Domain errors, and schema mismatch" {
+    let wep = create_item_wire()
+    let item = Item { id: 42u64, title: "Oats" }
+    assert wep.decode_wire(ok_wire_resp(200u16, item.clone())) == .Ok(item.clone())
+    assert wep.decode_wire_ok(ok_wire_resp(200u16, item.clone())) == .Ok(item)
+
+    // Schema mismatch and truncated bytes produce Net(Decode).
+    let wrong = ok_wire_resp(200u16, OtherWire { flag: true })
+    assert wep.decode_wire(wrong) is .Err(.Net(.Decode(_)))
+    let short = Response { status: 200u16, headers: [], body: [1u8, 2u8] }
+    assert decode_wire<Item, ItemErr>(.Ok(short)) is .Err(.Net(.Decode(_)))
+
+    // Domain error survives UTF-8 lossy NetError.Status via bww:<hex>.
+    let derr = ItemErr { code: "taken", field: "title" }
+    let encoded_err = encode_wire_error(derr.clone())
+    assert encoded_err.starts_with(WIRE_ERROR_PREFIX)
+    let lossy = std.text.from_utf8_lossy(std.bytes.of_str(encoded_err))
+    assert wep.decode_wire(.Err(.Status(409u16, lossy.clone()))) == .Err(.Domain(409u16, derr))
+
+    // decode_wire_ok ignores bww: and maps directly to Conflict.
+    assert decode_wire_ok<Item>(.Err(.Status(409u16, lossy))) is .Err(.Conflict(_))
+
+    // Corrupt bww: or wrong-schema bww: falls back to HTTP status mapping.
+    assert wep.decode_wire(.Err(.Status(400u16, "bww:xyz"))) is .Err(.BadRequest(400u16, _))
+    let wrong_err = encode_wire_error(OtherWire { flag: false })
+    assert wep.decode_wire(.Err(.Status(422u16, wrong_err))) is .Err(.BadRequest(422u16, _))
+
+    // 5xx with bww: still maps to Server.
+    assert wep.decode_wire(.Err(.Status(503u16, encoded_err))) is .Err(.Server(503u16, _))
+}
+
+test "RpcError maps HTTP statuses, is_auth, is_retryable, status, and Wire round-trip" {
+    let e400 = decode_json<Item, ItemErr>(.Err(.Status(400u16, "bad")))
+    let e401 = decode_json<Item, ItemErr>(.Err(.Status(401u16, "unauth")))
+    let e403 = decode_json<Item, ItemErr>(.Err(.Status(403u16, "forbid")))
+    let e404 = decode_json<Item, ItemErr>(.Err(.Status(404u16, "gone")))
+    let e409 = decode_json<Item, ItemErr>(.Err(.Status(409u16, "dup")))
+    let e413 = decode_json<Item, ItemErr>(.Err(.Status(413u16, "big")))
+    let e415 = decode_json<Item, ItemErr>(.Err(.Status(415u16, "ct")))
+    let e422 = decode_json<Item, ItemErr>(.Err(.Status(422u16, "val")))
+    let e426 = decode_json<Item, ItemErr>(.Err(.Status(426u16, "upgrade")))
+    let e429 = decode_json<Item, ItemErr>(.Err(.Status(429u16, "slow")))
+    let e500 = decode_json<Item, ItemErr>(.Err(.Status(500u16, "boom")))
+    let e502 = decode_json<Item, ItemErr>(.Err(.Status(502u16, "bg")))
+    let e503 = decode_json<Item, ItemErr>(.Err(.Status(503u16, "down")))
+    let e504 = decode_json<Item, ItemErr>(.Err(.Status(504u16, "gt")))
+
+    assert e400 == .Err(.BadRequest(400u16, "bad"))
+    assert e401 == .Err(.Unauthorized("unauth"))
+    assert e403 == .Err(.Forbidden("forbid"))
+    assert e404 == .Err(.NotFound("gone"))
+    assert e409 == .Err(.Conflict("dup"))
+    assert e413 == .Err(.BadRequest(413u16, "big"))
+    assert e415 == .Err(.BadRequest(415u16, "ct"))
+    assert e422 == .Err(.BadRequest(422u16, "val"))
+    assert e426 == .Err(.Net(.Status(426u16, "upgrade")))
+    assert e429 == .Err(.RateLimited("slow"))
+    assert e500 == .Err(.Server(500u16, "boom"))
+    assert e502 == .Err(.Server(502u16, "bg"))
+    assert e503 == .Err(.Server(503u16, "down"))
+    assert e504 == .Err(.Server(504u16, "gt"))
+
+    let u: RpcError<ItemErr> = .Unauthorized("x")
+    let f: RpcError<ItemErr> = .Forbidden("x")
+    let nf: RpcError<ItemErr> = .NotFound("x")
+    let rl: RpcError<ItemErr> = .RateLimited("x")
+    let s500: RpcError<ItemErr> = .Server(500u16, "x")
+    let s502: RpcError<ItemErr> = .Server(502u16, "x")
+    let s503: RpcError<ItemErr> = .Server(503u16, "x")
+    let s504: RpcError<ItemErr> = .Server(504u16, "x")
+    let off: RpcError<ItemErr> = .Net(.Offline)
+    let to: RpcError<ItemErr> = .Net(.Timeout)
+    let ab: RpcError<ItemErr> = .Net(.Aborted)
+    let dom: RpcError<ItemErr> = .Domain(422u16, ItemErr { code: "bad", field: "title" })
+    let dom401: RpcError<ItemErr> = .Domain(401u16, ItemErr { code: "expired", field: "token" })
+    let dom403: RpcError<ItemErr> = .Domain(403u16, ItemErr { code: "denied", field: "role" })
+    let dom429: RpcError<ItemErr> = .Domain(429u16, ItemErr { code: "quota", field: "user" })
+    let st426: RpcError<ItemErr> = .Net(.Status(426u16, "up"))
+
+    assert u.is_auth() && f.is_auth() && dom401.is_auth() && dom403.is_auth()
+    assert !nf.is_auth() && !dom.is_auth() && !dom429.is_auth()
+    assert rl.is_retryable() && dom429.is_retryable()
+    assert s502.is_retryable() && s503.is_retryable() && s504.is_retryable()
+    assert off.is_retryable() && to.is_retryable()
+    assert !s500.is_retryable() && !ab.is_retryable() && !u.is_retryable()
+    assert !dom.is_retryable() && !dom401.is_retryable() && !dom403.is_retryable()
+
+    assert u.status() == .Some(401u16)
+    assert f.status() == .Some(403u16)
+    assert nf.status() == .Some(404u16)
+    assert rl.status() == .Some(429u16)
+    assert s503.status() == .Some(503u16)
+    assert dom.status() == .Some(422u16)
+    assert st426.status() == .Some(426u16)
+    assert off.status() is .None
+    assert (RpcError<ItemErr>.Conflict("c")).status() == .Some(409u16)
+    assert (RpcError<ItemErr>.BadRequest(400u16, "b")).status() == .Some(400u16)
+    assert (RpcError<ItemErr>.BadRequest(413u16, "b")).status() == .Some(413u16)
+    assert (RpcError<ItemErr>.BadRequest(415u16, "b")).status() == .Some(415u16)
+    assert (RpcError<ItemErr>.BadRequest(422u16, "b")).status() == .Some(422u16)
+
+    // Wire round-trip for RpcError<ItemErr>.
+    let bytes = encode(dom.clone())
+    assert decode<RpcError<ItemErr>>(bytes)? == dom
+}
+
+test "Mutation lifecycle: idle, single-flight, replace-abort, stale reply, cancel, reset, Wire" {
+    let m: Mutation<Item, RpcError<ItemErr>> = Mutation.idle<Item, RpcError<ItemErr>>()
+    let c = Cmds.new<()>()
+    assert m.is_idle() && !m.is_running() && !m.is_ready() && !m.is_failed()
+    assert m.active_request() is .None && m.value() is .None && m.error() is .None
+    assert m.seq() == 0u64
+
+    let id1_opt = m.run(mut c, CREATE_ITEM_JSON.request_json(CreateItem { title: "A", count: 1u32 }))
+    let .Some(id1) = id1_opt else { assert false; return }
+    assert m.is_running() && !m.is_idle() && m.active_request() == .Some(id1) && m.seq() == 1u64
+
+    // Default single_flight ignores duplicate run.
+    let dup = m.run(mut c, CREATE_ITEM_JSON.request_json(CreateItem { title: "B", count: 1u32 }))
+    assert dup is .None && m.active_request() == .Some(id1) && m.seq() == 1u64
+
+    // single_flight: false aborts id1 and starts id2.
+    let id2_opt = m.run(
+        mut c,
+        CREATE_ITEM_JSON.request_json(CreateItem { title: "B", count: 1u32 }),
+        single_flight: false,
+    )
+    let .Some(id2) = id2_opt else { assert false; return }
+    assert id2 != id1 && m.active_request() == .Some(id2) && m.seq() == 2u64
+
+    // Stale reply for id1 is ignored.
+    let stale = Mutation.Reply.new(id1, ok_json_resp(200u16, Item { id: 1u64, title: "A" }))
+    let r_stale = m.receive_with(move stale) { move res => CREATE_ITEM_JSON.decode_json(res) }
+    assert r_stale is .None && m.is_running() && m.active_request() == .Some(id2)
+
+    // Wire HMR round-trip while in flight preserves active RequestId and seq.
+    let snap = encode(m.clone())
+    let restored = decode<Mutation<Item, RpcError<ItemErr>>>(snap)?
+    assert restored == m && restored.active_request() == .Some(id2) && restored.seq() == 2u64
+
+    // Matching Ok reply completes mutation.
+    let ok_reply = Mutation.Reply.new(id2, ok_json_resp(201u16, Item { id: 2u64, title: "B" }))
+    let r_ok = m.receive_with(move ok_reply) { move res => CREATE_ITEM_JSON.decode_json(res) }
+    assert r_ok == .Some(true)
+    assert m.is_ready() && !m.is_running() && !m.is_failed() && m.active_request() is .None
+    assert m.value() is .Some(_)
+
+    // Cancel during a subsequent run keeps the previous Ready value.
+    let .Some(id3) = m.run(mut c, CREATE_ITEM_JSON.request_json(CreateItem { title: "C", count: 1u32 })) else {
+        assert false
+        return
+    }
+    assert m.is_running() && !m.is_ready()
+    m.cancel(mut c)
+    assert !m.is_running() && m.is_ready() && m.active_request() is .None
+    let late3 = Mutation.Reply.new(id3, ok_json_resp(200u16, Item { id: 3u64, title: "C" }))
+    assert m.receive_with(move late3) { move res => CREATE_ITEM_JSON.decode_json(res) } is .None
+
+    // Failed reply transitions to Failed and returns .Some(false), retaining prev value.
+    let .Some(id4) = m.run(mut c, CREATE_ITEM_JSON.request_json(CreateItem { title: "D", count: 1u32 })) else {
+        assert false
+        return
+    }
+    let err_reply = Mutation.Reply.new(id4, .Err(.Status(409u16, "conflict")))
+    let r_err = m.receive_with(move err_reply) { move res => CREATE_ITEM_JSON.decode_json(res) }
+    assert r_err == .Some(false)
+    assert m.is_failed() && !m.is_ready() && !m.is_running()
+    assert m.error() is .Some(_) && m.value() is .Some(_)
+
+    // Reset aborts any active request and returns to idle.
+    let _ = m.run(mut c, CREATE_ITEM_JSON.request_json(CreateItem { title: "E", count: 1u32 }))
+    m.reset(mut c)
+    assert m.is_idle() && m.active_request() is .None && m.value() is .None && m.error() is .None
+    assert m.state() is .Initial { waiting: false }
+
+    // receive_json convenience for E = NetError.
+    let mj: Mutation<Item, NetError> = Default.default()
+    let .Some(jid) = mj.run(mut c, Request.post("/api/items")) else { assert false; return }
+    assert mj.receive_json(Mutation.Reply.new(jid, ok_json_resp(200u16, Item { id: 9u64, title: "J" }))) == .Some(true)
+    assert mj.is_ready()
+}
+
+@derive(Eq, Show, Default, Wire)
+priv struct MutAppState {
+    pub save: Mutation<Item, RpcError<ItemErr>>
+    pub refreshes: u32 = 0u32
+    pub unclaimed: u32 = 0u32
+}
+
+priv enum MutAppMsg {
+    Save(str, bool)
+    Cancel
+    Saved(Mutation.Reply)
+    Other(RequestId)
+}
+
+priv fn mut_on(mut s: MutAppState, move msg: MutAppMsg, mut c: Cmds<MutAppMsg>) {
+    match move msg {
+        .Save(title, single) => {
+            let req = CREATE_ITEM_JSON.request_json(CreateItem { title: move title, count: 1u32 })
+            let _ = s.save.run(mut c, move req, single_flight: single)
+        },
+        .Cancel => s.save.cancel(mut c),
+        .Saved(reply) => {
+            let outcome = s.save.receive_with(move reply) { move res => CREATE_ITEM_JSON.decode_json(res) }
+            if outcome == .Some(true) {
+                s.refreshes += 1u32
+            }
+        },
+        .Other(_) => { s.unclaimed += 1u32 },
+    }
+}
+
+priv fn mut_listen(s: MutAppState, mut sub: Subs<MutAppMsg>) {
+    // Register catch-all before Mutation.listen to verify claim precedence.
+    sub.responses { id, move _res => .Other(id) }
+    s.save.listen(mut sub) { move r => .Saved(move r) }
+}
+
+priv fn mut_draw(s: MutAppState, mut v: View<MutAppMsg>) {
+    v.div { v =>
+        if s.save.is_running() { v.text("saving") } else { v.text("idle") }
+    }
+}
+
+test "Mutation.listen routes through TestApp, claims over Subs.responses, and records aborts" {
+    let app = App.new("mut-demo", mut_draw, mut_on).listen(mut_listen)
+    let t = TestApp.new(app, ())?
+
+    // SSR/collect pass marks wants_net even while idle.
+    let col = subs_collect<MutAppMsg>(true)
+    mut_listen(t.state(), mut col)
+    assert col.core.wants_net
+
+    t.send(.Save("first", true))
+    assert t.fetches().len() == 1u64
+    let id1 = t.fetches()[0u64].0
+
+    // Single-flight drops second request.
+    t.send(.Save("ignored", true))
+    assert t.fetches().len() == 1u64
+
+    // Replace aborts id1 and starts id2.
+    t.send(.Save("second", false))
+    assert t.fetches().len() == 2u64
+    assert t.aborted().len() == 1u64 && t.aborted()[0u64] == id1
+    let id2 = t.fetches()[1u64].0
+
+    // Reply for id2 is claimed by Mutation.listen, not catch-all.
+    t.reply_json(id2, 201u16, Item { id: 10u64, title: "second" })
+    assert t.state().save.is_ready()
+    assert t.state().refreshes == 1u32
+    assert t.state().unclaimed == 0u32
+
+    // Cancel emits abort for active request.
+    t.send(.Save("third", true))
+    let id3 = t.fetches()[2u64].0
+    t.send(.Cancel)
+    assert t.aborted().len() == 2u64 && t.aborted()[1u64] == id3
+    assert !t.state().save.is_running()
+}
+
+test "Show redacts header values on Request and RpcOptions" {
+    let secret = "SENTINEL_BEARER_SECRET_8a5c"
+    let req = Request.get("/api/items").with_header("Authorization", secret)
+    let req_s = "${req}"
+    assert req_s.contains("Authorization")
+    assert req_s.contains("<redacted>")
+    assert !req_s.contains(secret)
+    assert !std.text.show(req).contains(secret)
+
+    let opts = RpcOptions { headers: [("X-Api-Key", secret.clone())], timeout_ms: 500u32 }
+    let opts_s = "${opts}"
+    assert opts_s.contains("X-Api-Key")
+    assert opts_s.contains("<redacted>")
+    assert !opts_s.contains(secret)
+    assert !std.text.show(opts).contains(secret)
+}
+
+test "Mutation.receive decodes Endpoint JSON ok/error and rejects stale replies" {
+    let m = Mutation.idle<Item, RpcError<ItemErr>>()
+    let c = cmds_with_next_req<()>(1u64)
+
+    // Unmatched reply while idle returns false and leaves mutation idle.
+    let stale_id = RequestId { raw: 99u64 }
+    assert !m.receive(CREATE_ITEM_JSON, Mutation.Reply.new(stale_id, ok_json_resp(200u16, Item { id: 1u64, title: "x" })))
+    assert m.is_idle()
+
+    // Matching 2xx decodes Out and returns true.
+    let .Some(id1) = m.run(mut c, CREATE_ITEM_JSON.request_json(CreateItem { title: "one", count: 1u32 })) else {
+        assert false
+        return
+    }
+    assert !m.receive(CREATE_ITEM_JSON, Mutation.Reply.new(stale_id, ok_json_resp(200u16, Item { id: 0u64, title: "stale" })))
+    assert m.is_running()
+    assert m.receive(CREATE_ITEM_JSON, Mutation.Reply.new(id1, ok_json_resp(201u16, Item { id: 7u64, title: "one" })))
+    assert m.is_ready()
+    assert m.value() == .Some(Item { id: 7u64, title: "one" })
+
+    // Matching structured 422 domain error records RpcError.Domain and returns false.
+    let .Some(id2) = m.run(mut c, CREATE_ITEM_JSON.request_json(CreateItem { title: "", count: 0u32 })) else {
+        assert false
+        return
+    }
+    let derr = ItemErr { code: "empty", field: "title" }
+    assert !m.receive(CREATE_ITEM_JSON, Mutation.Reply.new(id2, ok_json_resp(422u16, derr)))
+    assert m.is_failed()
+    assert m.error() == .Some(RpcError.Domain(422u16, ItemErr { code: "empty", field: "title" }))
+
+    // Matching network error records RpcError.Net and returns false.
+    let .Some(id3) = m.run(mut c, CREATE_ITEM_JSON.request_json(CreateItem { title: "two", count: 2u32 })) else {
+        assert false
+        return
+    }
+    assert !m.receive(CREATE_ITEM_JSON, Mutation.Reply.new(id3, .Err(.Offline)))
+    assert m.is_failed()
+    assert m.error() == .Some(RpcError.Net(.Offline))
+}

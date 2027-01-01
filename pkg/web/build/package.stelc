@@ -1,0 +1,13 @@
+/// Pure Stelc static site generator (`web.build`): content-hashed assets, recursive `public/`
+/// copy, automatic Tier 0/1/2 runtime emission, `sitemap.xml`, `robots.txt`, `_headers`, and
+/// per-route tier/byte budget reports.
+Package {
+    name: "web.build"
+    src: "."
+    caps: [.Fs, .Stdio]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "web.runtime" }
+    ]
+}

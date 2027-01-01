@@ -1,0 +1,170 @@
+/// Wire protocol types (`std.Json`, named fields and named enum tags) and error classification.
+namespace sync
+
+/// One numbered operation inside a [[PushRequest]].
+@derive(Copy, Eq, std.Show, std.Json)
+pub struct PushOp<Op> {
+    pub id: u64,
+    pub op: Op,
+}
+
+/// `POST /sync/<room>` request body.
+@derive(Eq, std.Show, std.Json)
+pub struct PushRequest<Op> {
+    pub client: ClientId,
+    pub schema: u32,
+    pub ops: Vec<PushOp<Op>>,
+}
+
+/// One explicitly rejected operation inside a [[PushResponse]].
+///
+/// An explicit rejection is the ONLY server response that automatically drops an operation from
+/// a [[Room]]'s outbox. It also advances the server's `through` watermark for `(user, client)`.
+@derive(Eq, std.Show, std.Json)
+pub struct RejectedOp {
+    pub id: u64,
+    pub reason: str,
+}
+
+/// `POST /sync/<room>` response body.
+@derive(Eq, std.Show, std.Json)
+pub struct PushResponse {
+    pub through: u64,
+    pub rejected: Vec<RejectedOp>,
+    /// Authoritative room lineage generation that processed the push (`0` when omitted/unknown
+    /// by an adapter).
+    pub gen: u64 = 0u64,
+}
+
+/// `GET /sync/<room>?since=...&client=...` request parameters.
+@derive(Copy, Eq, std.Show, std.Json)
+pub struct PullRequest {
+    pub client: ClientId,
+    pub schema: u32,
+    pub since: u64,
+    /// When `true`, asks the server for a full `Snapshot` even if `since` is still in the tail
+    /// (used to recover if a client ever observes a gapped `Changes` response).
+    pub force_snapshot: bool = false,
+    /// Last room lineage generation observed by the client (`0` = not yet observed / initial pull).
+    pub gen: u64 = 0u64,
+}
+
+/// One authoritative server event stamped with its monotonic room sequence number.
+@derive(Copy, Eq, std.Show, std.Json)
+pub struct StampedEvent<Event> {
+    pub seq: u64,
+    pub event: Event,
+}
+
+/// Payload of a [[PullResponse]].
+///
+/// `Changes.from_seq` is the cursor the server filtered from. All events visible to the requesting
+/// user in `(from_seq, resp.seq]` are included in `events` in ascending `seq` order. When another
+/// user's private events advance `resp.seq`, `events` may be empty while `from_seq <= base_seq`,
+/// allowing the client to advance `base_seq` cleanly with zero leak and zero false gap.
+@derive(Eq, std.Show, std.Json)
+pub enum PullBody<S, Event> {
+    Changes { from_seq: u64, events: Vec<StampedEvent<Event>> },
+    Snapshot { state: S },
+}
+
+/// `GET /sync/<room>` response body.
+@derive(Eq, std.Show, std.Json)
+pub struct PullResponse<S, Event> {
+    pub seq: u64,
+    pub through: u64,
+    pub body: PullBody<S, Event>,
+    /// Authoritative room lineage generation (incremented on backup restore or history reset;
+    /// `0` when omitted/unknown by an adapter).
+    pub gen: u64 = 0u64,
+}
+
+/// `GET /sync/<room>/live` SSE poke frame (hint only; carries no state or event payload).
+@derive(Copy, Eq, std.Show, std.Json)
+pub struct Poke {
+    pub seq: u64,
+}
+
+/// Transport/protocol error reported by the host adapter to [[Room]].
+///
+/// None of these variants ever drop pending operations from the outbox.
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    /// HTTP 401: pause push/pull and wait for [[Room.resume]] after token refresh.
+    Unauthorized,
+    /// HTTP 403: pause push/pull and wait for [[Room.resume]].
+    Forbidden,
+    /// HTTP 426 or typed 409: client and server schema versions differ; pause and prompt reload.
+    SchemaMismatch { server_schema: u32 },
+    /// HTTP 429: retry with backoff.
+    RateLimited,
+    /// Untyped HTTP 409 (e.g. transient serialization conflict): retry with backoff.
+    Conflict,
+    /// HTTP 5xx (500, 502, 503, ...): retry with backoff; stalls after `stall_after` failures.
+    ServerError { status: u16 },
+    /// Network unreachable / offline.
+    Offline,
+    /// Request timed out.
+    Timeout,
+    /// Request aborted/cancelled by transport.
+    Aborted,
+    /// Malformed or undecodable response payload.
+    BadResponse,
+}
+
+/// Classifies an HTTP status code into a [[Error]].
+///
+/// Callers with a typed schema-mismatch body (e.g. HTTP 409/426 carrying `expected`) should
+/// construct `Error.SchemaMismatch { server_schema }` directly.
+pub fn Error.from_http_status(status: u16) -> Error {
+    if status == 401u16 {
+        .Unauthorized
+    } else if status == 403u16 {
+        .Forbidden
+    } else if status == 426u16 {
+        .SchemaMismatch { server_schema: 0u32 }
+    } else if status == 429u16 {
+        .RateLimited
+    } else if status == 409u16 {
+        .Conflict
+    } else if status == 408u16 {
+        .Timeout
+    } else if status >= 500u16 {
+        .ServerError { status }
+    } else {
+        .BadResponse
+    }
+}
+
+/// Returns `true` for authentication/authorization errors that pause the room.
+@inline
+pub fn Error.is_auth(e: Error) -> bool {
+    e is .Unauthorized || e is .Forbidden
+}
+
+/// Returns `true` for schema-mismatch errors that pause the room until reload/reset.
+@inline
+pub fn Error.is_schema(e: Error) -> bool {
+    e is .SchemaMismatch { .. }
+}
+
+/// Returns `true` for transient errors retried with exponential backoff.
+@inline
+pub fn Error.is_retryable(e: Error) -> bool {
+    !e.is_auth() && !e.is_schema()
+}
+
+/// Protocol error returned by [[ServerCore.push]] and [[ServerCore.pull]].
+@derive(Copy, Eq, std.Show)
+pub enum ServerError {
+    /// Request `schema` did not match the server's configured schema version.
+    SchemaMismatch { expected: u32, got: u32 },
+    /// Push batch skipped an operation sequence number (`got != expected` for `got > through`).
+    /// The entire batch is refused atomically without mutating server state.
+    Gap { expected: u64, got: u64 },
+}
+
+/// Failure returned by [[Room.reset]] and [[Room.discard_head]] when the caller attempts to reuse
+/// the room's current [[ClientId]].
+@derive(Copy, Eq, std.Show)
+pub struct SameClientId {}

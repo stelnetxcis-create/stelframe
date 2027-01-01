@@ -1,0 +1,123 @@
+/// In-order HTTP/1.1 chunked streaming SSR adapter over `pkg/http`'s `Exchange` and `Outcome.Pull`.
+///
+/// ## Semantics and caveats (`pkg/http` 0.0.29)
+/// - **In-order only, no added inline `<script>`:** `web.PageStream` adds no inline scripts of its
+///   own, so the default strict `csp_for(tier)` applies unchanged (note: `Head.hold` or inline
+///   scripts placed in `Head.more` remain subject to CSP, matching `web.http.page`). Declare `tier` and any runtime scripts in
+///   `web.Head` up front because headers and `<head>` lock before the first body chunk is sent.
+/// - **Immediate flush via `PullStep.Wait`:** in `pkg/http`, returning `PullStep.More` loops
+///   synchronously up to 64 KiB before flushing to the socket. `pull_page` returns `PullStep.Wait`
+///   as soon as the pending buffer is drained while the stream is still open; `pkg/http` writes
+///   the non-empty chunk immediately and suspends the stream until the next reactor turn (call
+///   `http.ServerHandle.wake()` after pushing the next chunk, `finish`, or `fail`).
+/// - **Backpressure and chunk cap:** `DEFAULT_STREAM_CHUNK_BYTES` (32 KiB) sits below `pkg/http`'s
+///   64 KiB pull high-water mark, and `pull_page` clamps `max_bytes` to `MAX_STREAM_CHUNK_BYTES`
+///   (64 KiB) so resumed pulls stay well under `pkg/http`'s 256 KiB per-stream queue limit. Larger
+///   pending buffers are sliced across consecutive `PullStep.More` calls without dropping or
+///   duplicating bytes. Producers should check `PageStream.pending_len()` to avoid unbounded
+///   buffering against a slow client.
+/// - **Framing and proxies:** `Outcome.Pull` sends `Transfer-Encoding: chunked` with
+///   `Connection: close` on HTTP/1.1 (and close-delimited on HTTP/1.0); keep fast routes on
+///   buffered `web.http.page`. Responses are intentionally uncompressed and include
+///   `X-Accel-Buffering: no` so reverse proxies forward the flushed `<head>` immediately.
+/// - **Testing:** single-shot `http.TestServer` and `http.call_exchange` abort on `PullStep.Wait`
+///   with `StreamCloseReason.IoError`. Step `pull_page` directly for unit tests, or run a live
+///   `http.BoundServer` for async `PullStep.Wait` + `ServerHandle.wake()` tests.
+/// - **Mid-stream errors:** because the HTTP status line and headers are already sent, call
+///   `PageStream.fail` to emit an escaped fallback fragment and close the document cleanly with
+///   `PullStep.Done` instead of leaking a panic or truncating the response.
+namespace web.http
+
+/// Default maximum body bytes appended per `pull_page` call (32 KiB).
+/// Kept at half of `pkg/http`'s 64 KiB pull high-water mark and well below its 256 KiB queue cap.
+pub const DEFAULT_STREAM_CHUNK_BYTES: u64 = 32_768u64
+
+/// Hard upper bound on body bytes appended per `pull_page` call (64 KiB).
+/// Resumed pulls run below `pkg/http`'s 64 KiB high-water mark, so clamping here keeps queued
+/// bytes plus chunk framing well below `pkg/http`'s 256 KiB per-stream overflow cap.
+pub const MAX_STREAM_CHUNK_BYTES: u64 = 65_536u64
+
+priv const DEFAULT_CACHE_CONTROL: str = "private, no-store"
+priv const DEFAULT_REFERRER_POLICY: str = "same-origin"
+
+/// Response header options for `stream_head` and `stream_outcome`.
+///
+/// Empty, whitespace-only, or invalid header overrides (such as values containing CR/LF) fail
+/// closed to their strict default (`private, no-store`, `same-origin`, or `csp_for(tier)`).
+/// Status codes outside `100..=599` are normalized to `500`; note that bodyless statuses (`1xx`,
+/// `204`, `205`, `304`) never invoke `Exchange.pull` in `pkg/http`.
+@derive(Eq, Show)
+pub struct StreamOptions {
+    pub status: u16 = 200u16
+    pub cache_control: str = "private, no-store"
+    pub referrer_policy: str = "same-origin"
+    /// Optional explicit `Content-Security-Policy`; when empty, `csp_for(tier)` is used.
+    pub csp: str = ""
+}
+
+priv fn set_header_or_default(mut head: http.ResponseHead, name: str, value: str, fallback: str) {
+    if !value.trim().is_empty() && ((try head.headers.set(name, value)) is .Ok(())) {
+        return
+    }
+    // `fallback` is always a validated built-in header literal or `csp_for(tier)`.
+    let applied = (try head.headers.set(name, fallback)) is .Ok(())
+    assert applied
+}
+
+/// Builds an `http.ResponseHead` for an in-order streaming SSR response with the same security
+/// headers as `web.http.page`, plus `X-Accel-Buffering: no` and no `Content-Encoding`.
+pub fn stream_head(tier: Tier, options: StreamOptions = StreamOptions {}) -> http.ResponseHead {
+    let status = if options.status >= 100u16 && options.status <= 599u16 { options.status } else { 500u16 }
+    let head = http.ResponseHead.new(status)
+    set_header_or_default(mut head, "Content-Type", "", "text/html; charset=utf-8")
+    set_header_or_default(mut head, "Cache-Control", options.cache_control, DEFAULT_CACHE_CONTROL)
+    set_header_or_default(mut head, "X-Accel-Buffering", "", "no")
+    set_header_or_default(mut head, "X-Content-Type-Options", "", "nosniff")
+    set_header_or_default(mut head, "Referrer-Policy", options.referrer_policy, DEFAULT_REFERRER_POLICY)
+    set_header_or_default(mut head, "X-Frame-Options", "", "DENY")
+    set_header_or_default(mut head, "Content-Security-Policy", options.csp, csp_for(tier))
+    head
+}
+
+/// Returns an `http.Outcome.Pull` configured with `stream_head(tier, options)` and `flight`.
+pub fn stream_outcome(
+    tier: Tier,
+    flight: http.FlightId,
+    options: StreamOptions = StreamOptions {},
+) -> http.Outcome {
+    http.Outcome.Pull { head: stream_head(tier, options), flight }
+}
+
+/// Drains up to `max_bytes` from `stream` into `out` and returns the matching `http.PullStep`.
+///
+/// - Returns `.More` when more buffered bytes remain in `stream` (so large chunks drain under
+///   `pkg/http` backpressure without waiting for a wake).
+/// - Returns `.Done` when all buffered bytes are drained and `stream` is closed (`finish`/`fail`).
+/// - Returns `.Wait` when all buffered bytes are drained and `stream` is still open, flushing
+///   whatever was just written into `out` (such as `<head>` and the initial shell) immediately.
+///
+/// Passing `max_bytes = 0` uses `DEFAULT_STREAM_CHUNK_BYTES` so callers cannot spin empty `.More`
+/// steps into `pkg/http`'s empty-pull limit; values above `MAX_STREAM_CHUNK_BYTES` are clamped to
+/// `MAX_STREAM_CHUNK_BYTES` (64 KiB) so a single chunk cannot overflow `pkg/http`'s 256 KiB queue.
+pub fn pull_page(
+    mut stream: web.PageStream,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64 = DEFAULT_STREAM_CHUNK_BYTES,
+) -> http.PullStep {
+    let limit = if max_bytes == 0u64 {
+        DEFAULT_STREAM_CHUNK_BYTES
+    } else if max_bytes > MAX_STREAM_CHUNK_BYTES {
+        MAX_STREAM_CHUNK_BYTES
+    } else {
+        max_bytes
+    }
+    let _ = stream.drain_into(mut out, limit)
+    if stream.pending_len() > 0u64 {
+        return .More
+    }
+    if stream.is_closed() {
+        .Done
+    } else {
+        .Wait
+    }
+}

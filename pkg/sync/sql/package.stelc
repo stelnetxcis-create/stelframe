@@ -1,0 +1,14 @@
+/// Portable `sql.Db`-backed multi-room sync store for `pkg/sync` (SQLite and PostgreSQL).
+Package {
+    name: "sync.sql"
+    src: "."
+    caps: [.Clock]
+    test_caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "sync" }
+        Dep { name: "sql", source: .Stelc, caps: [.Clock] }
+    ]
+    test_deps: [
+        Dep { name: "sql.sqlite", source: .Stelc, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

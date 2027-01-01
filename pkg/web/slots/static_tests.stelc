@@ -1,0 +1,85 @@
+/// Tests for `Template.trusted_static`, `Builder.class`/`id` fast paths, and `Instance.set_text_i64`/`u64`.
+namespace web.slots
+
+@derive(Copy, Eq, Show)
+priv enum SMsg { Dec, Inc }
+
+test "Template.trusted_static matches Template.Builder wire output" {
+    let b = Template.Builder.new(1u32)
+    b.open("div"); b.class("counter")
+    b.open("button"); b.class("btn"); let b_dec = b.element_slot(); b.text("-"); b.close()
+    b.open("span"); let b_val = b.text_slot(); b.close()
+    b.open("button"); b.class("btn"); let b_inc = b.element_slot(); b.text("+"); b.close()
+    b.close()
+    let built = b.finish()
+
+    let s_dec = ElementSlot.from_offset(1u32)
+    let s_val = TextSlot.from_offset(2u32)
+    let s_inc = ElementSlot.from_offset(3u32)
+    assert b_dec == s_dec
+    assert b_val == s_val
+    assert b_inc == s_inc
+    assert ChildSlot.from_offset(4u32).offset() == 4u32
+
+    let paths: Vec<Vec<u32>> = [[0u32], [1u32, 0u32], [2u32]]
+    let st = Template.trusted_static(1u32, built.html, move paths)
+    assert st.span() == built.span()
+    assert st.leaf
+    let no_texts: [str; 0] = []
+    assert st.render_html(no_texts) == built.html
+
+    let a1 = Arena.new<SMsg>()
+    let a2 = Arena.new<SMsg>()
+    let no_ts: [TextSlot; 0] = []
+    let bs1: [Binding; 2] = [a1.binding(b_dec, web.EV_CLICK, .Dec), a1.binding(b_inc, web.EV_CLICK, .Inc)]
+    let bs2: [Binding; 2] = [a2.binding(s_dec, web.EV_CLICK, .Dec), a2.binding(s_inc, web.EV_CLICK, .Inc)]
+    let i1 = built.spawn(web.ROOT_ID, no_ts, no_texts, bs1, mut a1)
+    let i2 = st.spawn(web.ROOT_ID, no_ts, no_texts, bs2, mut a2)
+    assert i1 == i2
+    assert a1.ops.encode() == a2.ops.encode()
+
+    let non_leaf = Template.trusted_static(2u32, "<ul></ul>", [], false)
+    assert !non_leaf.leaf
+    assert non_leaf.span() == 1u32
+}
+
+test "Template.Builder.class and id still escape values and ignore closed tags" {
+    let b = Template.Builder.new(1u32)
+    b.class("ignored")
+    b.id("ignored")
+    b.open("div")
+    b.class("a \"b\" <c>&d")
+    b.id("x\"y")
+    b.text("hi")
+    b.class("after-text")
+    b.close()
+    let t = b.finish()
+    assert t.html == "<div class=\"a &quot;b&quot; &lt;c&gt;&amp;d\" id=\"x&quot;y\">hi</div>"
+}
+
+test "Instance.set_text_i64/u64 and sync_text_i64/u64 match set_text and skip unchanged" {
+    let inst = Instance.from_raw(10u32, 2u32)
+    let slot = TextSlot.from_offset(1u32)
+    let o1 = web.OpBuffer.new()
+    let o2 = web.OpBuffer.new()
+    inst.set_text_i64(slot, std.i64.MIN, mut o1)
+    inst.set_text(slot, "${std.i64.MIN}", mut o2)
+    inst.set_text_u64(slot, std.u64.MAX, mut o1)
+    inst.set_text(slot, "${std.u64.MAX}", mut o2)
+    assert o1.encode() == o2.encode()
+
+    let o3 = web.OpBuffer.new()
+    let pi: i64 = 0i64
+    sync_text_i64(mut pi, 0i64, inst, slot, mut o3)
+    assert o3.is_empty()
+    sync_text_i64(mut pi, -42i64, inst, slot, mut o3)
+    assert pi == -42i64
+    assert o3.count == 1u32
+
+    let pu: u64 = 7u64
+    sync_text_u64(mut pu, 7u64, inst, slot, mut o3)
+    assert o3.count == 1u32
+    sync_text_u64(mut pu, 99u64, inst, slot, mut o3)
+    assert pu == 99u64
+    assert o3.count == 2u32
+}

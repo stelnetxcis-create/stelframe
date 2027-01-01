@@ -1,0 +1,553 @@
+/// Tests for opt-in browser hooks (`pkg/web/browser.stelc`), `OP_CMD_HOST` (47),
+/// `IN_HOST` (11), extended `PointerEvent`, `CloseEvent`/`ToggleEvent`/`ScrollEvent`,
+/// `data-bw-feat="host"`, and `View.mount` without `S: Wire`.
+namespace web
+
+@derive(Eq, Show, Default, Wire)
+priv struct BhState {
+    pub watch_media: bool = true
+    pub log: Vec<str> = []
+    pub last_epoch: i64 = 0i64
+    pub last_tz: i32 = 0i32
+    pub forbid_draw: bool = false
+}
+
+priv enum BhMsg {
+    Media(bool)
+    Resize(ResizeEvent)
+    Intersect(IntersectEvent)
+    Fonts
+    WinResize(ResizeEvent)
+    WinScroll(ScrollEvent)
+    WinBlur
+    WinKey(WindowKeyEvent)
+    WinPtr(PointerEvent)
+    WinWheel
+    WinTouch
+    Measured(Option<Rect>)
+    Vp(Viewport)
+    MeasuredAll(Vec<MeasuredRect>)
+    Stored(Option<str>)
+    Clip(bool)
+    Clock(ClockEvent)
+    StopMedia
+    RunCmds
+}
+
+priv fn bh_on(mut s: BhState, move m: BhMsg, mut c: Cmds<BhMsg>) {
+    match move m {
+        .Media(on) => s.log.push(if on { "media:1" } else { "media:0" }),
+        .Resize(e) => s.log.push("rz:${e.width.to_i32()}x${e.height.to_i32()}@${e.dpr.to_i32()}"),
+        .Intersect(e) => s.log.push(if e.visible { "io:1" } else { "io:0" }),
+        .Fonts => s.log.push("fonts"),
+        .WinResize(e) => s.log.push("wrz:${e.width.to_i32()}"),
+        .WinScroll(e) => s.log.push("wsc:${e.top.to_i32()}/${e.scroll_h.to_i32()}"),
+        .WinBlur => s.log.push("blur"),
+        .WinKey(e) => s.log.push("wk:${e.key.key}:${if e.in_editable { "1" } else { "0" }}${if e.in_control { "1" } else { "0" }}${if e.in_dialog { "1" } else { "0" }}"),
+        .WinPtr(e) => s.log.push("wp:${e.pointer_id}:${e.buttons}"),
+        .WinWheel => s.log.push("wheel"),
+        .WinTouch => s.log.push("touch"),
+        .Measured(opt) => match opt {
+            .Some(r) => s.log.push("m:${r.left.to_i32()},${r.top.to_i32()},${r.width.to_i32()},${r.height.to_i32()}"),
+            .None => s.log.push("m:none"),
+        },
+        .Vp(vp) => s.log.push("vp:${vp.width.to_i32()}x${vp.height.to_i32()}"),
+        .MeasuredAll(xs) => s.log.push("ma:${xs.len()}:${if xs.is_empty() { "" } else { xs[0u64].id.clone() }}"),
+        .Stored(opt) => match opt {
+            .Some(v) => s.log.push("st:${v}"),
+            .None => s.log.push("st:none"),
+        },
+        .Clip(ok) => s.log.push(if ok { "clip:1" } else { "clip:0" }),
+        .Clock(ck) => {
+            s.last_epoch = ck.epoch_ms
+            s.last_tz = ck.tz_offset_min
+            s.log.push("ck:${ck.hour}:${ck.minute}:${ck.second}.${ck.ms}@${ck.tz_offset_min}")
+        },
+        .StopMedia => {
+            s.watch_media = false
+            s.forbid_draw = true
+            c.skip_draw()
+        },
+        .RunCmds => {
+            let dlg = Id.root().child("dlg")
+            c.show_modal(dlg)
+            c.focus(dlg)
+            c.set_title("Hello")
+            c.set_doc_attr("data-theme", "dark")
+            c.set_doc_attr("onclick", "evil()")
+            c.set_doc_style("--gap", "8px")
+            c.scroll_to(0.0, 120.0)
+            c.scroll_into_view(.Id(dlg), block: .Center, smooth: true)
+            c.clock("now")
+        },
+    }
+}
+
+priv fn bh_listen(s: BhState, mut sub: Subs<BhMsg>) {
+    if s.watch_media {
+        sub.media("(min-width: 640px)") { on => .Media(on) }
+    }
+    sub.resize("box", .Select(".box")) { e => .Resize(e) }
+    sub.intersect("vis", .Root, threshold: 0.4) { e => .Intersect(e) }
+    sub.fonts_ready("f", .Fonts)
+    sub.window_resize { e => .WinResize(e) }
+    sub.window_scroll { e => .WinScroll(e) }
+    sub.window_blur(.WinBlur)
+    sub.window_key("k", capture: true) { move e => .WinKey(move e) }
+    sub.window_pointer_down { e => .WinPtr(e) }
+    sub.window_wheel(.WinWheel)
+    sub.window_touch_start(.WinTouch)
+    sub.measured("card") { r => .Measured(r) }
+    sub.viewport("vp") { vp => .Vp(vp) }
+    sub.measured_all("tabs") { move xs => .MeasuredAll(move xs) }
+    sub.storage("theme") { move v => .Stored(move v) }
+    sub.clipboard("cp") { ok => .Clip(ok) }
+    sub.clock("now") { ck => .Clock(ck) }
+}
+
+priv fn bh_draw(s: BhState, mut v: View<BhMsg>) {
+    assert !s.forbid_draw
+    v.span { v => v.text(std.text.join(s.log, "|")) }
+}
+
+priv fn bh_app() -> App<BhState, BhMsg> {
+    App.new("bh", bh_draw, bh_on).listen(bh_listen)
+}
+
+priv fn send_host_in(h: u64, kind: u8, key: str, payload: [u8]) -> Vec<u8> {
+    let w = WireOut.new()
+    w.u8(web.internal.IN_HOST); w.u8(kind); w.str(key); w.bytes(payload)
+    let out = Vec.filled<u8>(4096u64, 0u8)
+    let n = web.host.dispatch(bh_app(), web.internal.HOST_EVENT, h, 1u32, w.into_vec(), mut out)
+    out.view_of()[0u64..n].to_vec()
+}
+
+priv fn read_v32(buf: [u8], mut pos: u64) -> u32 {
+    let v: u32 = 0u32
+    let sh: u32 = 0u32
+    loop {
+        let b = buf[pos]
+        pos += 1u64
+        v = v | ((b & 127u8).to_u32() << sh)
+        if b < 128u8 { break }
+        sh += 7u32
+    }
+    v
+}
+
+priv fn collect_host_ops(patch: [u8]) -> Vec<(u8, Vec<u8>)> {
+    let r = WireIn.new(patch)
+    let _m = r.u32() ?? 0u32; let _v = r.u16() ?? 0u16; let _f = r.u16() ?? 0u16
+    let _ep = r.u32() ?? 0u32; let count = r.u32() ?? 0u32
+    let ops_len = (r.u32() ?? 0u32).to_u64()
+    let str_len = (r.u32() ?? 0u32).to_u64()
+    let bin_off = 24u64 + ops_len + str_len
+    let pos: u64 = 24u64
+    let out: Vec<(u8, Vec<u8>)> = []
+    for _i in 0..count.to_u64() {
+        let op = patch[pos]
+        pos += 1u64
+        if op == web.internal.OP_CMD_HOST {
+            let sub = patch[pos]; pos += 1u64
+            let off = read_v32(patch, mut pos).to_u64()
+            let len = read_v32(patch, mut pos).to_u64()
+            let data = if len == 0u64 { [] } else { patch[(bin_off + off)..(bin_off + off + len)].to_vec() }
+            out.push((sub, move data))
+        } else if op == web.internal.OP_CMD_FOCUS {
+            pos += 8u64
+        } else {
+            break
+        }
+    }
+    out
+}
+
+test "format_feat_mask and SSR data-bw-feat=host plus View.mount without S: Wire" {
+    assert format_feat_mask(0u8) == ""
+    assert format_feat_mask(FEAT_HOST) == "host"
+    assert format_feat_mask(FEAT_MOTION | FEAT_HOST) == "motion,host"
+    assert format_feat_mask(FEAT_MOTION | FEAT_NET | FEAT_HOST) == "motion,net,host"
+
+    let v = view_from_core<()>(ViewCore.new_ssr(512u64))
+    v.mount(bh_app(), src: "/bh.wasm")
+    let View { core, routed: _ } = v
+    let html = ViewCore.into_ssr_html(move core)
+    assert html.contains("data-bw-feat=\"host\"")
+
+    // Non-Wire state mounts cleanly for SSR (pairs with dispatch_prod).
+    let v2 = view_from_core<()>(ViewCore.new_ssr(256u64))
+    v2.mount(App.from("nw", nw_alpha_init, nw_draw, nw_on), src: "/nw.wasm")
+    let View { core: c2, routed: _ } = v2
+    let h2 = ViewCore.into_ssr_html(move c2)
+    assert h2.contains("data-bw-island=\"nw\"")
+    assert h2.contains("v=10")
+}
+
+test "Cmds browser hooks encode OP_CMD_HOST in order and reject unsafe doc attrs" {
+    let c = Cmds.new<()>()
+    let dlg = Id.root().child("dlg")
+    c.show_modal(dlg)
+    c.focus(dlg)
+    c.close_dialog(dlg, "saved")
+    c.show_popover(dlg)
+    c.hide_popover(dlg)
+    c.toggle_popover(dlg)
+    c.scroll_into_view(.Select(".row"), block: .Center, inline: .Start, smooth: true)
+    c.scroll_to(10.0, 200.0)
+    c.focus_target(.Doc("#sec"), prevent_scroll: true, ensure_tabindex: true)
+    c.set_pointer_capture(.Id(dlg), -7i32)
+    c.release_pointer_capture(.Root, 3i32)
+    c.set_doc_attr("data-color-scheme", "dark")
+    c.set_doc_attr("onClick", "bad()")
+    c.set_doc_attr("srcdoc", "<x>")
+    c.set_doc_attr("bad name", "1")
+    c.remove_doc_attr("data-color-scheme")
+    c.set_doc_style("--settle", "180ms")
+    c.set_title("App · Home")
+    c.measure("card", .Id(dlg))
+    c.measure_viewport("vp")
+    c.measure_all("tabs", "[role=tab]", doc: true)
+    c.storage_get("k")
+    c.storage_set("k", "v", kind: .Session)
+    c.storage_remove("k")
+    c.clipboard_write("hello", reply_key: "cp")
+    c.clock("now")
+
+    let st = Store.new()
+    let ops = OpBuffer.new()
+    let no_aims: [AimReq; 0] = []
+    let no_sse: [SseDecl; 0] = []
+    let no_tm: [TimerDecl; 0] = []
+    let no_sc: [ShortcutDecl; 0] = []
+    emit_effects(mut st, no_aims, no_sse, no_tm, no_sc, false, c.host, mut ops)
+    let patch = ops.encode()
+
+    // show_modal (OP_CMD_HOST) must precede focus (OP_CMD_FOCUS) in the opcode stream.
+    assert patch[24u64] == web.internal.OP_CMD_HOST
+    assert patch[25u64] == HC_DIALOG
+    let host_ops = collect_host_ops(patch)
+    // 26 calls minus 1 focus minus 3 rejected unsafe set_doc_attr = 22 OP_CMD_HOST ops.
+    assert host_ops.len() == 22u64
+    assert host_ops[0u64].0 == HC_DIALOG
+    assert host_ops[1u64].0 == HC_DIALOG
+    let dr = WireIn.new(host_ops[1u64].1)
+    assert dr.u64()? == dlg.raw()
+    assert dr.u8()? == 2u8
+    assert dr.str()? == "saved"
+
+    // Verify negative pointer_id round-trips through HC_POINTER_CAPTURE.
+    assert host_ops[8u64].0 == HC_POINTER_CAPTURE
+    let pr = WireIn.new(host_ops[8u64].1)
+    assert pr.u8()? == 0u8
+    assert pr.u64()? == dlg.raw()
+    assert pr.i32()? == -7i32
+    assert pr.bool()? == true
+}
+
+test "emit_host_subs diffs add/unchanged/remove and scopes keys cleanly" {
+    let st = Store.new()
+    let s1 = subs_collect<BhMsg>(false)
+    s1.media("(min-width: 640px)") { on => .Media(on) }
+    s1.scope("child", { move m => m }) { sub =>
+        sub.media("(min-width: 640px)") { on => .Media(on) }
+    }
+    let o1 = OpBuffer.new()
+    emit_host_subs(mut st, s1.core.host_decls, mut o1)
+    let h1 = collect_host_ops(o1.encode())
+    assert h1.len() == 2u64
+    assert h1[0u64].0 == HC_SUB_SET && h1[1u64].0 == HC_SUB_SET
+
+    // Identical second commit emits zero ops.
+    let o2 = OpBuffer.new()
+    emit_host_subs(mut st, s1.core.host_decls, mut o2)
+    assert o2.is_empty()
+
+    // Removing the scoped child emits one HC_SUB_DEL.
+    let s3 = subs_collect<BhMsg>(false)
+    s3.media("(min-width: 640px)") { on => .Media(on) }
+    let o3 = OpBuffer.new()
+    emit_host_subs(mut st, s3.core.host_decls, mut o3)
+    let h3 = collect_host_ops(o3.encode())
+    assert h3.len() == 1u64 && h3[0u64].0 == HC_SUB_DEL
+}
+
+test "IN_HOST routes declarative subs and one-shot replies through App.listen" {
+    let empty: [u8; 0] = []
+    let out = Vec.filled<u8>(4096u64, 0u8)
+    let h = web.host.dispatch(bh_app(), web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    let ow = WireOut.new(); ow.str("bh"); ow.u8(0u8); ow.bytes(empty)
+    assert web.host.dispatch(bh_app(), web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut out) == 1u64
+    let _ = web.host.dispatch(bh_app(), web.internal.HOST_COMMIT, h, 1u32, empty, mut out)
+
+    let _ = send_host_in(h, HK_MEDIA, scoped_key("", "(min-width: 640px)"), [1u8])
+    let rw = WireOut.new(); rw.f32(320.0); rw.f32(180.0); rw.f32(2.0)
+    let _ = send_host_in(h, HK_RESIZE, scoped_key("", "box"), rw.into_vec())
+    let iw = WireOut.new(); iw.u8(1u8); iw.f32(0.75)
+    let _ = send_host_in(h, HK_INTERSECT, scoped_key("", "vis"), iw.into_vec())
+    let _ = send_host_in(h, HK_FONTS_READY, scoped_key("", "f"), empty)
+    let kw = WireOut.new(); kw.str("ArrowDown"); kw.u8(1u8); kw.u8(5u8) // editable + dialog
+    let _ = send_host_in(h, HK_WIN_KEY, scoped_key("", "k"), kw.into_vec())
+    let mw = WireOut.new(); mw.u8(1u8); mw.f32(10.0); mw.f32(20.0); mw.f32(100.0); mw.f32(40.0)
+    let _ = send_host_in(h, HK_MEASURE, "card", mw.into_vec())
+    let sw = WireOut.new(); sw.u8(1u8); sw.str("dark")
+    let _ = send_host_in(h, HK_STORAGE, "theme", sw.into_vec())
+    let _ = send_host_in(h, HK_CLIPBOARD, "cp", [1u8])
+    let cw = WireOut.new(); cw.i64(1798440000250i64); cw.u16(0xffc4u16) // -60 min
+    cw.u8(9u8); cw.u8(30u8); cw.u8(15u8); cw.u16(250u16)
+    let last = send_host_in(h, HK_CLOCK, "now", cw.into_vec())
+    let txt = std.text.from_utf8_lossy(last)
+    assert txt.contains("media:1|rz:320x180@2|io:1|fonts|wk:ArrowDown:101|m:10,20,100,40|st:dark|clip:1|ck:9:30:15.250@-60")
+
+    let _ = web.host.dispatch(bh_app(), web.internal.HOST_CLOSE, h, 1u32, empty, mut out)
+}
+
+test "PointerEvent v3, CloseEvent, ToggleEvent, and ScrollEvent Wire round-trips" {
+    let pe = PointerEvent {
+        button: 2u8, x: 150.5, y: 80.0, kind: .Touch,
+        buttons: 3u16, pointer_id: -42i32,
+        local_x: 50.5, local_y: 30.0, width: 400.0, height: 120.0,
+        shift: true, ctrl: false, alt: true, meta: true,
+    }
+    assert decode<PointerEvent>(encode(pe))? == pe
+    assert encode_raw(pe).len() == 33u64
+
+    let ce = CloseEvent { return_value: "confirm" }
+    assert decode<CloseEvent>(encode(ce))? == ce
+    let te = ToggleEvent { open: true }
+    assert decode<ToggleEvent>(encode(te))? == te
+    let se = ScrollEvent { top: 12.5, left: 4.0, scroll_h: 900.0, client_h: 300.0 }
+    assert decode<ScrollEvent>(encode(se))? == se
+}
+
+// ── v4.2b Slice 2 tests ──────────────────────────────────────────────────────
+
+@derive(Eq, Show, Default, Wire)
+priv struct S2State {
+    pub run_raf: bool = true
+    pub log: Vec<str> = []
+    pub last_now: f64 = 0.0
+}
+
+priv enum S2Msg {
+    Raf(FrameEvent)
+    Once(FrameEvent)
+    Topic(str)
+    Any(BroadcastMsg)
+    Audio(str)
+    Gpu(GpuContextEvent)
+    Words(Vec<WordRect>)
+    Key(WindowKeyEvent)
+}
+
+priv fn s2_on(mut s: S2State, move m: S2Msg, mut c: Cmds<S2Msg>) {
+    match move m {
+        .Raf(e) => {
+            s.last_now = e.now_ms
+            s.log.push("raf:${e.dt_ms.to_i32()}:${e.vw.to_i32()}x${e.vh.to_i32()}@${e.dpr.to_i32()}:${e.scroll_y.to_i32()}")
+        },
+        .Once(e) => s.log.push("once:${e.now_ms.to_i64()}:${e.dt_ms.to_i32()}"),
+        .Topic(d) => s.log.push("bc:${d}"),
+        .Any(bm) => s.log.push("bca:${bm.topic}=${bm.data}"),
+        .Audio(msg) => s.log.push("au:${msg}"),
+        .Gpu(ev) => s.log.push("gpu:${ev.selector}:${if ev.lost { "1" } else { "0" }}"),
+        .Words(ws) => {
+            let first = if ws.is_empty() { "" } else { "${ws[0u64].index}:${ws[0u64].rect.left.to_i32()}:${ws[0u64].text}" }
+            s.log.push("tw:${ws.len()}:${first}")
+        },
+        .Key(e) => {
+            if e.key.key == "k" {
+                c.prevent_default()
+                c.stop_propagation()
+                c.skip_draw()
+            }
+        },
+    }
+}
+
+priv fn s2_listen(s: S2State, mut sub: Subs<S2Msg>) {
+    if s.run_raf {
+        sub.animation_frame { e => .Raf(e) }
+    }
+    sub.frame("f1") { e => .Once(e) }
+    sub.broadcast("theme") { move d => .Topic(move d) }
+    sub.broadcasts { move bm => .Any(move bm) }
+    sub.audio_msg { move msg => .Audio(move msg) }
+    sub.gpu_context { move ev => .Gpu(move ev) }
+    sub.text_words("hero") { move ws => .Words(move ws) }
+    sub.window_key("k") { move e => .Key(move e) }
+}
+
+priv fn s2_draw(s: S2State, mut v: View<S2Msg>) {
+    v.span { v => v.text(std.text.join(s.log, "|")) }
+}
+
+priv fn s2_never_draw(_s: S2State, mut _v: View<S2Msg>) {
+    assert false
+}
+
+priv fn s2_tick(mut _s: S2State, _dt: f32, mut _f: Frame) -> bool { false }
+
+priv fn s2_app() -> App<S2State, S2Msg> {
+    App.new("s2", s2_draw, s2_on).listen(s2_listen)
+}
+
+priv fn s2_send(h: u64, kind: u8, key: str, payload: [u8]) -> Vec<u8> {
+    let w = WireOut.new()
+    w.u8(web.internal.IN_HOST); w.u8(kind); w.str(key); w.bytes(payload)
+    let out = Vec.filled<u8>(4096u64, 0u8)
+    let n = web.host.dispatch(s2_app(), web.internal.HOST_EVENT, h, 1u32, w.into_vec(), mut out)
+    out.view_of()[0u64..n].to_vec()
+}
+
+test "Slice 2 Cmds encode OP_CMD_HOST, validate attrs/URLs, and support host_count/clear" {
+    let c = Cmds.new<u32>()
+    assert c.host_count() == 0u64
+    let r1 = c.fetch(Request.get("/a"))
+    c.send(7u32)
+    c.skip_draw()
+    assert c.host_count() == 1u64
+    assert c.is_skip_draw()
+    c.clear()
+    assert c.host_count() == 0u64
+    assert c.queued.is_empty()
+    assert !c.is_skip_draw()
+    let r2 = c.fetch(Request.get("/b"))
+    assert r2.raw() > r1.raw()
+    c.clear()
+
+    // Valid commands (12 total)
+    c.request_frame("f1")
+    c.broadcast("theme", "dark", sticky: true)
+    c.boot_island("player", topic: "play", data: "track-1")
+    c.set_style(.Select(".box"), "--x", "12px")
+    c.set_style_all(".item", "opacity", "", doc: true)
+    c.set_attr(.Root, "href", "https://example.com/ok")
+    c.remove_attr(.Doc("#a"), "data-open")
+    c.set_attr_all("a.ext", "data-kind", "ext", doc: true)
+    c.remove_attr_all("a.ext", "aria-busy")
+    c.load_style("dyn-css", " /assets/extra.css ")
+    c.unload_style("dyn-css")
+    c.text_words("hero", "split\n.hero\n\n50\nw")
+    assert c.host_count() == 12u64
+
+    // Rejected unsafe / empty commands (must add 0)
+    c.set_style(.Root, "", "1px")
+    c.set_style_all("", "color", "red")
+    c.set_style_all(".x", "", "red")
+    c.set_attr(.Root, "onclick", "x()")
+    c.set_attr(.Root, "srcdoc", "<p>")
+    c.set_attr(.Root, "bad name", "1")
+    c.set_attr(.Root, "href", "javascript:alert(1)")
+    c.set_attr(.Root, "SRC", "data:text/html,x")
+    c.set_attr(.Root, "xlink:href", "vbscript:x")
+    c.remove_attr(.Root, "onerror")
+    c.set_attr_all(".x", "href", "java\tscript:alert(1)")
+    c.set_attr_all("", "data-a", "1")
+    c.remove_attr_all(".x", "srcdoc")
+    c.remove_attr_all("", "data-a")
+    c.load_style("", "/ok.css")
+    c.load_style("s", "javascript:alert(1)")
+    c.load_style("s", "//evil.example/a.css")
+    c.load_style("s", "/\\evil.example/a.css")
+    c.load_style("s", "data:text/css,body{}")
+    c.load_style("s", std.text.from_utf8_lossy(['/', 'a', 10u8, 'b']))
+    c.unload_style("")
+    assert c.host_count() == 12u64
+
+    let st = Store.new()
+    let ops = OpBuffer.new()
+    let no_aims: [AimReq; 0] = []
+    let no_sse: [SseDecl; 0] = []
+    let no_tm: [TimerDecl; 0] = []
+    let no_sc: [ShortcutDecl; 0] = []
+    emit_effects(mut st, no_aims, no_sse, no_tm, no_sc, false, c.host, mut ops)
+    let host_ops = collect_host_ops(ops.encode())
+    assert host_ops.len() == 12u64
+    assert host_ops[0u64].0 == HC_RAF_ONCE
+    assert host_ops[1u64].0 == HC_BROADCAST
+    assert host_ops[2u64].0 == HC_BOOT_ISLAND
+    assert host_ops[3u64].0 == HC_SET_STYLE
+    assert host_ops[4u64].0 == HC_SET_STYLE_ALL
+    assert host_ops[5u64].0 == HC_SET_ATTR
+    assert host_ops[6u64].0 == HC_SET_ATTR
+    assert host_ops[7u64].0 == HC_SET_ATTR_ALL
+    assert host_ops[8u64].0 == HC_SET_ATTR_ALL
+    assert host_ops[9u64].0 == HC_STYLE_LINK
+    assert host_ops[10u64].0 == HC_STYLE_LINK
+    assert host_ops[11u64].0 == HC_TEXT_WORDS
+
+    let br = WireIn.new(host_ops[1u64].1)
+    assert br.str()? == "theme"
+    assert br.str()? == "dark"
+    assert br.bool()? == true
+
+    let lr = WireIn.new(host_ops[9u64].1)
+    assert lr.str()? == "dyn-css"
+    assert lr.bool()? == true
+    assert lr.str()? == "/assets/extra.css"
+}
+
+test "Slice 2 Subs route frames, broadcasts, cap callbacks, text_words, and event_ctrl" {
+    // audio_msg and gpu_context must NOT set wants_host.
+    let cap_sub = subs_collect<S2Msg>(true)
+    cap_sub.audio_msg { move m => .Audio(move m) }
+    cap_sub.gpu_context { move e => .Gpu(move e) }
+    assert !cap_sub.core.wants_host
+
+    let empty: [u8; 0] = []
+    let out = Vec.filled<u8>(4096u64, 0u8)
+    let h = web.host.dispatch(s2_app(), web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    let ow = WireOut.new(); ow.str("s2"); ow.u8(0u8); ow.bytes(empty)
+    assert web.host.dispatch(s2_app(), web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut out) == 1u64
+    let _ = web.host.dispatch(s2_app(), web.internal.HOST_COMMIT, h, 1u32, empty, mut out)
+
+    let fw = WireOut.new()
+    fw.f64(1234.5); fw.f32(16.0); fw.f32(2.0); fw.f32(1280.0); fw.f32(720.0); fw.f32(45.0)
+    let fp = fw.into_vec()
+    assert fp.len() == 28u64
+    let _ = s2_send(h, HK_RAF, scoped_key("", ""), fp)
+    let _ = s2_send(h, HK_RAF_ONCE, "f1", fp)
+
+    let bw = WireOut.new(); bw.str("dark")
+    let _ = s2_send(h, HK_BROADCAST, scoped_key("", "theme"), bw.into_vec())
+    let baw = WireOut.new(); baw.str("nav"); baw.str("/docs")
+    let _ = s2_send(h, HK_BROADCAST_ALL, scoped_key("", ""), baw.into_vec())
+
+    let _ = s2_send(h, HK_AUDIO_MSG, "", std.bytes.of_str("r"))
+    let _ = s2_send(h, HK_GPU_CONTEXT, "#gl", [1u8])
+    let _ = s2_send(h, HK_GPU_CONTEXT, "#gl2", [0u8])
+
+    let ww = WireOut.new()
+    ww.u32(2u32)
+    ww.u32(0u32); ww.f32(10.0); ww.f32(20.0); ww.f32(30.0); ww.f32(14.0); ww.str("Hello")
+    ww.u32(1u32); ww.f32(44.0); ww.f32(20.0); ww.f32(35.0); ww.f32(14.0); ww.str("world")
+    let last = s2_send(h, HK_TEXT_WORDS, "hero", ww.into_vec())
+    let txt = std.text.from_utf8_lossy(last)
+    assert txt.contains("raf:16:1280x720@2:45|once:1234:16|bc:dark|bca:nav=/docs|au:r|gpu:#gl:1|gpu:#gl2:0|tw:2:0:10:Hello")
+
+    // Conditional prevent_default + stop_propagation emit OP_CMD_EVENT_CTRL even with skip_draw.
+    let kw = WireOut.new(); kw.str("k"); kw.u8(0u8); kw.u8(0u8)
+    let kp = s2_send(h, HK_WIN_KEY, scoped_key("", "k"), kw.into_vec())
+    assert kp.len() >= 28u64
+    assert kp[24u64] == web.internal.OP_CMD_EVENT_CTRL && kp[25u64] == 1u8
+    assert kp[26u64] == web.internal.OP_CMD_EVENT_CTRL && kp[27u64] == 2u8
+
+    let _ = web.host.dispatch(s2_app(), web.internal.HOST_CLOSE, h, 1u32, empty, mut out)
+}
+
+test "MountOptions.client_only skips draw and keeps data-bw-feat; Head.body_style escapes" {
+    let app = App.new("co", s2_never_draw, s2_on).listen(s2_listen).tick(s2_tick)
+    let v = view_from_core<()>(ViewCore.new_ssr(256u64))
+    v.mount(move app, src: "/co.wasm", client_only: true)
+    let View { core, routed: _ } = v
+    let html = ViewCore.into_ssr_html(move core)
+    assert html.contains("data-bw-island=\"co\"")
+    assert html.contains("data-bw-feat=\"motion,host\"")
+    assert html.ends_with("></div>")
+
+    let plain = page(Head { title: "T" }) { _v => }
+    assert plain.contains("</head><body>")
+
+    let styled = page(Head { title: "T", body_style: "background:#000;content:\"a&b\"" }) { _v => }
+    assert styled.contains("</head><body style=\"background:#000;content:&quot;a&amp;b&quot;\">")
+}

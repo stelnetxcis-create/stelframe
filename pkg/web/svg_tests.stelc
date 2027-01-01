@@ -1,0 +1,292 @@
+/// Tests for SVG and MathML namespace tracking in `Reconciler`, template-cloning
+/// suppression inside foreign namespaces, case-sensitive SVG tags/attrs, SSR, and hydration.
+namespace web
+
+@derive(Eq, Show)
+priv struct CreatedEl {
+    pub id: u32
+    pub ns: u8
+    pub tag: str
+}
+
+priv struct SvgOpLog {
+    pub created: Vec<CreatedEl>
+    pub adopted: Vec<(u32, str)>
+    pub attrs: Vec<(u32, str, str)>
+    pub def_tpls: Vec<str>
+    pub clones: u32
+}
+
+priv fn decode_svg_ops(ops: OpBuffer) -> SvgOpLog {
+    let body = ops.body.view_of()
+    let p: u64 = 0u64
+    let log = SvgOpLog { created: [], adopted: [], attrs: [], def_tpls: [], clones: 0u32 }
+    while p < body.len() {
+        let op = body[p]
+        p += 1u64
+        if op == web.internal.OP_CREATE_EL {
+            let id = t_u32(body, p); p += 4u64
+            let tag = t_sref_ascii(ops, mut p)
+            p += 8u64
+            log.created.push(CreatedEl { id, ns: web.internal.NS_HTML, tag: move tag })
+        } else if op == web.internal.OP_CREATE_EL_NS {
+            let id = t_u32(body, p); p += 4u64
+            let ns = body[p]; p += 1u64
+            let tag = t_sref_ascii(ops, mut p)
+            p += 8u64
+            log.created.push(CreatedEl { id, ns, tag: move tag })
+        } else if op == web.internal.OP_CREATE_TEXT || op == web.internal.OP_SET_TEXT || op == web.internal.OP_DEL_ATTR {
+            p += 4u64
+            let _ = t_sref_ascii(ops, mut p)
+        } else if op == web.internal.OP_DEF_TEMPLATE {
+            p += 4u64
+            let html = t_sref_ascii(ops, mut p)
+            log.def_tpls.push(move html)
+        } else if op == web.internal.OP_CLONE_SEQ {
+            p += 16u64
+            log.clones += 1u32
+        } else if op == web.internal.OP_APPEND {
+            p += 8u64
+        } else if op == web.internal.OP_INSERT_BEFORE {
+            p += 12u64
+        } else if op == web.internal.OP_REMOVE || op == web.internal.OP_CLEAR_CHILDREN {
+            p += 4u64
+        } else if op == web.internal.OP_SET_ATTR {
+            let id = t_u32(body, p); p += 4u64
+            let k = t_sref_ascii(ops, mut p)
+            let v = t_sref_ascii(ops, mut p)
+            log.attrs.push((id, move k, move v))
+        } else if op == web.internal.OP_ADOPT_EL {
+            let id = t_u32(body, p); p += 12u64
+            let tag = t_sref_ascii(ops, mut p)
+            p += 8u64
+            log.adopted.push((id, move tag))
+        } else if op == web.internal.OP_ADOPT_TEXT {
+            p += 12u64
+            let _ = t_sref_ascii(ops, mut p)
+        } else if op == web.internal.OP_CLEAR_ROOT {
+            ()
+        } else {
+            assert false
+        }
+    }
+    log
+}
+
+priv fn build_svg_tree(body: (mut View<()>) -> ()) -> Tree {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    body(mut v)
+    v.core.tree
+}
+
+priv fn has_attr(log: SvgOpLog, name: str, val: str) -> bool {
+    for i in 0..log.attrs.len() {
+        if log.attrs[i].1 == name && log.attrs[i].2 == val { return true }
+    }
+    false
+}
+
+priv fn draw_chart(mut v: View<()>, extra_path: bool, extra_html: bool) {
+    v.div { v =>
+        v.el("a") { v => v.attr("href", "/home"); v.text("home") }
+        v.el("title") { v => v.text("html-title") }
+        v.el("svg", class: "chart") { v =>
+            v.attr("viewBox", "0 0 100 40")
+            v.attr("preserveAspectRatio", "xMidYMid meet")
+            v.el("title") { v => v.text("svg-title") }
+            v.el("defs") { v =>
+                v.el("linearGradient") { v =>
+                    v.attr("id", "g1")
+                    v.attr("gradientUnits", "userSpaceOnUse")
+                    v.el("stop") { v => v.attr("offset", "0%") }
+                }
+                v.el("clipPath") { v =>
+                    v.attr("id", "c1")
+                    v.el("rect") { v => v.attr("width", "100") }
+                }
+            }
+            v.el("a") { v =>
+                v.attr("href", "#pt")
+                v.el("path") { v =>
+                    v.attr("d", "M0 20 L100 10")
+                    v.attr("stroke-width", "2")
+                    v.attr("pathLength", "1")
+                }
+            }
+            v.el("foreignObject") { v =>
+                v.div { v =>
+                    v.el("a") { v => v.attr("href", "/in"); v.text("in") }
+                    v.el("svg") { v =>
+                        v.el("circle") { v => v.attr("r", "4") }
+                    }
+                    if extra_html {
+                        v.span { v => v.text("added") }
+                    }
+                }
+            }
+            if extra_path {
+                v.el("path") { v => v.attr("d", "M0 0 L10 10") }
+            }
+        }
+    }
+    v.el("math") { v =>
+        v.el("mrow") { v =>
+            v.el("mi") { v => v.text("x") }
+        }
+    }
+    v.span { v => v.text("after") }
+}
+
+test "diff tracks SVG, MathML, foreignObject reset, nested svg, and shared a/title tags" {
+    let rec = Reconciler.new()
+    let ops = OpBuffer.new()
+    Reconciler.commit(mut rec, build_svg_tree({ v => draw_chart(mut v, false, false) }), mut ops)
+    let log = decode_svg_ops(ops)
+
+    let h = web.internal.NS_HTML
+    let s = web.internal.NS_SVG
+    let m = web.internal.NS_MATH
+    let want: [(u8, str); 20] = [
+        (h, "div"),
+        (h, "a"),
+        (h, "title"),
+        (s, "svg"),
+        (s, "title"),
+        (s, "defs"),
+        (s, "linearGradient"),
+        (s, "stop"),
+        (s, "clipPath"),
+        (s, "rect"),
+        (s, "a"),
+        (s, "path"),
+        (s, "foreignObject"),
+        (h, "div"),
+        (h, "a"),
+        (s, "svg"),
+        (s, "circle"),
+        (m, "math"),
+        (m, "mrow"),
+        (m, "mi"),
+    ]
+    assert log.created.len() == 21u64
+    for i in 0..want.len() {
+        assert log.created[i].ns == want[i].0
+        assert log.created[i].tag == want[i].1
+    }
+    assert log.created[20u64].ns == h
+    assert log.created[20u64].tag == "span"
+
+    assert has_attr(log, "class", "chart")
+    assert has_attr(log, "viewBox", "0 0 100 40")
+    assert has_attr(log, "preserveAspectRatio", "xMidYMid meet")
+    assert has_attr(log, "gradientUnits", "userSpaceOnUse")
+    assert has_attr(log, "stroke-width", "2")
+    assert has_attr(log, "pathLength", "1")
+
+    // Incremental patch inserts an SVG <path> and an HTML <span> inside <foreignObject>.
+    Reconciler.commit(mut rec, build_svg_tree({ v => draw_chart(mut v, true, true) }), mut ops)
+    let patch = decode_svg_ops(ops)
+    assert patch.created.len() == 2u64
+    assert patch.created[0u64].ns == h && patch.created[0u64].tag == "span"
+    assert patch.created[1u64].ns == s && patch.created[1u64].tag == "path"
+}
+
+test "diff skips HTML template cloning for fragments inside svg and math, keeps it in HTML" {
+    let rec = Reconciler.new()
+    let ops = OpBuffer.new()
+    let t = build_svg_tree({ v =>
+        v.el("svg") { v =>
+            for i in 0..5u32 {
+                v.el("g") { v =>
+                    v.el("path") { v => v.attr("d", "M0 0") }
+                    v.el("text") { v => v.text("p${i}") }
+                }
+            }
+        }
+        v.el("math") { v =>
+            for i in 0..4u32 {
+                v.el("mrow") { v =>
+                    v.el("mi") { v => v.text("x${i}") }
+                }
+            }
+        }
+    })
+    Reconciler.commit(mut rec, move t, mut ops)
+    let log = decode_svg_ops(ops)
+    assert log.def_tpls.is_empty()
+    assert log.clones == 0u32
+    // 1 svg + 5*(g, path, text) = 16 SVG, 1 math + 4*(mrow, mi) = 9 MathML.
+    assert log.created.len() == 25u64
+    for i in 0..16u64 { assert log.created[i].ns == web.internal.NS_SVG }
+    for i in 16u64..25u64 { assert log.created[i].ns == web.internal.NS_MATH }
+
+    // 4+ sibling <svg>-rooted icons in HTML still clone via <template> (starts with <svg>).
+    let rec2 = Reconciler.new()
+    let ops2 = OpBuffer.new()
+    let t2 = build_svg_tree({ v =>
+        v.div { v =>
+            for _i in 0..4u32 {
+                v.el("svg") { v =>
+                    v.attr("viewBox", "0 0 16 16")
+                    v.el("g") { v =>
+                        v.el("path") { v => v.attr("d", "M1 1") }
+                    }
+                }
+            }
+        }
+    })
+    Reconciler.commit(mut rec2, move t2, mut ops2)
+    let log2 = decode_svg_ops(ops2)
+    assert log2.def_tpls.len() == 1u64
+    assert log2.def_tpls[0u64].starts_with("<svg viewBox=\"0 0 16 16\">")
+    assert log2.clones == 4u32
+
+    // 4+ sibling HTML rows inside <foreignObject> still clone via <template>.
+    let rec3 = Reconciler.new()
+    let ops3 = OpBuffer.new()
+    let t3 = build_svg_tree({ v =>
+        v.el("svg") { v =>
+            v.el("foreignObject") { v =>
+                for i in 0..4u32 {
+                    v.div { v => v.span { v => v.text("r${i}") } }
+                }
+            }
+        }
+    })
+    Reconciler.commit(mut rec3, move t3, mut ops3)
+    let log3 = decode_svg_ops(ops3)
+    assert log3.def_tpls.len() == 1u64
+    assert log3.clones == 4u32
+}
+
+test "SVG SSR preserves case-sensitive tags/attrs and matches render_tree_html; adopt then patch keeps ns" {
+    let ssr = render_html({ v => draw_chart(mut v, false, false) })
+    let tree = build_svg_tree({ v => draw_chart(mut v, false, false) })
+    let tb = std.bytes.Bytes.new()
+    render_tree_html(tree, mut tb)
+    assert ssr == std.text.from_utf8_lossy(tb.view_of())
+    assert ssr.contains("<svg class=\"chart\" viewBox=\"0 0 100 40\" preserveAspectRatio=\"xMidYMid meet\">")
+    assert ssr.contains("<linearGradient id=\"g1\" gradientUnits=\"userSpaceOnUse\"><stop offset=\"0%\"></stop></linearGradient>")
+    assert ssr.contains("<clipPath id=\"c1\"><rect width=\"100\"></rect></clipPath>")
+    assert ssr.contains("stroke-width=\"2\" pathLength=\"1\"")
+    assert ssr.contains("<foreignObject><div>")
+    assert ssr.contains("<math><mrow><mi>x</mi></mrow></math>")
+
+    let rec = Reconciler.new()
+    let ops = OpBuffer.new()
+    Reconciler.adopt(mut rec, move tree, mut ops)
+    let adopted = decode_svg_ops(ops)
+    assert adopted.created.is_empty()
+    assert adopted.adopted.len() == 21u64
+    assert adopted.adopted[3u64].1 == "svg"
+    assert adopted.adopted[6u64].1 == "linearGradient"
+    assert adopted.adopted[8u64].1 == "clipPath"
+    assert adopted.adopted[12u64].1 == "foreignObject"
+
+    // Patching after SSR adoption still creates new SVG children with NS_SVG.
+    Reconciler.commit(mut rec, build_svg_tree({ v => draw_chart(mut v, true, true) }), mut ops)
+    let patch = decode_svg_ops(ops)
+    assert patch.created.len() == 2u64
+    assert patch.created[0u64].ns == web.internal.NS_HTML && patch.created[0u64].tag == "span"
+    assert patch.created[1u64].ns == web.internal.NS_SVG && patch.created[1u64].tag == "path"
+}

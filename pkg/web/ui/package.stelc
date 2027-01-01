@@ -1,0 +1,11 @@
+/// Opt-in headless, accessible UI component kit with optional `@layer` CSS.
+/// Pure `caps: []`, zero FFI/unsafe, `std.Storable` state, and zero bytes when unused.
+Package {
+    name: "web.ui"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "web" }
+    ]
+}

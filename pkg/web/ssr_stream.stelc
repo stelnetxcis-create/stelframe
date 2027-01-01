@@ -1,0 +1,234 @@
+/// Pure in-order streaming SSR document framing (`page_head`, `page_tail`, `render_chunk`)
+/// and buffered `PageStream` with validated, LIFO-closed shell wrapper tags.
+///
+/// Reuses `write_page_head` and `ViewCore` SSR directly so
+/// `page_head(h) ++ render_chunk(body) ++ page_tail(h)` matches `page_bytes(h, body)`
+/// byte-for-byte on both native and `wasm32`, with `caps: []`, zero `unsafe`, and zero FFI.
+/// Adds no inline `<script>` tags of its own, so strict per-tier CSP policies pass unchanged.
+namespace web
+
+priv const PAGE_TAIL: str = "</body></html>"
+priv const STREAM_COMPACT_MIN: u64 = 4096u64
+
+/// Renders `<!doctype html><html ...><head>...</head><body...>` into a UTF-8 byte buffer,
+/// matching the prefix emitted by `page_bytes` byte-for-byte (including Capo.js `<head>` order).
+///
+/// Because `<head>` is flushed before the body is rendered, declare stylesheets, preloads,
+/// and any runtime `<script>` tags in `head` up front.
+pub fn page_head(head: Head) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    write_page_head(head, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Renders the closing document suffix (`</body></html>`) into a UTF-8 byte buffer,
+/// matching the suffix emitted by `page_bytes` byte-for-byte.
+///
+/// Runtime scripts declared on `Head` are emitted inside `<head>` by `page_head`.
+pub fn page_tail(_head: Head) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(PAGE_TAIL.len())
+    out.push_str(PAGE_TAIL)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Renders an SSR HTML fragment directly into a UTF-8 byte buffer with zero `Tree` allocation
+/// on native targets and no extra UTF-8 re-validation.
+pub fn render_chunk(body: (mut View<()>) -> ()) -> Vec<u8> {
+    let v = view_from_core<()>(ViewCore.new_ssr(1024u64))
+    body(mut v)
+    let View { core, routed: _ } = v
+    ViewCore.into_ssr_bytes(move core)
+}
+
+priv fn is_void_tag_ci(tag: str) -> bool {
+    let n = tag.len()
+    if n < 2u64 || n > 6u64 { return false }
+    let lower = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        lower.push_byte(to_lower_ascii(tag.byte(i)))
+    }
+    is_void_tag(std.bytes.Bytes.into_str_lossy(move lower))
+}
+
+priv fn is_safe_shell_tag(tag: str) -> bool {
+    if !is_safe_tag_name(tag) { return false }
+    if is_void_tag_ci(tag) || is_raw_text_tag(tag) { return false }
+    for banned in [
+        "html", "head", "body", "iframe", "noembed",
+        "noframes", "noscript", "xmp", "plaintext", "template",
+        "select", "option", "optgroup",
+    ] {
+        if eq_ci(tag, banned) { return false }
+    }
+    true
+}
+
+priv fn write_shell_attr(mut out: std.bytes.Bytes, name: str, val: str) {
+    if !is_safe_attr_name(name) { return }
+    if is_url_attr(name) {
+        if !is_safe_url(val) || has_ascii_control(val) { return }
+        ssr_write_attr_raw(mut out, name, val)
+        return
+    }
+    if eq_ci(name, "sandbox") {
+        ssr_write_attr_raw(mut out, "sandbox", sanitize_sandbox(val))
+        return
+    }
+    ssr_write_attr_raw(mut out, name, val)
+}
+
+priv fn append_chunk(mut out: std.bytes.Bytes, body: (mut View<()>) -> ()) {
+    let v = view_from_core<()>(ViewCore.new_ssr(1024u64))
+    body(mut v)
+    ViewCore.flush_ssr(mut v.core)
+    if !v.core.ssr.out.is_empty() {
+        out.push_bytes(v.core.ssr.out.view_of())
+    }
+}
+
+/// Buffered, in-order streaming HTML document writer.
+///
+/// `PageStream.new` queues the full `<head>` and opening `<body>` immediately so callers can
+/// append an initial shell (`chunk` / `open_tag`), drain and flush it over the wire, stream
+/// later sections in order, and finish with `finish` (or `fail` on a mid-stream error).
+/// Unclosed shell wrapper tags opened via `open_tag` are always closed in LIFO order before
+/// `</body></html>`. Contains no bare `fn` pointers (`std.Storable`). Producers streaming faster
+/// than a slow client should check `pending_len()` to apply backpressure.
+pub struct PageStream {
+    priv buf: std.bytes.Bytes
+    priv pos: u64
+    priv open_tags: Vec<str>
+    priv closed: bool
+}
+
+priv fn compact_stream(mut s: PageStream) {
+    if s.pos == 0u64 { return }
+    let len = s.buf.len()
+    if s.pos >= len {
+        s.buf.clear()
+        s.pos = 0u64
+        return
+    }
+    if s.pos >= STREAM_COMPACT_MIN && s.pos * 2u64 >= len {
+        let rem = len - s.pos
+        s.buf.copy_within(0u64, s.pos, rem)
+        s.buf.truncate(rem)
+        s.pos = 0u64
+    }
+}
+
+/// Creates a new stream pre-loaded with `<!doctype html><html ...><head>...</head><body...>`.
+pub fn PageStream.new(head: Head) -> PageStream {
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    write_page_head(head, mut buf)
+    PageStream { buf, pos: 0u64, open_tags: [], closed: false }
+}
+
+/// Opens a validated shell wrapper element (such as `main`, `div`, or `section`) that stays
+/// open across subsequent `chunk` calls until `close_tag`, `finish`, or `fail`.
+///
+/// Unsafe tag names, void elements, raw-text elements (`script`, `style`, `textarea`, `title`),
+/// document-root elements (`html`, `head`, `body`), and inert/embedded contexts (`iframe`,
+/// `template`, `noscript`, `noembed`, `noframes`, `xmp`, `plaintext`), and `select`/`option`/`optgroup`
+/// are ignored. Attributes are deduplicated (case-insensitive, last wins), filtered, and escaped
+/// (`on*`, `srcdoc`, and unsafe or control-byte URLs are dropped; `sandbox` is sanitized).
+/// No-op once closed.
+pub fn PageStream.open_tag(mut s: PageStream, tag: str, attrs: [(str, str)] = []) {
+    if s.closed || !is_safe_shell_tag(tag) { return }
+    compact_stream(mut s)
+    s.buf.push_byte('<')
+    s.buf.push_str(tag)
+    for i in 0..attrs.len() {
+        let (k, val) = attrs[i]
+        let shadowed = for j in (i + 1u64)..attrs.len() {
+            let (k2, _) = attrs[j]
+            if eq_ci(k, k2) { break true }
+        } else { false }
+        if !shadowed {
+            write_shell_attr(mut s.buf, k, val)
+        }
+    }
+    s.buf.push_byte('>')
+    s.open_tags.push(tag.clone())
+}
+
+/// Closes the most recently opened shell wrapper tag. No-op when none is open or once closed.
+pub fn PageStream.close_tag(mut s: PageStream) {
+    if s.closed { return }
+    if (try s.open_tags.pop()) is .Ok(tag) {
+        compact_stream(mut s)
+        s.buf.push_str("</")
+        s.buf.push_str(tag)
+        s.buf.push_byte('>')
+    }
+}
+
+/// Returns the number of currently open shell wrapper tags.
+pub fn PageStream.open_depth(s: PageStream) -> u64 {
+    s.open_tags.len()
+}
+
+/// Renders an escaped HTML fragment via `View<()>` and appends it to the pending buffer.
+/// No-op once `finish` or `fail` has been called.
+pub fn PageStream.chunk(mut s: PageStream, body: (mut View<()>) -> ()) {
+    if s.closed { return }
+    compact_stream(mut s)
+    append_chunk(mut s.buf, body)
+}
+
+/// Closes all remaining open shell wrapper tags in LIFO order, appends `</body></html>`,
+/// and marks the stream closed. Idempotent.
+pub fn PageStream.finish(mut s: PageStream) {
+    if s.closed { return }
+    compact_stream(mut s)
+    while (try s.open_tags.pop()) is .Ok(tag) {
+        s.buf.push_str("</")
+        s.buf.push_str(tag)
+        s.buf.push_byte('>')
+    }
+    s.buf.push_str(PAGE_TAIL)
+    s.closed = true
+}
+
+/// Appends a safe, escaped fallback fragment for a mid-stream error (when response headers
+/// have already been sent), then closes all open shell wrapper tags in LIFO order and appends
+/// `</body></html>`. Idempotent; no-op once already closed.
+pub fn PageStream.fail(mut s: PageStream, fallback: (mut View<()>) -> ()) {
+    if s.closed { return }
+    compact_stream(mut s)
+    append_chunk(mut s.buf, fallback)
+    s.finish()
+}
+
+/// Returns the number of buffered bytes not yet drained by `drain_into`.
+pub fn PageStream.pending_len(s: PageStream) -> u64 {
+    let len = s.buf.len()
+    if s.pos >= len { 0u64 } else { len - s.pos }
+}
+
+/// Returns `true` after `finish` or `fail` has been called (pending bytes may still remain).
+pub fn PageStream.is_closed(s: PageStream) -> bool {
+    s.closed
+}
+
+/// Returns `true` once the stream is closed and every buffered byte has been drained.
+pub fn PageStream.is_done(s: PageStream) -> bool {
+    s.closed && s.pos >= s.buf.len()
+}
+
+/// Appends up to `max_bytes` pending bytes to `out` (or all pending bytes when `max_bytes == 0`),
+/// advancing the internal read offset without losing or duplicating bytes. Clears the internal
+/// buffer once fully drained and returns the number of bytes copied.
+pub fn PageStream.drain_into(mut s: PageStream, mut out: std.bytes.Bytes, max_bytes: u64 = 0u64) -> u64 {
+    let avail = s.pending_len()
+    if avail == 0u64 { return 0u64 }
+    let take = if max_bytes == 0u64 || max_bytes >= avail { avail } else { max_bytes }
+    let end = s.pos + take
+    out.push_bytes(s.buf.view_range(s.pos, end))
+    s.pos = end
+    if s.pos >= s.buf.len() {
+        s.buf.clear()
+        s.pos = 0u64
+    }
+    take
+}

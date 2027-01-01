@@ -1,0 +1,528 @@
+/// Tests for manifest-tracked O(n) pruning (#30, #32), per-page `RuntimeKind` and
+/// `Site.route_island` (#97 foundation), and validated `entry.stelc` generation.
+namespace web.build
+
+priv fn strip_leading_slash(url: str) -> str {
+    if url.starts_with("/") { url[1u64..url.len()].clone() } else { url.clone() }
+}
+
+test "incremental build prunes removed assets, pages, public files, sidecars, and empty dirs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("pub/sub")?
+        std.sys.write_text("pub/keep.txt", "keep")?
+        std.sys.write_text("pub/sub/drop.txt", "drop")?
+
+        let s1 = Site.new("dist")
+        s1.public_dir = "pub"
+        let css1 = s1.add_asset_bytes("site.css", std.bytes.of_str("body{color:red}"))
+        let drop_js = s1.add_asset_bytes("drop.js", std.bytes.of_str("export const x=1;"))
+        s1.add_page("/", web.Head { title: "Home" }) { v => v.h1 { v => v.text("Home") } }
+        s1.add_page("/old", web.Head { title: "Old" }) { v => v.p { v => v.text("Old") } }
+        s1.add_page("/docs/deep/gone", web.Head { title: "Gone" }) { v => v.p { v => v.text("Gone") } }
+        s1.add_page("/shared/page", web.Head { title: "Shared" }) { v => v.p { v => v.text("Shared") } }
+        s1.add_raw("llms.txt", "hello")
+        let _r1 = s1.build()?
+
+        let css1_path = "dist/${strip_leading_slash(css1)}"
+        let drop_path = "dist/${strip_leading_slash(drop_js)}"
+
+        // Simulate externally precompressed `.gz` and `.br` sidecars plus unmanaged user files.
+        std.sys.write_text("${css1_path}.gz", "gz")?
+        std.sys.write_text("${css1_path}.br", "br")?
+        std.sys.write_text("${drop_path}.gz", "gz")?
+        std.sys.write_text("dist/old/index.html.gz", "gz")?
+        std.sys.write_text("dist/old/index.html.br", "br")?
+        std.sys.write_text("dist/manual.txt", "user-owned")?
+        std.sys.write_text("dist/assets/manual.0123456789ab.css", "user-asset")?
+        std.sys.write_text("dist/shared/manual.txt", "keep-dir")?
+
+        // Remove `pub/sub/drop.txt` and rebuild with changed CSS, renamed/dropped JS, and fewer pages.
+        std.sys.Fs.remove("pub/sub/drop.txt")?
+        let s2 = Site.new("dist")
+        s2.public_dir = "pub"
+        let css2 = s2.add_asset_bytes("site.css", std.bytes.of_str("body{color:blue}"))
+        let kept_js = s2.add_asset_bytes("renamed.js", std.bytes.of_str("export const x=2;"))
+        s2.add_page("/", web.Head { title: "Home 2" }) { v => v.h1 { v => v.text("Home 2") } }
+        let r2 = s2.build()?
+        assert r2.warnings.is_empty()
+
+        let css2_path = "dist/${strip_leading_slash(css2)}"
+        let kept_path = "dist/${strip_leading_slash(kept_js)}"
+        assert css1_path != css2_path
+
+        // New and unchanged outputs remain.
+        assert std.sys.Fs.exists("dist/index.html")?
+        assert std.sys.Fs.exists("dist/keep.txt")?
+        assert std.sys.Fs.exists(css2_path)?
+        assert std.sys.Fs.exists(kept_path)?
+
+        // Stale hashed assets, removed assets, removed pages, raw files, public files, and sidecars are gone.
+        assert !std.sys.Fs.exists(css1_path)?
+        assert !std.sys.Fs.exists("${css1_path}.gz")?
+        assert !std.sys.Fs.exists("${css1_path}.br")?
+        assert !std.sys.Fs.exists(drop_path)?
+        assert !std.sys.Fs.exists("${drop_path}.gz")?
+        assert !std.sys.Fs.exists("dist/old/index.html")?
+        assert !std.sys.Fs.exists("dist/old/index.html.gz")?
+        assert !std.sys.Fs.exists("dist/old/index.html.br")?
+        assert !std.sys.Fs.exists("dist/old")?
+        assert !std.sys.Fs.exists("dist/docs/deep/gone/index.html")?
+        assert !std.sys.Fs.exists("dist/docs/deep/gone")?
+        assert !std.sys.Fs.exists("dist/docs/deep")?
+        assert !std.sys.Fs.exists("dist/docs")?
+        assert !std.sys.Fs.exists("dist/sub/drop.txt")?
+        assert !std.sys.Fs.exists("dist/sub")?
+        assert !std.sys.Fs.exists("dist/llms.txt")?
+
+        // Unmanaged user files and non-empty parent dirs survive; out_dir itself survives.
+        assert std.sys.Fs.read_text("dist/manual.txt")? == "user-owned"
+        assert std.sys.Fs.read_text("dist/assets/manual.0123456789ab.css")? == "user-asset"
+        assert !std.sys.Fs.exists("dist/shared/page/index.html")?
+        assert !std.sys.Fs.exists("dist/shared/page")?
+        assert std.sys.Fs.read_text("dist/shared/manual.txt")? == "keep-dir"
+        assert std.sys.Fs.exists("dist")?
+
+        // Rebuilding identically a third time keeps everything intact.
+        let s3 = Site.new("dist")
+        s3.public_dir = "pub"
+        let _ = s3.add_asset_bytes("site.css", std.bytes.of_str("body{color:blue}"))
+        let _ = s3.add_asset_bytes("renamed.js", std.bytes.of_str("export const x=2;"))
+        s3.add_page("/", web.Head { title: "Home 2" }) { v => v.h1 { v => v.text("Home 2") } }
+        let r3 = s3.build()?
+        assert r3.warnings.is_empty()
+        assert std.sys.Fs.exists(css2_path)?
+        assert std.sys.Fs.exists(kept_path)?
+        assert std.sys.Fs.exists("dist/index.html")?
+    }
+}
+
+test "prune = false leaves prior files alone and skips .bw-manifest" {
+    provide { std.sys.MemFs } {
+        let s1 = Site.new("dist")
+        s1.prune = false
+        s1.add_page("/old", web.Head { title: "Old" }) { _v => () }
+        let _ = s1.build()?
+        assert !std.sys.Fs.exists("dist/.bw-manifest")?
+
+        let s2 = Site.new("dist")
+        s2.prune = false
+        s2.add_page("/", web.Head { title: "New" }) { _v => () }
+        let _ = s2.build()?
+        assert std.sys.Fs.exists("dist/old/index.html")?
+        assert !std.sys.Fs.exists("dist/.bw-manifest")?
+    }
+}
+
+test "pre-manifest O(n) asset pruning removes stale siblings across many assets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dist/assets")?
+        let count: u64 = 120u64
+        for i in 0u64..count {
+            std.sys.write_text("dist/assets/img_${i}.0123456789ab.png", "old")?
+            std.sys.write_text("dist/assets/img_${i}.0123456789ab.png.gz", "oldgz")?
+            std.sys.write_text("dist/assets/img_${i}.0123456789ab.png.br", "oldbr")?
+        }
+        // Extensionless hashed sibling and unrelated files.
+        std.sys.write_text("dist/assets/blob.abcdef012345", "old-blob")?
+        std.sys.write_text("dist/assets/unrelated.0123456789ab.png", "keep")?
+        std.sys.write_text("dist/assets/img_0.notahash.png", "keep")?
+        std.sys.write_text("dist/assets/img_0.0123456789AB.png", "keep-upper")?
+
+        let s = Site.new("dist")
+        let urls: Vec<str> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let u = s.add_asset_bytes("img_${i}.png", std.bytes.of_str("new-${i}"))
+            urls.push(u)
+        }
+        let blob_url = s.add_asset_bytes("blob", std.bytes.of_str("new-blob"))
+        s.add_page("/", web.Head { title: "Many" }) { _v => () }
+        let rep = s.build()?
+        assert rep.warnings.is_empty()
+
+        for i in 0u64..count {
+            assert !std.sys.Fs.exists("dist/assets/img_${i}.0123456789ab.png")?
+            assert !std.sys.Fs.exists("dist/assets/img_${i}.0123456789ab.png.gz")?
+            assert !std.sys.Fs.exists("dist/assets/img_${i}.0123456789ab.png.br")?
+            assert std.sys.Fs.exists("dist/${strip_leading_slash(urls[i])}")?
+        }
+        assert !std.sys.Fs.exists("dist/assets/blob.abcdef012345")?
+        assert std.sys.Fs.exists("dist/${strip_leading_slash(blob_url)}")?
+        assert std.sys.Fs.exists("dist/assets/unrelated.0123456789ab.png")?
+        assert std.sys.Fs.exists("dist/assets/img_0.notahash.png")?
+        assert std.sys.Fs.exists("dist/assets/img_0.0123456789AB.png")?
+    }
+}
+
+test "tampered .bw-manifest rejects traversal, absolute paths, and public/ poisoning" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("work/dist/ok")?
+        std.sys.Fs.make_dir_all("work/pub")?
+        std.sys.write_text("work/escape.txt", "safe")?
+        std.sys.write_text("/outside.txt", "safe-root")?
+        std.sys.write_text("work/dist/ok/stale.html", "stale")?
+        std.sys.write_text("work/pub/.bw-manifest", "# bw-manifest v1\n../escape.txt\n")?
+        std.sys.write_text(
+            "work/dist/.bw-manifest",
+            "# bw-manifest v1\n../escape.txt\nok/../../escape.txt\n..\n.\n/outside.txt\n/etc/passwd\n..\\escape.txt\na//b\n.bw-manifest\nCON.txt\nok/stale.html\n",
+        )?
+
+        let s = Site.new("work/dist")
+        s.public_dir = "work/pub"
+        s.add_page("/", web.Head { title: "Safe" }) { _v => () }
+        let rep = s.build()?
+        assert !rep.warnings.is_empty()
+        assert std.sys.Fs.read_text("work/escape.txt")? == "safe"
+        assert std.sys.Fs.read_text("/outside.txt")? == "safe-root"
+        assert !std.sys.Fs.exists("work/dist/ok/stale.html")?
+        assert !std.sys.Fs.exists("work/dist/ok")?
+        assert std.sys.Fs.exists("work/dist/.bw-manifest")?
+
+        // Unrecognized header is ignored without deleting anything.
+        std.sys.write_text("work/dist/keep.html", "keep")?
+        std.sys.write_text("work/dist/.bw-manifest", "../escape.txt\nkeep.html\n")?
+        let s2 = Site.new("work/dist")
+        s2.add_page("/", web.Head { title: "Safe 2" }) { _v => () }
+        let rep2 = s2.build()?
+        assert !rep2.warnings.is_empty()
+        assert std.sys.Fs.read_text("work/escape.txt")? == "safe"
+        assert std.sys.Fs.read_text("work/dist/keep.html")? == "keep"
+
+        // Raw file cannot overwrite `.bw-manifest`.
+        let bad = Site.new("work/dist")
+        bad.add_raw(".bw-manifest", "evil")
+        assert (try { bad.build()? }).is_err()
+    }
+}
+
+test "prune never follows symlinks and cleans empty dirs on real host filesystem" {
+    provide { std.sys.Host } {
+        let flavor = std.path.host_flavor()
+        let tmp = std.test.TempDir.with_prefix("bw-prune-")?
+        let root = tmp.path()
+        defer tmp.close_quiet()
+
+        let dist = std.path.join_in(flavor, root, "dist")
+        let s1 = Site.new(dist)
+        s1.add_page("/", web.Head { title: "Home" }) { _v => () }
+        s1.add_page("/gone/nested", web.Head { title: "Gone" }) { _v => () }
+        let _ = s1.build()?
+
+        let gone_dir = std.path.join_in(flavor, dist, "gone")
+        let gone_html = std.path.join_in(flavor, std.path.join_in(flavor, gone_dir, "nested"), "index.html")
+        std.sys.write_text("${gone_html}.gz", "gz")?
+
+        if flavor is .Posix {
+            let outside = std.path.join_in(flavor, root, "outside")
+            std.sys.Fs.make_dir_all(outside)?
+            let victim = std.path.join_in(flavor, outside, "victim.txt")
+            std.sys.write_text(victim, "precious")?
+            let link_dir = std.path.join_in(flavor, dist, "linkdir")
+            std.sys.Fs.symlink(outside, link_dir)?
+            let link_file = std.path.join_in(flavor, dist, "linkfile.txt")
+            std.sys.Fs.symlink(victim, link_file)?
+
+            let man = std.path.join_in(flavor, dist, ".bw-manifest")
+            std.sys.write_text(man, "# bw-manifest v1\ngone/nested/index.html\nlinkdir/victim.txt\nlinkfile.txt\n../outside/victim.txt\n")?
+
+            let s2 = Site.new(dist)
+            s2.add_page("/", web.Head { title: "Home" }) { _v => () }
+            let _ = s2.build()?
+
+            assert !std.sys.Fs.exists(gone_html)?
+            assert !std.sys.Fs.exists("${gone_html}.gz")?
+            assert !std.sys.Fs.exists(gone_dir)?
+            assert std.sys.Fs.read_text(victim)? == "precious"
+            assert std.sys.Fs.exists(link_dir)?
+            assert std.sys.Fs.exists(link_file)?
+        } else {
+            let s2 = Site.new(dist)
+            s2.add_page("/", web.Head { title: "Home" }) { _v => () }
+            let _ = s2.build()?
+            assert !std.sys.Fs.exists(gone_dir)?
+        }
+    }
+}
+
+test "per-page RuntimeKind and Site.route_island mix runtimes and dedup shared bundles" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("js")?
+        std.sys.Fs.make_dir_all("wasm")?
+        std.sys.write_text("js/stelc-boot-prod.min.js", "export const p=()=>import('./stelc-motion.min.js');")?
+        std.sys.write_text("js/stelc-boot.min.js", "export const d=()=>import('./stelc-motion.min.js');")?
+        std.sys.write_text("js/stelc-boot-slots-pure.min.js", "export const s=1;")?
+        std.sys.write_text("js/custom-boot.min.js", "export const c=1;")?
+        std.sys.write_text("js/stelc-motion.min.js", "export const m=1;")?
+        std.sys.write_text("wasm/admin.wasm", "ADMINWASM")?
+        std.sys.write_text("wasm/slots.wasm", "SLOTSWASM")?
+
+        let site = Site.new("dist")
+        let admin_url = site.route_island("/admin/*", "wasm/admin.wasm", .Some(.Prod))?
+        let billing_url = site.route_island("/billing/*", "wasm/admin.wasm", .Some(.Prod))?
+        assert admin_url == billing_url
+        let slots_url = site.route_island("/fast", "wasm/slots.wasm", .Some(.SlotsPure))?
+
+        // Static page under /admin/* stays Tier 0 (no script, no preload).
+        site.add_page("/admin/help", web.Head { title: "Help" }) { v => v.p { v => v.text("Help") } }
+        // Island page under /admin/* inherits .Prod + preload.
+        site.add_page("/admin/users", web.Head { title: "Users" }) { v =>
+            v.div { v => v.attr("data-bw-island", "users"); v.attr("data-bw-src", admin_url) }
+        }
+        // /administrator must NOT match /admin/*.
+        site.add_page("/administrator", web.Head { title: "Other" }) { v =>
+            v.div { v => v.attr("data-bw-island", "other") }
+        }
+        // /fast matches exact route_island -> .SlotsPure (0 lazy JS).
+        site.add_page("/fast", web.Head { title: "Fast" }) { v =>
+            v.div { v => v.attr("data-bw-island", "fast"); v.attr("data-bw-src", slots_url) }
+        }
+        // Per-page PageOptions.runtime overrides route_island (.Dev) and supports .Custom.
+        site.add_page("/admin/debug", web.Head { title: "Debug" }, PageOptions { runtime: .Some(.Dev) }) { v =>
+            v.div { v => v.attr("data-bw-island", "dbg") }
+        }
+        site.add_page("/custom", web.Head { title: "Custom" }, PageOptions { runtime: .Some(.Custom("js/custom-boot.min.js")) }) { v =>
+            v.div { v => v.attr("data-bw-island", "cust") }
+        }
+
+        let rep = site.build()?
+        assert rep.warnings.is_empty()
+        // Shared admin.wasm (9B) + slots.wasm (9B) = 18B (not double-counted).
+        assert rep.wasm.raw == 18u64
+        // Shared stelc-motion.min.js (17B) emitted and counted once across Prod + Dev.
+        assert rep.lazy_js.raw == 17u64
+
+        let help_html = std.sys.Fs.read_text("dist/admin/help/index.html")?
+        assert !help_html.contains("<script")
+        assert !help_html.contains("rel=\"preload\"")
+
+        let users_html = std.sys.Fs.read_text("dist/admin/users/index.html")?
+        assert users_html.contains("rel=\"preload\" href=\"${admin_url}\" as=\"fetch\" crossorigin")
+        assert users_html.contains("/assets/stelc-boot.")
+
+        let other_html = std.sys.Fs.read_text("dist/administrator/index.html")?
+        assert !other_html.contains(admin_url)
+
+        let fast_html = std.sys.Fs.read_text("dist/fast/index.html")?
+        assert fast_html.contains("/assets/stelc-boot-slots-pure.")
+        assert fast_html.contains("rel=\"preload\" href=\"${slots_url}\" as=\"fetch\" crossorigin")
+        assert !fast_html.contains("/assets/stelc-boot.")
+
+        let dbg_html = std.sys.Fs.read_text("dist/admin/debug/index.html")?
+        assert dbg_html.contains("/assets/stelc-boot-dev.")
+
+        let cust_html = std.sys.Fs.read_text("dist/custom/index.html")?
+        assert cust_html.contains("/assets/custom-boot.")
+
+        // Check per-page lazy_js honesty: /fast has 0, /admin/users has 17.
+        for i in 0..rep.pages.len() {
+            let p = rep.pages[i]
+            if p.route == "/fast" || p.route == "/custom" {
+                assert p.lazy_js.raw == 0u64
+            }
+            if p.route == "/admin/users" || p.route == "/admin/debug" {
+                assert p.lazy_js.raw == 17u64
+            }
+        }
+
+        // Default `runtime = .None` inherits `Site.runtime_file` (e.g. dev HMR boot bundle).
+        let dev_site = Site.new("dist-dev")
+        dev_site.runtime_file = "js/stelc-boot.min.js"
+        let dev_url = dev_site.route_island("/app/*", "wasm/admin.wasm")?
+        dev_site.add_page("/app/home", web.Head { title: "Dev" }) { v =>
+            v.div { v => v.attr("data-bw-island", "home"); v.attr("data-bw-src", dev_url) }
+        }
+        let dev_rep = dev_site.build()?
+        assert dev_rep.warnings.is_empty()
+        let dev_html = std.sys.Fs.read_text("dist-dev/app/home/index.html")?
+        assert dev_html.contains(dev_rep.boot_url)
+        let dev_boot_js = std.sys.Fs.read_text("dist-dev/${strip_leading_slash(dev_rep.boot_url)}")?
+        assert dev_boot_js.contains("export const d=")
+        assert dev_html.contains("rel=\"preload\" href=\"${dev_url}\" as=\"fetch\" crossorigin")
+
+        // Preload dedup matches HTML-escaped URLs (e.g. base_path containing `&`).
+        let amp_href = "/a&b/assets/app.0123456789ab.wasm"
+        let already = "<head><link rel=\"preload\" href=\"/a&amp;b/assets/app.0123456789ab.wasm\" as=\"fetch\" crossorigin></head>"
+        assert has_preload_for(already, amp_href)
+        let injected = inject_head_assets(already, amp_href, PageScripts { include_tap: false, boot_src: "" }, "")
+        assert injected == already
+    }
+}
+
+test "prune preserves case-only rename and same-inode aliases on real host filesystem" {
+    provide { std.sys.Host } {
+        let flavor = std.path.host_flavor()
+        let tmp = std.test.TempDir.with_prefix("bw-prune-case-")?
+        let root = tmp.path()
+        defer tmp.close_quiet()
+
+        // Detect whether the underlying volume folds ASCII case.
+        let probe_lo = std.path.join_in(flavor, root, "caseprobe")
+        let probe_hi = std.path.join_in(flavor, root, "CASEPROBE")
+        std.sys.write_text(probe_lo, "p")?
+        let case_insensitive = std.sys.Fs.exists(probe_hi)?
+
+        let dist = std.path.join_in(flavor, root, "dist")
+        let s1 = Site.new(dist)
+        s1.add_page("/About", web.Head { title: "Old" }) { v => v.p { v => v.text("Old About") } }
+        let _ = s1.build()?
+
+        let s2 = Site.new(dist)
+        s2.add_page("/about", web.Head { title: "New" }) { v => v.p { v => v.text("New About") } }
+        let r2 = s2.build()?
+        assert r2.warnings.is_empty()
+
+        let lower_html = std.path.join_in(flavor, std.path.join_in(flavor, dist, "about"), "index.html")
+        let upper_dir = std.path.join_in(flavor, dist, "About")
+        let upper_html = std.path.join_in(flavor, upper_dir, "index.html")
+        assert std.sys.Fs.exists(lower_html)?
+        assert std.sys.Fs.read_text(lower_html)?.contains("New About")
+        if case_insensitive {
+            assert std.sys.Fs.read_text(upper_html)?.contains("New About")
+        } else {
+            assert !std.sys.Fs.exists(upper_html)?
+            assert !std.sys.Fs.exists(upper_dir)?
+        }
+
+        // Directly exercise the same-inode guard on case-sensitive POSIX via a hard link.
+        if (flavor is .Posix) && !case_insensitive {
+            std.sys.Fs.make_dir_all(upper_dir)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(lower_html), std.path.OsPath.from_str(upper_html))?
+            let man = std.path.join_in(flavor, dist, ".bw-manifest")
+            std.sys.write_text(man, "# bw-manifest v1\nAbout/index.html\n")?
+            let emitted: std.BTreeSet<str> = std.BTreeSet.new()
+            let _ = emitted.insert("about/index.html")
+            let warnings: Vec<str> = []
+            let retained = prune_stale_outputs(flavor, dist, [], emitted, mut warnings)?
+            assert warnings.is_empty()
+            assert retained.is_empty()
+            assert std.sys.Fs.exists(upper_html)?
+            assert std.sys.Fs.read_text(lower_html)?.contains("New About")
+        }
+    }
+}
+
+test "prune Windows dot out_dir, zero-inode fallback, and retained manifest entries" {
+    assert is_strictly_under(.Windows, ".\\assets\\app.css", ".")
+    assert is_strictly_under(.Windows, "assets\\app.css", ".")
+    assert !is_strictly_under(.Windows, "..\\escape.txt", ".")
+    assert !is_strictly_under(.Windows, "C:\\escape.txt", ".")
+    assert !is_strictly_under(.Windows, "\\escape.txt", ".")
+    assert !is_strictly_under(.Windows, ".", ".")
+    // Raw manifest lines containing `\` must still be rejected.
+    assert !is_safe_manifest_rel("assets\\app.css")
+
+    // Zero-inode fallback folds ASCII case only on Windows, never on POSIX.
+    let zero_st = std.sys.Stat {
+        kind: .File,
+        len: 1u64,
+        modified: std.time.Timestamp { ns: 0 },
+        inode: 0u64,
+    }
+    let g = EmittedIds { built: false, ids: std.Set.new(), win_lower: std.Set.new() }
+    let _ = g.win_lower.insert("about/index.html")
+    assert emitted_ids_matches(g, .Windows, zero_st, "About/index.html")
+    assert !emitted_ids_matches(g, .Windows, zero_st, "other/index.html")
+    assert !emitted_ids_matches(g, .Posix, zero_st, "About/index.html")
+
+    // Retained (failed-to-remove) entries are written and deduplicated in `.bw-manifest`.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dist")?
+        let emitted: std.BTreeSet<str> = std.BTreeSet.new()
+        let _ = emitted.insert("index.html")
+        let retained: [str; 3] = ["locked.html", "locked.html", "index.html"]
+        let warnings: Vec<str> = []
+        write_prune_manifest(.Posix, "dist", emitted, retained, mut warnings)?
+        assert warnings.is_empty()
+        assert std.sys.Fs.read_text("dist/.bw-manifest")? == "# bw-manifest v1\nindex.html\nlocked.html\n"
+    }
+}
+
+test "entry.stelc generates slots entries and strictly rejects invalid identifiers" {
+    let st = SlotsTarget {
+        state: "counter.State",
+        msg: "counter.Msg",
+        init: "counter.init",
+        mount: "counter.mount",
+        on_event: "counter.on_event",
+    }
+    let src = render_slots_entry("counter.wasm", st)?
+    assert src.contains("namespace counter.wasm")
+    assert src.contains("@export(\"bw_call\")")
+    assert src.contains("web.slots.dispatch<counter.State, counter.Msg>(counter.init, counter.mount, counter.on_event, op, h, arg, input, mut out)")
+    let slots_mode = EntryMode.Slots(st.clone())
+    assert slots_mode.runtime_kind() == .SlotsPure
+    assert EntryMode.App.runtime_kind() == .Prod
+
+    let pkg = render_entry_package("counter.wasm", "counter", slots_mode)?
+    assert pkg.contains("Dep { name: \"web\" }")
+    assert pkg.contains("Dep { name: \"web.slots\" }")
+    assert pkg.contains("Dep { name: \"counter\" }")
+
+    // Invalid namespaces, keywords, and injection attempts.
+    let bad_ns: [str; 12] = [
+        "", "123", "a..b", ".a", "a.", "_", "a.fn.b", "a\npub fn evil() {}",
+        "a.requires", "ensures.b", "recur", "region",
+    ]
+    for i in 0..bad_ns.len() {
+        let ns = bad_ns[i].clone()
+        assert (try { render_entry(EntryOptions { ns: ns.clone(), target: "app()" })? }).is_err()
+        assert (try { render_entry_package(ns, "app")? }).is_err()
+        assert (try { render_entry_package("app.wasm", ns)? }).is_err()
+    }
+
+    // Invalid targets for App / Bare / Mounts / Slots.
+    let bad_targets: [str; 6] = [
+        "", "app(1)", "app(); evil()", "app() // hi", "a.b.()", "app\"()",
+    ]
+    for i in 0..bad_targets.len() {
+        let tgt = bad_targets[i].clone()
+        assert (try { render_entry(EntryOptions { ns: "ok", target: tgt.clone() })? }).is_err()
+        assert (try { render_entry(EntryOptions { ns: "ok", target: tgt, mode: .Bare })? }).is_err()
+    }
+    assert (try { render_entry(EntryOptions { ns: "ok", target: "site.mounts()", mode: .Mounts })? }).is_err()
+    assert (try { render_entry(EntryOptions { ns: "ok", target: "extra", mode: .Slots(st.clone()) })? }).is_err()
+    let bad_st = SlotsTarget {
+        state: "State, u64>(x); //",
+        msg: "Msg",
+        init: "init",
+        mount: "mount",
+        on_event: "on_event",
+    }
+    assert (try { render_slots_entry("ok", bad_st)? }).is_err()
+
+    provide { std.sys.MemFs } {
+        let opts = EntryOptions { ns: "counter.wasm", mode: .Slots(st) }
+        write_entry_package("target/bw-entries/counter", opts, "counter")?
+        assert std.sys.Fs.read_text("target/bw-entries/counter/entry.stelc")? == src
+        assert std.sys.Fs.read_text("target/bw-entries/counter/package.stelc")? == pkg
+
+        // Reject self or duplicate built-in `app_dep` in both render and write paths.
+        assert (try { render_entry_package("app.wasm", "app.wasm")? }).is_err()
+        assert (try { render_entry_package("app.wasm", "web")? }).is_err()
+        assert (try { render_entry_package("app.wasm", "web.slots", slots_mode)? }).is_err()
+        assert (try { render_entry_package("app.wasm", "web.slots", .App)? }).is_ok()
+        assert (try { render_entry_package("web", "app")? }).is_err()
+        assert (try { render_entry_package("web.slots", "app", slots_mode)? }).is_err()
+        assert (try { render_entry_package("web.slots", "app", .App)? }).is_ok()
+        let dup_opts = EntryOptions { ns: "counter.wasm", target: "counter.app()" }
+        let dup_web = try { write_entry_package("target/bw-entries/dup", dup_opts, "web")?; false } catch {
+            EntryError.InvalidDep { .. } => true,
+            e => fail e,
+        }
+        assert dup_web
+        assert !std.sys.Fs.exists("target/bw-entries/dup/entry.stelc")?
+        let dup_self = try { write_entry_package("target/bw-entries/dup", dup_opts, "counter.wasm")?; false } catch {
+            EntryError.InvalidDep { .. } => true,
+            e => fail e,
+        }
+        assert dup_self
+        assert !std.sys.Fs.exists("target/bw-entries/dup/package.stelc")?
+
+        let bad_opts = EntryOptions { ns: "bad;ns", target: "app()" }
+        let bad_ns_err = try { write_entry("target/bw-entries/bad/entry.stelc", bad_opts)?; false } catch {
+            EntryError.InvalidIdent { .. } => true,
+            e => fail e,
+        }
+        assert bad_ns_err
+        assert !std.sys.Fs.exists("target/bw-entries/bad/entry.stelc")?
+    }
+}

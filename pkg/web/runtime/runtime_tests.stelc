@@ -1,0 +1,123 @@
+/// Unit tests for `web.runtime` embedded JS bundles, SHA-256 hashes, lookup, and URL helpers.
+namespace web.runtime
+
+priv fn sha256_prefix12(body: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(body)
+    let hex = std.enc.hex_str(digest)
+    hex[0u64..12u64].clone()
+}
+
+test "all 7 embedded assets match exact byte lengths and SHA-256 prefixes" {
+    assert TAP_JS.len() == TAP_LEN
+    assert MOTION_JS.len() == MOTION_LEN
+    assert NET_JS.len() == NET_LEN
+    assert HOST_JS.len() == HOST_LEN
+    assert BOOT_SLOTS_PURE_JS.len() == BOOT_SLOTS_PURE_LEN
+    assert BOOT_JS.len() == BOOT_RAW_LEN
+    assert BOOT_HASHED_JS.len() == BOOT_HASHED_LEN
+    assert BOOT_PROD_JS.len() == BOOT_PROD_RAW_LEN
+    assert BOOT_PROD_HASHED_JS.len() == BOOT_PROD_HASHED_LEN
+
+    let assets = all()
+    assert assets.len() == 7u64
+    for i in 0..assets.len() {
+        let a = assets[i]
+        assert a.hash.len() == 12u64
+        assert a.raw_hash.len() == 12u64
+        assert sha256_prefix12(a.body) == a.raw_hash
+        assert sha256_prefix12(a.hashed_body) == a.hash
+        assert a.hashed_name.contains(a.hash)
+        assert a.hashed_name.ends_with(".js")
+        assert !a.hashed_name.ends_with(".min.js")
+        for j in (i + 1u64)..assets.len() {
+            assert a.name != assets[j].name
+            assert a.hashed_name != assets[j].hashed_name
+        }
+    }
+
+    assert BOOT_HASH != BOOT_RAW_HASH
+    assert BOOT_PROD_HASH != BOOT_PROD_RAW_HASH
+}
+
+test "boot and boot-prod hashed bodies rewrite all three lazy imports" {
+    let m_to = "./${MOTION_HASHED_NAME}"
+    let n_to = "./${NET_HASHED_NAME}"
+    let h_to = "./${HOST_HASHED_NAME}"
+
+    assert BOOT_JS.contains("./stelc-motion.min.js")
+    assert BOOT_JS.contains("./stelc-net.min.js")
+    assert BOOT_JS.contains("./stelc-host.min.js")
+    assert BOOT_HASHED_JS.contains(m_to)
+    assert BOOT_HASHED_JS.contains(n_to)
+    assert BOOT_HASHED_JS.contains(h_to)
+    assert !BOOT_HASHED_JS.contains("./stelc-motion.min.js")
+    assert !BOOT_HASHED_JS.contains("./stelc-net.min.js")
+    assert !BOOT_HASHED_JS.contains("./stelc-host.min.js")
+
+    assert BOOT_PROD_JS.contains("./stelc-motion.min.js")
+    assert BOOT_PROD_JS.contains("./stelc-net.min.js")
+    assert BOOT_PROD_JS.contains("./stelc-host.min.js")
+    assert BOOT_PROD_HASHED_JS.contains(m_to)
+    assert BOOT_PROD_HASHED_JS.contains(n_to)
+    assert BOOT_PROD_HASHED_JS.contains(h_to)
+    assert !BOOT_PROD_HASHED_JS.contains("./stelc-motion.min.js")
+    assert !BOOT_PROD_HASHED_JS.contains("./stelc-net.min.js")
+    assert !BOOT_PROD_HASHED_JS.contains("./stelc-host.min.js")
+}
+
+test "lookup matches exact hashed and unhashed names and rejects traversal or unknown" {
+    let assets = all()
+    for i in 0..assets.len() {
+        let a = assets[i]
+        let .Some(mh) = lookup(a.hashed_name) else { assert false; return }
+        assert mh.name == a.hashed_name
+        assert mh.body == a.hashed_body
+        assert mh.hash == a.hash
+        assert mh.immutable
+
+        let .Some(mr) = lookup(a.name) else { assert false; return }
+        assert mr.name == a.name
+        assert mr.body == a.body
+        assert mr.hash == a.raw_hash
+        assert !mr.immutable
+    }
+
+    let bad: [str; 10] = [
+        "",
+        "/",
+        "..",
+        "../stelc-tap.min.js",
+        "..\\stelc-tap.min.js",
+        "assets/stelc-tap.min.js",
+        "stelc-tap.min.js/",
+        "stelc-tap.000000000000.js",
+        "stelc-core.min.js",
+        "stelc-tap.min.js?v=1",
+    ]
+    for i in 0..bad.len() {
+        assert lookup(bad[i]) is .None
+    }
+}
+
+test "URL helpers normalize prefix slashes and select prod or dev boot" {
+    assert tap_url() == "/assets/${TAP_HASHED_NAME}"
+    assert tap_url("/assets") == "/assets/${TAP_HASHED_NAME}"
+    assert tap_url("/assets/") == "/assets/${TAP_HASHED_NAME}"
+    assert tap_url("/") == "/${TAP_HASHED_NAME}"
+    assert tap_url("") == "/${TAP_HASHED_NAME}"
+
+    assert boot_url() == "/assets/${BOOT_PROD_HASHED_NAME}"
+    assert boot_url("/assets/", true) == "/assets/${BOOT_PROD_HASHED_NAME}"
+    assert boot_url("/assets", false) == "/assets/${BOOT_HASHED_NAME}"
+    assert boot_url("/", false) == "/${BOOT_HASHED_NAME}"
+    assert boot_url("", true) == "/${BOOT_PROD_HASHED_NAME}"
+
+    assert slots_boot_url() == "/assets/${BOOT_SLOTS_PURE_HASHED_NAME}"
+    assert motion_url() == "/assets/${MOTION_HASHED_NAME}"
+    assert net_url() == "/assets/${NET_HASHED_NAME}"
+    assert host_url() == "/assets/${HOST_HASHED_NAME}"
+    assert slots_boot_url("/") == "/${BOOT_SLOTS_PURE_HASHED_NAME}"
+    assert motion_url("") == "/${MOTION_HASHED_NAME}"
+    assert net_url("/static/") == "/static/${NET_HASHED_NAME}"
+    assert host_url("/static") == "/static/${HOST_HASHED_NAME}"
+}

@@ -1,0 +1,243 @@
+/// Generates the thin `@export("bw_call")` Wasm cdylib entry file so application code
+/// never writes the internal JS-to-Wasm export symbol by hand.
+namespace web.build
+
+/// Qualified type and callback paths passed to `web.slots.dispatch<State, Msg>`.
+@derive(Eq, Show)
+pub struct SlotsTarget {
+    /// Qualified `State` type path (e.g. `"counter.State"`).
+    pub state: str
+    /// Qualified `Msg` type path (e.g. `"counter.Msg"`).
+    pub msg: str
+    /// Qualified `init` function path (e.g. `"counter.init"`).
+    pub init: str
+    /// Qualified `mount` function path (e.g. `"counter.mount"`).
+    pub mount: str
+    /// Qualified `on_event` function path (e.g. `"counter.on_event"`).
+    pub on_event: str
+}
+
+/// Build profile selecting production or development host dispatchers for `EntryMode.App`
+/// and `EntryMode.Mounts`.
+@derive(Copy, Eq, Show)
+pub enum EntryProfile {
+    /// Production dispatcher without HMR snapshot/restore (`web.host.dispatch_prod` /
+    /// `web.host.dispatch_all_prod`). Motion and `App.tick` are opt-in via `EntryOptions.motion`.
+    Prod
+    /// Development dispatcher with HMR snapshot/restore and motion (`web.host.dispatch` /
+    /// `web.host.dispatch_all`).
+    Dev
+}
+
+@derive(Eq, Show)
+pub enum EntryMode {
+    /// Single `web.App` (`web.host.dispatch_prod` for `EntryProfile.Prod`, `web.host.dispatch`
+    /// for `EntryProfile.Dev`). Set `EntryOptions.motion = true` to enable `App.tick`, springs,
+    /// and layout/frame callbacks under `.Prod`.
+    App
+    /// Single `web.App` without HMR, motion, or network/subscription support (`web.host.dispatch_bare`).
+    Bare
+    /// Multiple apps registered via `fn(mut web.Mounts) -> ()` (`web.host.dispatch_all_prod` for
+    /// `EntryProfile.Prod`, `web.host.dispatch_all` for `EntryProfile.Dev`). Set
+    /// `EntryOptions.motion = true` to enable `App.tick`, springs, and layout/frame callbacks
+    /// under `.Prod`.
+    Mounts
+    /// VDOM-free `web.slots` island (`web.slots.dispatch<State, Msg>`).
+    Slots(SlotsTarget)
+}
+
+/// Returns the matching default `RuntimeKind` for a generated entry mode.
+pub fn EntryMode.runtime_kind(m: EntryMode) -> RuntimeKind {
+    match m {
+        .Slots(_) => .SlotsPure,
+        .App | .Bare | .Mounts => .Prod,
+    }
+}
+
+@derive(Eq, Show)
+pub struct EntryOptions {
+    /// Target namespace for the generated `entry.stelc` (e.g. `"todo.wasm"`).
+    pub ns: str
+    /// Dotted path (or zero-arg call `path()` for `App`/`Bare`) passed to `web.host.dispatch*`
+    /// (e.g. `"todo.ui.app()"` or `"site.mounts"`). Must be empty when `mode` is `.Slots(_)`.
+    pub target: str = ""
+    pub mode: EntryMode = .App
+    pub profile: EntryProfile = .Prod
+    /// Enables `App.tick`, springs, and layout/frame callbacks under `EntryProfile.Prod` for
+    /// `EntryMode.App` and `EntryMode.Mounts`. Always enabled under `EntryProfile.Dev`; ignored
+    /// for `.Bare` and `.Slots(_)`.
+    pub motion: bool = false
+}
+
+/// Returns the matching `RuntimeKind` for `o.mode` and `o.profile`.
+pub fn EntryOptions.runtime_kind(o: EntryOptions) -> RuntimeKind {
+    match o.mode {
+        .Slots(_) => .SlotsPure,
+        .App | .Mounts => if o.profile is .Dev { .Dev } else { .Prod },
+        .Bare => .Prod,
+    }
+}
+
+/// Validation failure returned when generating a `bw_call` entry or `package.stelc`.
+@derive(Eq, Show)
+pub enum EntryError {
+    /// A namespace, package name, type path, or function path is not a valid Stelc identifier path.
+    InvalidIdent { field: str, value: str }
+    /// `EntryOptions.target` is not valid for the selected `EntryMode`.
+    InvalidTarget { value: str }
+    /// `app_dep` duplicates the generated package `name` or a built-in dependency (`web`, `web.slots`).
+    InvalidDep { value: str }
+}
+
+priv fn is_stelc_keyword(s: str) -> bool {
+    match s {
+        "as" | "break" | "catch" | "const" | "continue" | "default" | "defer"
+        | "else" | "ensures" | "enum" | "errdefer" | "fail" | "fails" | "false" | "fn"
+        | "for" | "from" | "if" | "impl" | "in" | "is" | "layer" | "let"
+        | "linear" | "loop" | "match" | "mod" | "move" | "mut" | "namespace"
+        | "needs" | "priv" | "provide" | "pub" | "recur" | "region" | "requires"
+        | "return" | "self" | "Self"
+        | "service" | "shareable" | "struct" | "test" | "trait" | "true"
+        | "try" | "type" | "unsafe" | "use" | "view" | "where" | "while" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `s` is a single strict ASCII Stelc identifier (`[A-Za-z_][A-Za-z0-9_]*`),
+/// excluding bare `"_"` and reserved keywords.
+pub fn is_valid_ident(s: str) -> bool {
+    if s.is_empty() || s == "_" { return false }
+    let first = s.byte(0u64)
+    let ok_first = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+    if !ok_first { return false }
+    for i in 1u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+        if !ok { return false }
+    }
+    !is_stelc_keyword(s)
+}
+
+/// Returns `true` when `s` is a non-empty `.`-separated path of strict Stelc identifiers
+/// (e.g. `"todo.wasm"`, `"counter.State"`).
+pub fn is_valid_ident_path(s: str) -> bool {
+    if s.is_empty() { return false }
+    let parts = s.split(".")
+    for i in 0..parts.len() {
+        if !is_valid_ident(parts[i]) { return false }
+    }
+    true
+}
+
+/// Returns `true` when `target` is valid for `mode`:
+/// - `.App` / `.Bare`: a dotted identifier path or zero-arg call `path()` (e.g. `"todo.ui.app()"`).
+/// - `.Mounts`: a dotted identifier path (e.g. `"site.mounts"`).
+/// - `.Slots(_)`: empty string (callbacks live in `EntryMode.Slots`).
+pub fn is_valid_entry_target(target: str, mode: EntryMode) -> bool {
+    match mode {
+        .App | .Bare => {
+            if target.len() > 2u64 && target.ends_with("()") {
+                is_valid_ident_path(target[0u64..(target.len() - 2u64)])
+            } else {
+                is_valid_ident_path(target)
+            }
+        }
+        .Mounts => is_valid_ident_path(target),
+        .Slots(_) => target.is_empty(),
+    }
+}
+
+priv fn require_ident_path(field: str, value: str) fails { EntryError } {
+    if !is_valid_ident_path(value) {
+        fail .InvalidIdent { field: field.clone(), value: value.clone() }
+    }
+}
+
+/// Validates all identifiers and target expressions in `o` before generating Stelc source.
+pub fn validate_entry(o: EntryOptions) fails { EntryError } {
+    require_ident_path("ns", o.ns)?
+    if !is_valid_entry_target(o.target, o.mode) {
+        fail .InvalidTarget { value: o.target.clone() }
+    }
+    if o.mode is .Slots(st) {
+        require_ident_path("slots.state", st.state)?
+        require_ident_path("slots.msg", st.msg)?
+        require_ident_path("slots.init", st.init)?
+        require_ident_path("slots.mount", st.mount)?
+        require_ident_path("slots.on_event", st.on_event)?
+    }
+}
+
+/// Validates `o` and renders a standalone `entry.stelc` source file exporting `bw_call`.
+pub fn render_entry(o: EntryOptions) -> str fails { EntryError } {
+    validate_entry(o)?
+    let motion_arg = if o.profile is .Prod && o.motion { ", true" } else { "" }
+    let call = match o.mode {
+        .App => match o.profile {
+            .Prod => "web.host.dispatch_prod(${o.target}, op, h, arg, input, mut out${motion_arg})",
+            .Dev => "web.host.dispatch(${o.target}, op, h, arg, input, mut out)",
+        },
+        .Bare => "web.host.dispatch_bare(${o.target}, op, h, arg, input, mut out)",
+        .Mounts => match o.profile {
+            .Prod => "web.host.dispatch_all_prod(${o.target}, op, h, arg, input, mut out${motion_arg})",
+            .Dev => "web.host.dispatch_all(${o.target}, op, h, arg, input, mut out)",
+        },
+        .Slots(st) => "web.slots.dispatch<${st.state}, ${st.msg}>(${st.init}, ${st.mount}, ${st.on_event}, op, h, arg, input, mut out)",
+    }
+    "// Generated by web.build; do not edit.\nnamespace ${o.ns}\n\n@export(\"bw_call\")\npub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {\n    ${call}\n}\n"
+}
+
+/// Convenience wrapper rendering a validated `web.slots.dispatch` `entry.stelc` file.
+pub fn render_slots_entry(ns: str, target: SlotsTarget) -> str fails { EntryError } {
+    render_entry(EntryOptions {
+        ns: ns.clone(),
+        mode: .Slots(target.clone()),
+    })?
+}
+
+/// Validates `name` and `app_dep` and renders a minimal `package.stelc` for a generated
+/// `wasm/` cdylib package (adding `web.slots` when `mode` is `.Slots(_)`).
+pub fn render_entry_package(name: str, app_dep: str, mode: EntryMode = .App) -> str fails { EntryError } {
+    require_ident_path("name", name)?
+    require_ident_path("app_dep", app_dep)?
+    let is_slots = mode is .Slots(_)
+    if name == "web" || (is_slots && name == "web.slots") {
+        fail .InvalidDep { value: name.clone() }
+    }
+    if app_dep == name || app_dep == "web" || (is_slots && app_dep == "web.slots") {
+        fail .InvalidDep { value: app_dep.clone() }
+    }
+    let slots_dep = if is_slots { "        Dep { name: \"web.slots\" }\n" } else { "" }
+    "// Generated by web.build; do not edit.\nPackage {\n    name: \"${name}\"\n    src: \".\"\n    caps: []\n    ffi: Ffi { symbols: [\"bw_call\"] }\n    deps: [\n        Dep { name: \"web\" }\n${slots_dep}        Dep { name: \"${app_dep}\" }\n    ]\n}\n"
+}
+
+priv fn write_text_if_changed(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        let existing = std.sys.Fs.read_text(path) ?? ""
+        if existing == content { return }
+    }
+    ensure_parent(std.path.host_flavor(), path)?
+    write_file(path, content)?
+}
+
+/// Validates `o` and writes the generated `entry.stelc` to `path` only when missing or changed,
+/// preserving mtimes for incremental builds and file watchers.
+pub fn write_entry(path: str, o: EntryOptions) needs { std.sys.Fs } fails { EntryError, std.sys.IoError } {
+    let content = render_entry(o)?
+    write_text_if_changed(path, content)?
+}
+
+/// Validates `o` and `app_dep` and writes both `entry.stelc` and `package.stelc` into `dir`
+/// (only when missing or changed, preserving mtimes).
+pub fn write_entry_package(dir: str, o: EntryOptions, app_dep: str) needs { std.sys.Fs } fails { EntryError, std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let entry_path = std.path.join_in(flavor, dir, "entry.stelc")
+    let pkg_path = std.path.join_in(flavor, dir, "package.stelc")
+    let entry_src = render_entry(o)?
+    let pkg_src = render_entry_package(o.ns, app_dep, o.mode)?
+    write_text_if_changed(entry_path, entry_src)?
+    write_text_if_changed(pkg_path, pkg_src)?
+}

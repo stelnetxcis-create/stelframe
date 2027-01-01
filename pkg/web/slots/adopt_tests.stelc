@@ -1,0 +1,177 @@
+/// Tests for `web.slots` in-place SSR adoption (`HOST_ADOPT` / `OP_ADOPT_SLOTS`),
+/// `HOST_FRAME`/`HOST_LAYOUT` no-ops, and lease/error safety on malformed frames.
+namespace web.slots
+
+@derive(Copy, Eq, Show)
+priv enum AMsg { Inc }
+
+@derive(Copy)
+priv struct AState {
+    priv count: i64
+    priv text_did: u32
+    priv saw_adopting: bool
+    priv detached: bool
+}
+
+priv fn a_init(props: [u8]) -> AState {
+    let start: i64 = if props.is_empty() { 0i64 } else { props[0u64].to_i64() }
+    let detached = props.len() > 1u64 && props[1u64] == 1u8
+    AState { count: start, text_did: 0u32, saw_adopting: false, detached }
+}
+
+priv fn a_mount(mut s: AState, mut arena: Arena<AMsg>) {
+    s.saw_adopting = arena.is_adopting()
+    let b = Template.Builder.new(1u32)
+    b.open("button"); let txt = b.text_slot(); b.close()
+    let tpl = b.finish()
+    if s.detached {
+        let inst = tpl.mount(mut arena)
+        s.text_did = inst.text_id(txt)
+        return
+    }
+    let bi = arena.binding(ElementSlot.root(), web.EV_CLICK, .Inc)
+    let ts: [TextSlot; 1] = [txt]
+    let tv: [str; 1] = ["${s.count}"]
+    let bs: [Binding; 1] = [bi]
+    let inst = tpl.spawn(web.ROOT_ID, ts, tv, bs, mut arena)
+    s.text_did = inst.text_id(txt)
+}
+
+priv fn a_event(mut s: AState, move msg: AMsg, _ev: u8, _pl: [u8], mut arena: Arena<AMsg>) {
+    assert !arena.is_adopting()
+    if msg is .Inc {
+        s.count += 1i64
+        arena.ops.set_text(s.text_did, "${s.count}")
+    }
+}
+
+priv fn count_frame_op(frame: [u8], target: u8) -> u32 {
+    let ops_len = read_u32_le(frame, 16u64).to_u64()
+    let body = frame[web.internal.BWOP_HEADER_LEN..(web.internal.BWOP_HEADER_LEN + ops_len)]
+    let p: u64 = 0u64
+    let hits: u32 = 0u32
+    while p < body.len() {
+        let op = body[p]
+        p += 1u64
+        if op == target { hits += 1u32 }
+        skip_op_payload(body, op, mut p)
+    }
+    assert p == body.len()
+    hits
+}
+
+priv fn first_adopt_attach(frame: [u8]) -> Option<u32> {
+    let ops_len = read_u32_le(frame, 16u64).to_u64()
+    let body = frame[web.internal.BWOP_HEADER_LEN..(web.internal.BWOP_HEADER_LEN + ops_len)]
+    let p: u64 = 0u64
+    while p < body.len() {
+        let op = body[p]
+        p += 1u64
+        if op == web.internal.OP_ADOPT_SLOTS {
+            return .Some(read_u32_le(body, p + 4u64))
+        }
+        skip_op_payload(body, op, mut p)
+    }
+    .None
+}
+
+test "HOST_ADOPT emits OP_ADOPT_SLOTS without OP_CLEAR_ROOT; COMMIT([1]) remounts" {
+    assert web.internal.OP_ADOPT_SLOTS == 39u8
+    let empty: [u8; 0] = []
+    let out = Vec.filled<u8>(256u64, 0u8)
+    let h = dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    let wo = web.WireOut.new()
+    wo.str("c"); wo.u8(0u8); wo.bytes([3u8])
+    let open_in = wo.into_vec()
+    assert dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_OPEN, h, 1u32, open_in.view_of(), mut out) == 1u64
+
+    let an = dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_ADOPT, h, 1u32, empty, mut out)
+    assert an > web.internal.BWOP_HEADER_LEN
+    let af = out.view_of()[0u64..an]
+    assert count_frame_op(af, web.internal.OP_CLEAR_ROOT) == 0u32
+    assert count_frame_op(af, web.internal.OP_SPAWN_SLOTS) == 0u32
+    assert count_frame_op(af, web.internal.OP_ADOPT_SLOTS) == 1u32
+    assert first_adopt_attach(af) == .Some(1u32)
+
+    // Remount fallback via HOST_COMMIT with [1] clears root and emits OP_SPAWN_SLOTS.
+    let clear_in: [u8; 1] = [1u8]
+    let rn = dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_COMMIT, h, 1u32, clear_in, mut out)
+    assert rn > web.internal.BWOP_HEADER_LEN
+    let rf = out.view_of()[0u64..rn]
+    assert count_frame_op(rf, web.internal.OP_CLEAR_ROOT) == 1u32
+    assert count_frame_op(rf, web.internal.OP_SPAWN_SLOTS) == 1u32
+    assert count_frame_op(rf, web.internal.OP_ADOPT_SLOTS) == 0u32
+
+    let _ = dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_CLOSE, h, 1u32, empty, mut out)
+}
+
+test "detached Template.mount during HOST_ADOPT emits attach_code 0 for clean remount" {
+    let empty: [u8; 0] = []
+    let out = Vec.filled<u8>(256u64, 0u8)
+    let h = dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    let wo = web.WireOut.new()
+    wo.str("c"); wo.u8(0u8); wo.bytes([0u8, 1u8])
+    let open_in = wo.into_vec()
+    assert dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_OPEN, h, 1u32, open_in.view_of(), mut out) == 1u64
+
+    let an = dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_ADOPT, h, 1u32, empty, mut out)
+    let af = out.view_of()[0u64..an]
+    assert count_frame_op(af, web.internal.OP_ADOPT_SLOTS) == 1u32
+    assert first_adopt_attach(af) == .Some(0u32)
+
+    let _ = dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_CLOSE, h, 1u32, empty, mut out)
+}
+
+test "dispatch restores HostBox on malformed frames, FRAME/LAYOUT, and bad handles" {
+    let empty: [u8; 0] = []
+    let out = Vec.filled<u8>(256u64, 0u8)
+    // Invalid handles return 0 without trapping.
+    assert dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_READ, 0u64, 1u32, empty, mut out) == 0u64
+    assert dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_READ, 999_999u64, 1u32, empty, mut out) == 0u64
+
+    let h = dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    let wo = web.WireOut.new()
+    wo.str("c"); wo.u8(0u8); wo.bytes([5u8])
+    let open_in = wo.into_vec()
+    assert dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_OPEN, h, 1u32, open_in.view_of(), mut out) == 1u64
+    assert dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_ADOPT, h, 1u32, empty, mut out) > 0u64
+
+    // Truncated HOST_OPEN must not clobber the live island.
+    for cut in 0..open_in.len() {
+        let r = dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_OPEN, h, 1u32, open_in.view_of()[0u64..cut], mut out)
+        assert r == 0u64
+    }
+
+    // Truncated HOST_EVENT at every prefix must return 0 and NOT fire slot 0.
+    let ev = web.WireOut.new()
+    ev.u8(web.internal.IN_DOM); ev.u32(1u32); ev.u8(web.EV_CLICK); ev.u64(0u64); ev.bytes(empty)
+    let ev_in = ev.into_vec()
+    for cut in 0..ev_in.len() {
+        let r = dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_EVENT, h, 1u32, ev_in.view_of()[0u64..cut], mut out)
+        assert r == 0u64
+    }
+
+    // Non-DOM event, handler_id > u32::MAX, unbound handler_id, FRAME, LAYOUT, unknown op.
+    let non_dom: [u8; 1] = [web.internal.IN_TIMER]
+    assert dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_EVENT, h, 1u32, non_dom, mut out) == 0u64
+
+    let big = web.WireOut.new()
+    big.u8(web.internal.IN_DOM); big.u32(1u32); big.u8(web.EV_CLICK); big.u64(0x1_0000_0000u64); big.bytes(empty)
+    assert dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_EVENT, h, 1u32, big.into_vec().view_of(), mut out) == 0u64
+
+    let unbound = web.WireOut.new()
+    unbound.u8(web.internal.IN_DOM); unbound.u32(1u32); unbound.u8(web.EV_CLICK); unbound.u64(42u64); unbound.bytes(empty)
+    assert dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_EVENT, h, 1u32, unbound.into_vec().view_of(), mut out) == 0u64
+
+    assert dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_FRAME, h, 1u32, empty, mut out) == 0u64
+    assert dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_LAYOUT, h, 1u32, empty, mut out) == 0u64
+    assert dispatch<AState, AMsg>(a_init, a_mount, a_event, 999u32, h, 1u32, empty, mut out) == 0u64
+
+    // Island is still alive with count == 5; valid click advances it to 6 (not 7+).
+    let en = dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_EVENT, h, 1u32, ev_in.view_of(), mut out)
+    assert en > web.internal.BWOP_HEADER_LEN && out[web.internal.BWOP_HEADER_LEN] == web.internal.OP_SET_TEXT
+    let olen = read_u32_le(out.view_of(), 16u64).to_u64()
+    assert out[web.internal.BWOP_HEADER_LEN + olen] == '6'
+
+    let _ = dispatch<AState, AMsg>(a_init, a_mount, a_event, web.internal.HOST_CLOSE, h, 1u32, empty, mut out)
+}

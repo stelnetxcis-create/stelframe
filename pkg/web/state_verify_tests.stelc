@@ -1,0 +1,513 @@
+/// Exhaustive `pkg/verify` model checking (safety, liveness, conformance, and `verify.breaks`
+/// mutation gates) plus `std.Tape` property-based / fuzz tests for `Query`, `Remote`, `Wire`,
+/// `Subs.scope`, `Subs.response`, and `TestApp`.
+namespace web
+
+// ── 1. Exhaustive Query/Remote model (pkg/verify) ───────────────────────────
+
+@derive(Copy, Eq, Show)
+priv enum QMutant {
+    Baseline
+    AbortAlwaysStops
+    NoClearOnChange
+    HeaderInIdentity
+    AcceptStaleReply
+    DropPrevOnSecondFail
+    StuckSpinnerOnAbort
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct QState {
+    pub phase: u8          // 0=Initial, 1=Ready, 2=Failed
+    pub val_src: u8        // 0=none, 1=req1, 2=req2, 3=set-without-req
+    pub err_kind: u8       // 0=none, 1=Offline, 2=Aborted
+    pub waiting: bool
+    pub active: bool
+    pub previous: bool
+    pub last_id: u8        // 0=none, 1=req1, 2=req2
+    pub last_hdr: u8       // 0 or 1 (rotated auth header)
+    // Ghost violation bits (always false on the valid model and real Query).
+    pub bad_stale: bool
+    pub bad_prev_drop: bool
+    pub bad_abort_blank: bool
+    pub bad_hdr_reset: bool
+}
+
+priv fn q_init_state() -> QState {
+    QState {
+        phase: 0u8, val_src: 0u8, err_kind: 0u8,
+        waiting: false, active: false, previous: false,
+        last_id: 0u8, last_hdr: 0u8,
+        bad_stale: false, bad_prev_drop: false, bad_abort_blank: false, bad_hdr_reset: false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum QAct {
+    Load { id: u8, hdr: u8, keep: bool }
+    Seed { id: u8 }
+    Refresh
+    Cancel
+    Set
+    ReplyOk
+    ReplyErr
+    ReplyAborted
+    ReplyStaleOk
+    ReplyStaleAborted
+    RestoreKeep
+    RestoreDrop
+    RestoreReset
+}
+
+@derive(Copy)
+priv struct QModel {
+    pub mutant: QMutant
+}
+
+priv fn q_apply_abort(mut n: QState, mutant: QMutant) {
+    let had_val = n.val_src != 0u8
+    n.active = false
+    if mutant == .StuckSpinnerOnAbort {
+        return
+    }
+    if had_val || mutant == .AbortAlwaysStops {
+        n.waiting = false
+    } else {
+        n.phase = 2u8
+        n.err_kind = 2u8
+        n.waiting = false
+    }
+    if !had_val && !(n.phase == 2u8 && n.err_kind == 2u8) {
+        n.bad_abort_blank = true
+    }
+}
+
+priv fn q_step(mutant: QMutant, s: QState, a: QAct) -> QState {
+    let n = s
+    match a {
+        .Load { id, hdr, keep } => {
+            let same = if mutant == .HeaderInIdentity {
+                s.last_id == id && s.last_hdr == hdr
+            } else {
+                s.last_id == id
+            }
+            let was_ready_same_id = s.last_id == id && !s.active && !s.previous && s.phase == 1u8
+            if same {
+                n.last_hdr = hdr
+                if s.active {
+                    if s.previous && !keep {
+                        n.phase = 0u8; n.val_src = 0u8; n.err_kind = 0u8
+                        n.waiting = true; n.previous = false
+                    }
+                    return n
+                }
+                if !s.previous && s.phase == 1u8 {
+                    return n
+                }
+                n.active = true
+                if s.previous && !keep {
+                    n.phase = 0u8; n.val_src = 0u8; n.err_kind = 0u8
+                    n.waiting = true; n.previous = false
+                } else {
+                    n.waiting = true
+                }
+                return n
+            }
+            n.active = true
+            n.last_id = id
+            n.last_hdr = hdr
+            if mutant == .NoClearOnChange && s.val_src != 0u8 {
+                n.waiting = true
+                n.previous = false
+            } else if keep && s.val_src != 0u8 {
+                n.previous = true
+                n.waiting = true
+            } else {
+                n.previous = false
+                n.phase = 0u8; n.val_src = 0u8; n.err_kind = 0u8
+                n.waiting = true
+            }
+            if was_ready_same_id {
+                n.bad_hdr_reset = true
+            }
+        },
+        .Seed { id } => {
+            n = q_init_state()
+            n.phase = 1u8
+            n.val_src = id
+            n.last_id = id
+            n.last_hdr = 0u8
+        },
+        .Refresh => {
+            if s.last_id != 0u8 {
+                n.active = true
+                n.waiting = true
+            }
+        },
+        .Cancel => {
+            n.active = false
+            n.waiting = false
+        },
+        .Set => {
+            n.active = false
+            n.waiting = false
+            n.previous = false
+            n.phase = 1u8
+            n.err_kind = 0u8
+            n.val_src = if s.last_id == 0u8 { 3u8 } else { s.last_id }
+        },
+        .ReplyOk => {
+            if s.active {
+                n.active = false
+                n.waiting = false
+                n.previous = false
+                n.phase = 1u8
+                n.err_kind = 0u8
+                n.val_src = s.last_id
+            }
+        },
+        .ReplyErr => {
+            if s.active {
+                let had = s.val_src
+                n.active = false
+                n.waiting = false
+                if mutant == .DropPrevOnSecondFail && s.phase == 2u8 {
+                    n.val_src = 0u8
+                }
+                n.phase = 2u8
+                n.err_kind = 1u8
+                if had != 0u8 && n.val_src != had {
+                    n.bad_prev_drop = true
+                }
+            }
+        },
+        .ReplyAborted => {
+            if s.active { q_apply_abort(mut n, mutant) }
+        },
+        .ReplyStaleAborted => {
+            if mutant == .AcceptStaleReply {
+                n.active = false
+                n.waiting = false
+                n.bad_stale = true
+            }
+        },
+        .ReplyStaleOk => {
+            if mutant == .AcceptStaleReply {
+                n.phase = 1u8
+                n.val_src = 1u8
+                n.err_kind = 0u8
+                n.active = false
+                n.waiting = false
+                n.previous = false
+                n.bad_stale = true
+            }
+        },
+        .RestoreKeep => (),
+        .RestoreDrop => {
+            if s.active { q_apply_abort(mut n, mutant) }
+        },
+        .RestoreReset => {
+            // Schema-changing HMR reset resets to idle and runs on_mount (loads req 1, hdr 0).
+            n = q_init_state()
+            n.active = true
+            n.waiting = true
+            n.last_id = 1u8
+            n.last_hdr = 0u8
+        },
+    }
+    n
+}
+
+impl verify.Model<QState, QAct> for QModel {
+    fn init(_m: Self, mut out: Vec<QState>) {
+        out.push(q_init_state())
+    }
+    fn actions(_m: Self, s: QState, mut out: Vec<QAct>) {
+        out.push(.Load { id: 1u8, hdr: 0u8, keep: false })
+        out.push(.Load { id: 1u8, hdr: 0u8, keep: true })
+        out.push(.Load { id: 1u8, hdr: 1u8, keep: false })
+        out.push(.Load { id: 1u8, hdr: 1u8, keep: true })
+        out.push(.Load { id: 2u8, hdr: 0u8, keep: false })
+        out.push(.Load { id: 2u8, hdr: 0u8, keep: true })
+        out.push(.Load { id: 2u8, hdr: 1u8, keep: false })
+        out.push(.Load { id: 2u8, hdr: 1u8, keep: true })
+        out.push(.Seed { id: 1u8 })
+        out.push(.Seed { id: 2u8 })
+        out.push(.Refresh)
+        out.push(.Cancel)
+        out.push(.Set)
+        if s.active {
+            out.push(.ReplyOk)
+            out.push(.ReplyErr)
+            out.push(.ReplyAborted)
+        }
+        out.push(.ReplyStaleOk)
+        out.push(.ReplyStaleAborted)
+        out.push(.RestoreKeep)
+        out.push(.RestoreDrop)
+        out.push(.RestoreReset)
+    }
+    fn step(m: Self, s: QState, a: QAct) -> Option<QState> {
+        .Some(q_step(m.mutant, s, a))
+    }
+    fn check(_m: Self, s: QState, mut broken: Vec<verify.FailureId>) {
+        if s.waiting != s.active {
+            broken.push(verify.FailureId.invariant("query", .Custom("waiting_matches_active")))
+        }
+        if s.previous && (s.val_src == 0u8 || s.last_id == 0u8) {
+            broken.push(verify.FailureId.invariant("query", .Custom("previous_requires_value")))
+        }
+        if !s.previous && s.val_src != 0u8 && s.val_src != 3u8 && s.last_id != 0u8 && s.val_src != s.last_id {
+            broken.push(verify.FailureId.invariant("query", .Custom("cross_identity_leak")))
+        }
+        if s.bad_stale {
+            broken.push(verify.FailureId.invariant("query", .Custom("stale_reply_mutated")))
+        }
+        if s.bad_prev_drop {
+            broken.push(verify.FailureId.invariant("query", .Custom("failed_prev_dropped")))
+        }
+        if s.bad_abort_blank {
+            broken.push(verify.FailureId.invariant("query", .Custom("abort_left_blank")))
+        }
+        if s.bad_hdr_reset {
+            broken.push(verify.FailureId.invariant("query", .Custom("header_rotation_reset")))
+        }
+    }
+}
+
+impl verify.Named<QAct> for QModel {
+    fn action_name(_m: Self, a: QAct) -> str {
+        match a {
+            .Load { id, hdr, keep } => "load(${id},h${hdr},k=${keep})",
+            .Seed { id } => "seed(${id})",
+            .Refresh => "refresh",
+            .Cancel => "cancel",
+            .Set => "set",
+            .ReplyOk => "reply_ok",
+            .ReplyErr => "reply_err",
+            .ReplyAborted => "reply_aborted",
+            .ReplyStaleOk => "reply_stale_ok",
+            .ReplyStaleAborted => "reply_stale_aborted",
+            .RestoreKeep => "restore_keep",
+            .RestoreDrop => "restore_drop",
+            .RestoreReset => "restore_reset",
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum QPred { Waiting, Settled }
+
+@derive(Copy, Eq)
+priv enum QLaw { Deliver }
+
+impl verify.Temporal<QState, QAct, QPred, QLaw> for QModel {
+    fn holds(_m: Self, p: QPred, s: QState) -> bool {
+        match p {
+            .Waiting => s.waiting,
+            .Settled => !s.waiting,
+        }
+    }
+    fn law(_m: Self, a: QAct) -> Option<QLaw> {
+        match a {
+            .ReplyOk | .ReplyErr | .ReplyAborted => .Some(.Deliver),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, _law: QLaw) -> u8 { 0u8 }
+    fn properties(_m: Self, mut props: Vec<verify.Property<QPred>>, mut fair: Vec<verify.Fairness<QLaw>>) {
+        props.push(.LeadsTo { trigger: .Waiting, response: .Settled })
+        fair.push(.Weak { law: .Deliver })
+    }
+}
+
+// ── Conformance SUT wrapping the real `web.Query<u64, NetError>` ─────────────
+
+priv struct QSut {
+    pub q: Query<u64, NetError>
+    pub next_req: u64
+    pub stale_id: RequestId
+    pub last_id: u8
+    pub last_hdr: u8
+    pub active_id_tag: u8
+}
+
+priv fn q_make_req(id: u8, hdr: u8) -> Request {
+    let url = if id == 1u8 { "/api/a" } else { "/api/b" }
+    let tok = if hdr == 0u8 { "t0" } else { "t1" }
+    Request.get(url).with_header("Authorization", tok)
+}
+
+priv fn q_sut_new() -> QSut {
+    QSut {
+        q: Query.idle<u64, NetError>(),
+        next_req: 1u64,
+        stale_id: RequestId { raw: 999_999u64 },
+        last_id: 0u8,
+        last_hdr: 0u8,
+        active_id_tag: 0u8,
+    }
+}
+
+impl verify.Sut<QState, QAct> for QSut {
+    fn reset(mut sut: Self) {
+        sut = q_sut_new()
+    }
+    fn apply(mut sut: Self, a: QAct) fails { verify.Refused } {
+        let prev_active = sut.q.active_request()
+        let c = cmds_with_next_req<()>(sut.next_req)
+        match a {
+            .Load { id, hdr, keep } => {
+                sut.q.load(q_make_req(id, hdr), mut c, keep_previous: keep)
+                sut.last_id = id
+                sut.last_hdr = hdr
+                if sut.q.active_request() != prev_active {
+                    if prev_active is .Some(old) { sut.stale_id = old }
+                    sut.active_id_tag = id
+                }
+            },
+            .Seed { id } => {
+                if prev_active is .Some(old) { sut.stale_id = old }
+                sut.q = Query.seeded<u64, NetError>(id.to_u64(), q_make_req(id, 0u8))
+                sut.last_id = id
+                sut.last_hdr = 0u8
+                sut.active_id_tag = 0u8
+            },
+            .Refresh => {
+                sut.q.refresh(mut c)
+                if prev_active is .Some(old) {
+                    assert sut.q.active_request() != prev_active
+                    assert c.host.len() == 2u64
+                    assert c.host[0u64].kind == 2u8 && c.host[0u64].id == old.raw
+                    assert c.host[1u64].kind == 1u8
+                    let want_tok = if sut.last_hdr == 0u8 { "t0" } else { "t1" }
+                    assert c.host[1u64].headers == [("Authorization", want_tok)]
+                    sut.stale_id = old
+                    sut.active_id_tag = sut.last_id
+                } else if sut.q.active_request() != prev_active {
+                    sut.active_id_tag = sut.last_id
+                }
+            },
+            .Cancel => {
+                sut.q.cancel(mut c)
+                if prev_active is .Some(old) { sut.stale_id = old }
+            },
+            .Set => {
+                let v: u64 = if sut.last_id == 0u8 { 3u64 } else { sut.last_id.to_u64() }
+                sut.q.set(v, mut c)
+                if prev_active is .Some(old) { sut.stale_id = old }
+            },
+            .ReplyOk => {
+                let .Some(id) = prev_active else { fail verify.Refused {} }
+                let body = std.bytes.of_str("${sut.active_id_tag}")
+                let _ = sut.q.receive(Query.Reply.new(id, .Ok(Response { status: 200u16, body })))
+                sut.stale_id = id
+            },
+            .ReplyErr => {
+                let .Some(id) = prev_active else { fail verify.Refused {} }
+                let _ = sut.q.receive(Query.Reply.new(id, .Err(.Offline)))
+                sut.stale_id = id
+            },
+            .ReplyAborted => {
+                let .Some(id) = prev_active else { fail verify.Refused {} }
+                let _ = sut.q.receive(Query.Reply.new(id, .Err(.Aborted)))
+                sut.stale_id = id
+            },
+            .ReplyStaleOk => {
+                let body = std.bytes.of_str("1")
+                let _ = sut.q.receive(Query.Reply.new(sut.stale_id, .Ok(Response { status: 200u16, body })))
+            },
+            .ReplyStaleAborted => {
+                let _ = sut.q.receive(Query.Reply.new(sut.stale_id, .Err(.Aborted)))
+            },
+            .RestoreKeep => {
+                // Round-trip through Wire to mirror HMR SNAPSHOT -> RESTORE.
+                let enc = encode(sut.q)
+                let dec = decode<Query<u64, NetError>>(enc) catch { _ => fail verify.Refused {} }
+                sut.q = move dec
+            },
+            .RestoreDrop => {
+                let enc = encode(sut.q)
+                let dec = decode<Query<u64, NetError>>(enc) catch { _ => fail verify.Refused {} }
+                sut.q = move dec
+                if prev_active is .Some(id) {
+                    let _ = sut.q.receive(Query.Reply.new(id, .Err(.Aborted)))
+                    sut.stale_id = id
+                }
+            },
+            .RestoreReset => {
+                if prev_active is .Some(old) { sut.stale_id = old }
+                sut.q = Query.idle<u64, NetError>()
+                sut.q.load(q_make_req(1u8, 0u8), mut c)
+                sut.last_id = 1u8
+                sut.last_hdr = 0u8
+                sut.active_id_tag = 1u8
+            },
+        }
+        sut.next_req = c.next_req
+    }
+    fn observe(sut: Self) -> QState {
+        let (phase, err_kind): (u8, u8) = match sut.q.state() {
+            .Initial { .. } => (0u8, 0u8),
+            .Ready { .. } => (1u8, 0u8),
+            .Failed { error: .Aborted, .. } => (2u8, 2u8),
+            .Failed { .. } => (2u8, 1u8),
+        }
+        let val_src: u8 = match sut.q.value() {
+            .Some(v) => v.to_u8(),
+            .None => 0u8,
+        }
+        QState {
+            phase,
+            val_src,
+            err_kind,
+            waiting: sut.q.is_waiting(),
+            active: sut.q.active_request().is_some(),
+            previous: sut.q.is_previous(),
+            last_id: sut.last_id,
+            last_hdr: sut.last_hdr,
+            bad_stale: false,
+            bad_prev_drop: false,
+            bad_abort_blank: false,
+            bad_hdr_reset: false,
+        }
+    }
+}
+
+test "verify: Query exhaustive safety, liveness, conformance, and 6 mutation gates" {
+    let sp = verify.spec<QModel, QState, QAct>(QModel { mutant: .Baseline })
+    let found = sp.try_explore(verify.ExploreOptions { name: "query-safety" })
+    found.verdict.assert_proved()
+    if found.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {
+        assert states >= 90u64 && edges >= 1700u64 && depth >= 4u32
+    }
+
+    // Liveness: under weak fairness of reply delivery, every waiting query eventually settles.
+    let live = sp.try_liveness<QModel, QState, QAct, QPred, QLaw, verify.Exact<QModel, QState>>(
+        found.space,
+        verify.LivenessOptions { name: "query-liveness" },
+    )
+    live.assert_proved()
+
+    // Conformance: every reachable transition matches the real web.Query<u64, NetError> + Wire HMR.
+    let sut = q_sut_new()
+    sp.conform(found.space, mut sut, verify.ConformOptions { name: "query-conform" })
+
+    // Mutation gates: every planted bug must be caught by the invariants.
+    let mutants: [(str, QMutant); 6] = [
+        ("abort-always-stops", .AbortAlwaysStops),
+        ("no-clear-on-change", .NoClearOnChange),
+        ("header-in-identity", .HeaderInIdentity),
+        ("accept-stale-reply", .AcceptStaleReply),
+        ("drop-prev-on-second-fail", .DropPrevOnSecondFail),
+        ("stuck-spinner-on-abort", .StuckSpinnerOnAbort),
+    ]
+    let checks: Vec<verify.BreakVerdict> = []
+    for i in 0..mutants.len() {
+        let (name, mut_kind) = mutants[i]
+        let msp = verify.spec<QModel, QState, QAct>(QModel { mutant: mut_kind })
+        let mf = msp.try_explore(verify.ExploreOptions { name: name.clone() })
+        checks.push(verify.breaks(name, mf.verdict, verify.BreakOptions {}))
+    }
+    verify.assert_all_break(checks)
+}

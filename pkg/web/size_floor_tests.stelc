@@ -1,0 +1,337 @@
+/// Tests for v4.3 size-floor helpers: `OpBuffer.set_text_i64` / `set_text_u64`,
+/// direct-header `OpBuffer.write_into`, and `web.host.dispatch_prod`.
+namespace web
+
+priv fn assert_i64_parity(n: i64) {
+    let a = OpBuffer.new()
+    let b = OpBuffer.new()
+    a.set_text_i64(7u32, n)
+    b.set_text(7u32, "${n}")
+    assert a.encode() == b.encode()
+    assert a.utf16_len == b.utf16_len
+    assert a.flags == b.flags
+}
+
+priv fn assert_u64_parity(n: u64) {
+    let a = OpBuffer.new()
+    let b = OpBuffer.new()
+    a.set_text_u64(9u32, n)
+    b.set_text(9u32, "${n}")
+    assert a.encode() == b.encode()
+    assert a.utf16_len == b.utf16_len
+    assert a.flags == b.flags
+}
+
+test "OpBuffer.set_text_i64 matches string interpolation on boundaries and powers of 10" {
+    let fixed: [i64; 9] = [
+        0i64, -1i64, 1i64, -9i64, 9i64,
+        std.i64.MIN, std.i64.MIN + 1i64,
+        std.i64.MAX - 1i64, std.i64.MAX,
+    ]
+    for i in 0..fixed.len() { assert_i64_parity(fixed[i]) }
+    let p: i64 = 1i64
+    for _k in 0..18u64 {
+        assert_i64_parity(p)
+        assert_i64_parity(p - 1i64)
+        assert_i64_parity(-p)
+        assert_i64_parity(-(p - 1i64))
+        p = p * 10i64
+    }
+    assert_i64_parity(p)
+    assert_i64_parity(p - 1i64)
+    assert_i64_parity(-p)
+}
+
+test "OpBuffer.set_text_u64 matches string interpolation on boundaries and powers of 10" {
+    let fixed: [u64; 5] = [0u64, 1u64, 9u64, std.u64.MAX - 1u64, std.u64.MAX]
+    for i in 0..fixed.len() { assert_u64_parity(fixed[i]) }
+    let p: u64 = 1u64
+    for _k in 0..19u64 {
+        assert_u64_parity(p)
+        assert_u64_parity(p - 1u64)
+        p = p * 10u64
+    }
+    assert_u64_parity(p)
+    assert_u64_parity(p - 1u64)
+}
+
+test "OpBuffer.set_text_i64/u64 preserve UTF-16 offsets after non-ASCII text and write_into matches encode" {
+    let a = OpBuffer.new()
+    let b = OpBuffer.new()
+    a.clear(42u32)
+    b.clear(42u32)
+    a.set_text(1u32, "héllo 🦀")
+    b.set_text(1u32, "héllo 🦀")
+    a.set_text_i64(2u32, std.i64.MIN)
+    b.set_text(2u32, "${std.i64.MIN}")
+    a.set_text_u64(3u32, std.u64.MAX)
+    b.set_text(3u32, "${std.u64.MAX}")
+    a.cmd_cap(1u8, "#c", [1u8, 2u8, 3u8])
+    b.cmd_cap(1u8, "#c", [1u8, 2u8, 3u8])
+    let enc = b.encode()
+    assert a.encode() == enc
+
+    let short = Vec.filled<u8>(enc.len() - 1u64, 0u8)
+    assert a.write_into(mut short) == enc.len()
+    let full = Vec.filled<u8>(enc.len() + 8u64, 0xaau8)
+    let n = a.write_into(mut full)
+    assert n == enc.len()
+    assert full.view_of()[0u64..n] == enc.view_of()
+    assert full[n] == 0xaau8
+}
+
+test "tape: OpBuffer.set_text_i64 and set_text_u64 match interpolation" (_seed: u64, mut t: std.Tape) {
+    let u = t.pick_any()
+    assert_u64_parity(u)
+    let s = t.int_span(std.i64.MIN, std.i64.MAX)
+    assert_i64_parity(s)
+    // Also exercise multi-op offset accumulation (including >127-byte varint offsets).
+    let a = OpBuffer.new()
+    let b = OpBuffer.new()
+    let pad = t.utf8(24u64)
+    a.set_text(1u32, pad)
+    b.set_text(1u32, pad)
+    for _i in 0..8u64 {
+        let v = t.int_span(std.i64.MIN, std.i64.MAX)
+        a.set_text_i64(2u32, v)
+        b.set_text(2u32, "${v}")
+        let w = t.pick_any()
+        a.set_text_u64(3u32, w)
+        b.set_text(3u32, "${w}")
+    }
+    assert a.encode() == b.encode()
+}
+
+@derive(Copy, Eq, Show, Default, Wire)
+priv struct ProdState {
+    pub n: i64 = 0i64
+}
+
+@derive(Copy, Eq, Show)
+priv enum ProdMsg { Inc }
+
+priv fn prod_init(move _p: ProdState) -> ProdState { ProdState { n: 5i64 } }
+priv fn prod_on(mut s: ProdState, move _m: ProdMsg, mut _c: Cmds<ProdMsg>) { s.n += 1i64 }
+priv fn prod_draw(s: ProdState, mut v: View<ProdMsg>) {
+    v.button("inc", "${s.n}", .Inc)
+}
+
+test "web.host.dispatch_prod mounts, commits, and skips HMR snapshot/restore and opt-in motion" {
+    let app = App.from("prod", prod_init, prod_draw, prod_on)
+    let empty: [u8; 0] = []
+    let out = Vec.filled<u8>(512u64, 0u8)
+    let h = web.host.dispatch_prod(app, web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    assert h != 0u64
+
+    let wo = WireOut.new()
+    wo.str("prod"); wo.u8(0u8); wo.bytes(empty)
+    let open_in = wo.into_vec()
+    assert web.host.dispatch_prod(app, web.internal.HOST_OPEN, h, 1u32, open_in, mut out) == 1u64
+    assert out[0u64] == 1u8
+
+    let cn = web.host.dispatch_prod(app, web.internal.HOST_COMMIT, h, 1u32, empty, mut out)
+    assert cn > web.internal.BWOP_HEADER_LEN
+
+    // HMR ops and default-off motion ops are no-ops.
+    assert web.host.dispatch_prod(app, web.internal.HOST_SNAPSHOT, h, 1u32, empty, mut out) == 0u64
+    assert web.host.dispatch_prod(app, web.internal.HOST_RESTORE, h, 1u32, open_in, mut out) == 0u64
+    assert web.host.dispatch_prod(app, web.internal.HOST_FRAME, h, 1u32, empty, mut out) == 0u64
+    assert web.host.dispatch_prod(app, web.internal.HOST_LAYOUT, h, 1u32, empty, mut out) == 0u64
+
+    assert web.host.dispatch_prod(app, web.internal.HOST_CLOSE, h, 1u32, empty, mut out) == 0u64
+}
+
+@derive(Copy, Eq, Show, Default)
+priv struct NoWireState {
+    pub n: i64 = 0i64
+}
+
+priv fn nw_alpha_init(move _p: ()) -> NoWireState { NoWireState { n: 10i64 } }
+priv fn nw_beta_init(move _p: ()) -> NoWireState { NoWireState { n: 20i64 } }
+priv fn nw_on(mut s: NoWireState, move _m: ProdMsg, mut _c: Cmds<ProdMsg>) { s.n += 1i64 }
+priv fn nw_draw(s: NoWireState, mut v: View<ProdMsg>) {
+    v.span { v => v.text("v=${s.n}") }
+}
+
+priv fn nw_mounts(mut m: Mounts) {
+    m.mount_prod(App.from("alpha", nw_alpha_init, nw_draw, nw_on))
+    m.mount_prod(App.from("beta", nw_beta_init, nw_draw, nw_on))
+}
+
+test "web.host.dispatch_all_prod and Mounts.mount_prod support multiple non-Wire islands" {
+    let empty: [u8; 0] = []
+    let out = Vec.filled<u8>(512u64, 0u8)
+    let h = web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    assert h != 0u64
+
+    let wa = WireOut.new(); wa.str("alpha"); wa.u8(0u8); wa.bytes(empty)
+    let wb = WireOut.new(); wb.str("beta"); wb.u8(0u8); wb.bytes(empty)
+    let open_a = wa.into_vec()
+    let open_b = wb.into_vec()
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_OPEN, h, 1u32, open_a, mut out) == 1u64
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_OPEN, h, 2u32, open_b, mut out) == 1u64
+
+    let na = web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_COMMIT, h, 1u32, empty, mut out)
+    assert na > web.internal.BWOP_HEADER_LEN
+    assert std.text.from_utf8_lossy(out.view_of()[0u64..na]).contains("v=10")
+
+    let nb = web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_COMMIT, h, 2u32, empty, mut out)
+    assert nb > web.internal.BWOP_HEADER_LEN
+    assert std.text.from_utf8_lossy(out.view_of()[0u64..nb]).contains("v=20")
+
+    // HMR ops and default-off motion ops are no-ops.
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_SNAPSHOT, h, 1u32, empty, mut out) == 0u64
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_RESTORE, h, 1u32, open_a, mut out) == 0u64
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_FRAME, h, 1u32, empty, mut out) == 0u64
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_LAYOUT, h, 1u32, empty, mut out) == 0u64
+
+    // Single-island dispatch_prod also accepts non-Wire state.
+    let single = App.from("alpha", nw_alpha_init, nw_draw, nw_on)
+    let hs = web.host.dispatch_prod(single, web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    assert web.host.dispatch_prod(single, web.internal.HOST_OPEN, hs, 1u32, open_a, mut out) == 1u64
+    assert web.host.dispatch_prod(single, web.internal.HOST_CLOSE, hs, 1u32, empty, mut out) == 0u64
+
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_CLOSE, h, 1u32, empty, mut out) == 0u64
+    assert web.host.dispatch_all_prod(nw_mounts, web.internal.HOST_CLOSE, h, 2u32, empty, mut out) == 0u64
+}
+
+test "View.mount renders islands whose state is not Wire" {
+    let html = render_view<()> { v =>
+        v.mount(App.from("alpha", nw_alpha_init, nw_draw, nw_on), src: "/assets/alpha.wasm")
+    }
+    assert html.contains("data-bw-island=\"alpha\"")
+    assert html.contains("v=10")
+}
+
+test "View.field forwards role and extra ARIA attrs" {
+    let v = view_from_core<()>(ViewCore.new_ssr(256u64))
+    v.field(
+        "q",
+        "Search",
+        "hi",
+        role: "combobox",
+        attrs: [
+            ("aria-controls", "results"),
+            ("aria-activedescendant", "row-2"),
+            ("aria-expanded", "true"),
+        ],
+    ) { move _s => () }
+    let View { core, routed: _ } = v
+    let html = ViewCore.into_ssr_html(move core)
+    assert html.contains("role=\"combobox\"")
+    assert html.contains("aria-controls=\"results\"")
+    assert html.contains("aria-activedescendant=\"row-2\"")
+    assert html.contains("aria-expanded=\"true\"")
+}
+test "View.field links hint via aria-describedby, marks error invalid, and respects attrs overrides" {
+    let hint_id = Id.root().child("email-hint")
+    let expected_desc = "aria-describedby=\"bw-${hint_id.raw()}\""
+
+    let v1 = view_from_core<()>(ViewCore.new_ssr(256u64))
+    v1.field("email", "Email", "", error: "Required", hint: hint_id) { move _s => () }
+    let View { core: c1, routed: _ } = v1
+    let h1 = ViewCore.into_ssr_html(move c1)
+    assert h1.contains("aria-invalid=\"true\"")
+    assert h1.contains(expected_desc)
+
+    let v2 = view_from_core<()>(ViewCore.new_ssr(256u64))
+    v2.field("email", "Email", "") { move _s => () }
+    let View { core: c2, routed: _ } = v2
+    let h2 = ViewCore.into_ssr_html(move c2)
+    assert !h2.contains("aria-invalid")
+    assert !h2.contains("aria-describedby")
+
+    let v3 = view_from_core<()>(ViewCore.new_ssr(256u64))
+    v3.field(
+        "email",
+        "Email",
+        "",
+        error: "Required",
+        hint: hint_id,
+        attrs: [("aria-describedby", "custom-err"), ("aria-invalid", "false")],
+    ) { move _s => () }
+    let View { core: c3, routed: _ } = v3
+    let h3 = ViewCore.into_ssr_html(move c3)
+    assert h3.contains("aria-describedby=\"custom-err\"")
+    assert !h3.contains(expected_desc)
+    assert h3.contains("aria-invalid=\"false\"")
+    assert !h3.contains("aria-invalid=\"true\"")
+}
+
+test "PointerEvent encodes and decodes PointerKind and defaults short payloads to Mouse" {
+    let kinds: [PointerKind; 4] = [.Mouse, .Touch, .Pen, .Unknown]
+    for i in 0..kinds.len() {
+        let ev = PointerEvent { button: 1u8, x: 4.5, y: 9.0, kind: kinds[i] }
+        let raw = encode(ev)
+        let got = decode<PointerEvent>(raw)?
+        assert got == ev
+    }
+    let bad = WireOut.new()
+    bad.u8(0u8); bad.f32(1.0); bad.f32(2.0); bad.u8(99u8)
+    let bad_ev = decode_raw<PointerEvent>(bad.into_vec())?
+    assert bad_ev.kind == PointerKind.Unknown
+
+    let short = WireOut.new()
+    short.u8(0u8); short.f32(3.0); short.f32(4.0)
+    let short_ev = decode_raw<PointerEvent>(short.into_vec())?
+    assert short_ev == PointerEvent { button: 0u8, x: 3.0, y: 4.0, kind: .Mouse }
+
+    let pad_id = Id.root().child("pad").raw()
+    let hid = wire_mix(wire_mix(pad_id, 0u64), EV_POINTER_DOWN.to_u64())
+    let pw = WireOut.new()
+    pw.u8(0u8); pw.f32(10.0); pw.f32(20.0); pw.u8(PointerKind.Pen.code())
+    let v = view_from_core<PointerEvent>(ViewCore.new_route(
+        Store.new(),
+        .Dom { handler_id: hid, ev_code: EV_POINTER_DOWN },
+        pw.into_vec(),
+    ))
+    v.div(key: "pad") { v =>
+        v.on(POINTER_DOWN) { ev => .Some(ev) }
+    }
+    assert v.routed.len() == 1u64
+    assert v.routed[0u64] == PointerEvent { button: 0u8, x: 10.0, y: 20.0, kind: .Pen }
+}
+
+priv fn bare_memo_draw(s: ProdState, mut v: View<ProdMsg>) {
+    v.div { v =>
+        v.memo(20u64, s.n.to_u64()) { v =>
+            v.button("b", "n=${s.n}", .Inc)
+        }
+    }
+}
+
+test "web.host.dispatch_bare renders View.memo inline and routes scoped clicks" {
+    let app = App.from("bm", prod_init, bare_memo_draw, prod_on)
+    let empty: [u8; 0] = []
+    let out = Vec.filled<u8>(512u64, 0u8)
+    let h = web.host.dispatch_bare(app, web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    assert h != 0u64
+
+    let wo = WireOut.new()
+    wo.str("bm"); wo.u8(0u8); wo.bytes(empty)
+    assert web.host.dispatch_bare(app, web.internal.HOST_OPEN, h, 1u32, wo.into_vec(), mut out) == 1u64
+
+    let cn = web.host.dispatch_bare(app, web.internal.HOST_COMMIT, h, 1u32, empty, mut out)
+    assert cn > web.internal.BWOP_HEADER_LEN
+    assert std.text.from_utf8_lossy(out.view_of()[0u64..cn]).contains("n=5")
+
+    // Handler ID must match the deterministic View.memo scope used by SSR and full dispatch.
+    let scope20 = Id.from_bits(wire_mix(Id.root().raw(), 20u64))
+    let hid20 = wire_mix(wire_mix(scope20.child("b").raw(), 0u64), EV_CLICK.to_u64())
+    let ev = WireOut.new()
+    ev.u8(web.internal.IN_DOM); ev.u32(2u32); ev.u8(EV_CLICK); ev.u64(hid20); ev.bytes(empty)
+    let en = web.host.dispatch_bare(app, web.internal.HOST_EVENT, h, 1u32, ev.into_vec(), mut out)
+    assert en > web.internal.BWOP_HEADER_LEN
+    assert std.text.from_utf8_lossy(out.view_of()[0u64..en]).contains("n=6")
+
+    assert web.host.dispatch_bare(app, web.internal.HOST_CLOSE, h, 1u32, empty, mut out) == 0u64
+
+    // A closed handle is reusable: the next island renders in full from fresh state.
+    assert web.host.dispatch_bare(app, web.internal.HOST_COMMIT, h, 1u32, empty, mut out) == 0u64
+    let wo2 = WireOut.new()
+    wo2.str("bm"); wo2.u8(0u8); wo2.bytes(empty)
+    assert web.host.dispatch_bare(app, web.internal.HOST_OPEN, h, 2u32, wo2.into_vec(), mut out) == 1u64
+    assert web.host.dispatch_bare(app, web.internal.HOST_COMMIT, h, 2u32, empty, mut out) == cn
+    assert std.text.from_utf8_lossy(out.view_of()[0u64..cn]).contains("n=5")
+    assert web.host.dispatch_bare(app, web.internal.HOST_CLOSE, h, 2u32, empty, mut out) == 0u64
+}

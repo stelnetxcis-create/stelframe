@@ -1,0 +1,224 @@
+/// Opt-in batched browser `Intl` formatting bridge (`caps: []`, zero `unsafe`, zero FFI).
+/// Commands and replies multiplex over `OP_CMD_HOST` (47) and `IN_HOST` (11) into lazy
+/// `js/stelc-host.js` so apps that never call them pay zero bytes in `stelc-boot*.min.js`.
+namespace web
+
+priv const MAX_INTL_BATCH: u64 = 1024u64
+
+/// Date or time formatting verbosity for `DateTimeOptions`.
+@derive(Copy, Eq, Show)
+pub enum DateStyle { None, Short, Medium, Long, Full }
+
+pub fn DateStyle.code(s: DateStyle) -> u8 {
+    match s {
+        .None => 0u8,
+        .Short => 1u8,
+        .Medium => 2u8,
+        .Long => 3u8,
+        .Full => 4u8,
+    }
+}
+
+/// Options for `IntlItem.DateTime` and `Cmds.format_date`.
+/// Empty `locale` uses the visitor's default locale; empty `time_zone` uses their local time zone.
+/// When both `date_style` and `time_style` are `.None`, `Intl.DateTimeFormat` uses its default.
+@derive(Eq, Show)
+pub struct DateTimeOptions {
+    pub locale: str = ""
+    pub time_zone: str = ""
+    pub date_style: DateStyle = .Medium
+    pub time_style: DateStyle = .None
+    pub hour12: Option<bool> = .None
+}
+
+/// Number formatting style for `NumberOptions`.
+@derive(Copy, Eq, Show)
+pub enum NumberStyle { Decimal, Percent, Currency, Compact }
+
+pub fn NumberStyle.code(s: NumberStyle) -> u8 {
+    match s {
+        .Decimal => 0u8,
+        .Percent => 1u8,
+        .Currency => 2u8,
+        .Compact => 3u8,
+    }
+}
+
+/// Options for `IntlItem.Number`.
+/// When `min_fraction` or `max_fraction` is `.None`, `Intl.NumberFormat` uses the style and
+/// currency defaults (e.g. 2 for USD, 0 for JPY). Explicit values are clamped to `0..=20`,
+/// with `max >= min` when both are set.
+@derive(Eq, Show)
+pub struct NumberOptions {
+    pub locale: str = ""
+    pub style: NumberStyle = .Decimal
+    pub currency: str = ""
+    pub min_fraction: Option<u8> = .None
+    pub max_fraction: Option<u8> = .None
+    pub grouping: bool = true
+}
+
+/// Unit for `IntlItem.RelativeTime`.
+@derive(Copy, Eq, Show)
+pub enum RelativeUnit { Second, Minute, Hour, Day, Week, Month, Quarter, Year }
+
+pub fn RelativeUnit.code(u: RelativeUnit) -> u8 {
+    match u {
+        .Second => 0u8,
+        .Minute => 1u8,
+        .Hour => 2u8,
+        .Day => 3u8,
+        .Week => 4u8,
+        .Month => 5u8,
+        .Quarter => 6u8,
+        .Year => 7u8,
+    }
+}
+
+/// Options for `IntlItem.RelativeTime`.
+@derive(Eq, Show)
+pub struct RelativeTimeOptions {
+    pub locale: str = ""
+    pub short: bool = false
+    pub auto_numeric: bool = true
+}
+
+/// Code category for `IntlItem.DisplayName`.
+@derive(Copy, Eq, Show)
+pub enum DisplayKind { Region, Language, Currency }
+
+pub fn DisplayKind.code(k: DisplayKind) -> u8 {
+    match k {
+        .Region => 0u8,
+        .Language => 1u8,
+        .Currency => 2u8,
+    }
+}
+
+/// One formatting request inside a `Cmds.format_intl` batch.
+@derive(Eq, Show)
+pub enum IntlItem {
+    DateTime { epoch_ms: i64, options: DateTimeOptions = DateTimeOptions {} }
+    Number { value: f64, options: NumberOptions = NumberOptions {} }
+    RelativeTime { value: f64, unit: RelativeUnit, options: RelativeTimeOptions = RelativeTimeOptions {} }
+    DisplayName { code: str, kind: DisplayKind, locale: str = "" }
+}
+
+/// Batched reply delivered to `Subs.intl`.
+/// Includes the visitor's resolved default `locale` and `time_zone` (empty if `Intl` is absent).
+/// Individual items that fail (e.g. invalid locale, time zone, currency, or non-finite number)
+/// produce `""` in their slot without failing the rest of the batch.
+@derive(Eq, Show)
+pub struct IntlResult {
+    pub locale: str
+    pub time_zone: str
+    pub values: Vec<str>
+}
+
+priv fn put_date_time(mut w: WireOut, epoch_ms: i64, o: DateTimeOptions) {
+    w.u8(0u8)
+    w.i64(epoch_ms)
+    w.str(o.locale)
+    w.str(o.time_zone)
+    w.u8(o.date_style.code())
+    w.u8(o.time_style.code())
+    let h12: u8 = match o.hour12 {
+        .None => 0u8,
+        .Some(false) => 1u8,
+        .Some(true) => 2u8,
+    }
+    w.u8(h12)
+}
+
+priv fn encode_fraction(v: Option<u8>) -> u8 {
+    match v {
+        .None => 255u8,
+        .Some(n) => if n > 20u8 { 20u8 } else { n },
+    }
+}
+
+priv fn put_intl_item(mut w: WireOut, item: IntlItem) {
+    match item {
+        .DateTime { epoch_ms, options } => put_date_time(mut w, epoch_ms, options),
+        .Number { value, options } => {
+            w.u8(1u8)
+            w.f64(value)
+            w.str(options.locale)
+            w.u8(options.style.code())
+            w.str(options.currency)
+            w.u8(encode_fraction(options.min_fraction))
+            w.u8(encode_fraction(options.max_fraction))
+            w.bool(options.grouping)
+        },
+        .RelativeTime { value, unit, options } => {
+            w.u8(2u8)
+            w.f64(value)
+            w.u8(unit.code())
+            w.str(options.locale)
+            w.bool(options.short)
+            w.bool(options.auto_numeric)
+        },
+        .DisplayName { code, kind, locale } => {
+            w.u8(3u8)
+            w.str(code)
+            w.u8(kind.code())
+            w.str(locale)
+        },
+    }
+}
+
+/// Formats a batch of up to 1,024 `IntlItem` values in one host round-trip using cached
+/// browser `Intl.*` formatters. Receive the one-shot `IntlResult` via `Subs.intl(key, ...)`.
+pub fn Cmds.format_intl<M>(mut c: Cmds<M>, key: str, items: [IntlItem]) {
+    let n = if items.len() > MAX_INTL_BATCH { MAX_INTL_BATCH } else { items.len() }
+    let w = WireOut.with_capacity(8u64 + key.len() + n * 24u64)
+    w.str(key)
+    w.u32(n.to_u32())
+    for i in 0..n {
+        put_intl_item(mut w, items[i])
+    }
+    push_host_cmd(mut c, HC_INTL, w.into_vec())
+}
+
+/// Convenience wrapper around `Cmds.format_intl` for formatting a single timestamp.
+/// Receive the one-shot `IntlResult` via `Subs.intl(key, ...)`.
+pub fn Cmds.format_date<M>(
+    mut c: Cmds<M>,
+    key: str,
+    epoch_ms: i64,
+    o: DateTimeOptions = DateTimeOptions {},
+) {
+    let w = WireOut.with_capacity(28u64 + key.len() + o.locale.len() + o.time_zone.len())
+    w.str(key)
+    w.u32(1u32)
+    put_date_time(mut w, epoch_ms, o)
+    push_host_cmd(mut c, HC_INTL, w.into_vec())
+}
+
+priv fn decode_intl_reply(payload: [u8]) -> IntlResult fails { WireError } {
+    let r = WireIn.new(payload)
+    let locale = r.str()?
+    let time_zone = r.str()?
+    let count = r.u32()?.to_u64()
+    if count > MAX_INTL_BATCH { fail .BadData }
+    if count > r.remaining() / 4u64 { fail .UnexpectedEof }
+    let values = Vec.with_capacity<str>(count)
+    for _i in 0..count {
+        values.push(r.str()?)
+    }
+    if r.remaining() != 0u64 { fail .BadData }
+    IntlResult { locale: move locale, time_zone: move time_zone, values: move values }
+}
+
+/// Receives the one-shot reply for `Cmds.format_intl(key, ...)` and `Cmds.format_date(key, ...)`.
+/// Truncated, malformed, invalid-UTF-8, oversized, or trailing-byte payloads are dropped.
+pub fn Subs.intl<M>(mut sub: Subs<M>, key: str, send: (move IntlResult) -> M) {
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_INTL_REPLY, key) {
+            let .Ok(res) = try { decode_intl_reply(sub.core.payload)? } else { return }
+            sub.routed.push(send(move res))
+        }
+        return
+    }
+    sub.core.wants_host = true
+}

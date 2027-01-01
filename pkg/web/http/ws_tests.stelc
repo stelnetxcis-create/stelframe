@@ -1,0 +1,115 @@
+/// Unit tests for `pkg/web/http/ws.stelc`.
+namespace web.http
+
+priv const RFC_WS_KEY: str = "dGhlIHNhbXBsZSBub25jZQ=="
+
+test "is_ws_upgrade validates RFC 6455 handshake headers" {
+    let .Some(ok) = parse_req(
+        "GET /ws HTTP/1.1\r\nHost: app.example\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${RFC_WS_KEY}\r\n\r\n",
+    ) else { assert false; return }
+    assert is_ws_upgrade(ok)
+
+    let .Some(post) = parse_req(
+        "POST /ws HTTP/1.1\r\nHost: app.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${RFC_WS_KEY}\r\n\r\n",
+    ) else { assert false; return }
+    assert !is_ws_upgrade(post)
+
+    let .Some(bad_ver) = parse_req(
+        "GET /ws HTTP/1.1\r\nHost: app.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: ${RFC_WS_KEY}\r\n\r\n",
+    ) else { assert false; return }
+    assert !is_ws_upgrade(bad_ver)
+
+    let .Some(bad_key) = parse_req(
+        "GET /ws HTTP/1.1\r\nHost: app.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: short\r\n\r\n",
+    ) else { assert false; return }
+    assert !is_ws_upgrade(bad_key)
+
+    let .Some(no_conn) = parse_req(
+        "GET /ws HTTP/1.1\r\nHost: app.example\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${RFC_WS_KEY}\r\n\r\n",
+    ) else { assert false; return }
+    assert !is_ws_upgrade(no_conn)
+}
+
+test "check_ws_origin prevents CSWSH and fails closed on missing Origin" {
+    let .Some(same) = parse_req(
+        "GET /ws HTTP/1.1\r\nHost: app.example\r\nOrigin: https://app.example\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(evil) = parse_req(
+        "GET /ws HTTP/1.1\r\nHost: app.example\r\nOrigin: https://evil.example\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(missing) = parse_req(
+        "GET /ws HTTP/1.1\r\nHost: app.example\r\nSec-Fetch-Site: same-origin\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(cross_sfs) = parse_req(
+        "GET /ws HTTP/1.1\r\nHost: app.example\r\nOrigin: https://app.example\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(fwd) = parse_req(
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Forwarded-Host: app.example\r\nOrigin: https://app.example\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(null_orig) = parse_req(
+        "GET /ws HTTP/1.1\r\nHost: app.example\r\nOrigin: null\r\n\r\n",
+    ) else { assert false; return }
+
+    assert check_ws_origin(same)
+    assert check_ws_origin(same, "https://app.example, http://localhost:3000")
+    assert !check_ws_origin(evil)
+    assert !check_ws_origin(evil, "https://app.example")
+    assert !check_ws_origin(missing)
+    assert !check_ws_origin(missing, "https://app.example")
+    assert !check_ws_origin(cross_sfs)
+    assert check_ws_origin(cross_sfs, "https://app.example")
+    assert !check_ws_origin(fwd)
+    assert check_ws_origin(fwd, "", true)
+    assert !check_ws_origin(null_orig)
+
+    // Explicit allowlist permits same-site/cross-site connections (e.g. app -> api) and
+    // fails closed on mismatched origins or empty/slash-only allowlist entries.
+    let .Some(same_site) = parse_req(
+        "GET /ws HTTP/1.1\r\nHost: api.example\r\nOrigin: https://app.example\r\nSec-Fetch-Site: same-site\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(same_site_evil) = parse_req(
+        "GET /ws HTTP/1.1\r\nHost: api.example\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: same-site\r\n\r\n",
+    ) else { assert false; return }
+    assert check_ws_origin(same_site, "https://app.example")
+    assert check_ws_origin(same_site, " https://app.example/ ")
+    assert !check_ws_origin(same_site, "https://other.example")
+    assert !check_ws_origin(same_site)
+    assert !check_ws_origin(same_site_evil, "https://app.example")
+    assert !check_ws_origin(same, ",")
+    assert !check_ws_origin(same, "   ")
+    assert !check_ws_origin(same, "/")
+    assert !check_ws_origin(same, " , /// ")
+}
+
+test "ws_upgrade returns 101 Outcome.Upgrade or 426/403/400 rejection" {
+    let .Some(plain) = parse_req(
+        "GET /ws HTTP/1.1\r\nHost: app.example\r\nOrigin: https://app.example\r\n\r\n",
+    ) else { assert false; return }
+    match ws_upgrade(plain, "https://app.example") {
+        .Reply(resp) => assert resp.status == 426u16,
+        _ => assert false,
+    }
+
+    let .Some(bad_origin) = parse_req(
+        "GET /ws HTTP/1.1\r\nHost: app.example\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${RFC_WS_KEY}\r\n\r\n",
+    ) else { assert false; return }
+    match ws_upgrade(bad_origin, "https://app.example") {
+        .Reply(resp) => assert resp.status == 403u16,
+        _ => assert false,
+    }
+
+    let .Some(good) = parse_req(
+        "GET /ws HTTP/1.1\r\nHost: app.example\r\nOrigin: https://app.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${RFC_WS_KEY}\r\nSec-WebSocket-Protocol: chat.v1, chat.v2\r\n\r\n",
+    ) else { assert false; return }
+    match ws_upgrade(good, "https://app.example", false, "chat.v2") {
+        .Upgrade { head, .. } => assert head.status == 101u16,
+        _ => assert false,
+    }
+    match ws_upgrade(good, "https://app.example", false, "chat.v9") {
+        .Reply(resp) => assert resp.status == 400u16,
+        _ => assert false,
+    }
+
+    let rej = ws_reject_response(403u16)
+    assert rej.status == 403u16
+}

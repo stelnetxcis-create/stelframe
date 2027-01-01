@@ -1,0 +1,273 @@
+/// Headless, `std.Storable` wrapper around the native HTML Popover API (`[popover]`)
+/// and `web.Cmds.{show_popover, hide_popover, toggle_popover}`.
+///
+/// Placement enums (`Popover.Side`, `Popover.Align`) match `ui.kit.popover` and are emitted
+/// as `data-side` and `data-align` attributes for CSS positioning (including CSS Anchor
+/// Positioning) with zero inline styles.
+namespace web.ui
+
+/// Preferred edge for placing a popover relative to its trigger.
+@derive(Copy, Eq, Hash, Show, web.Wire)
+pub enum Popover.Side {
+    Top
+    Bottom
+    Left
+    Right
+}
+
+impl Default for Popover.Side {
+    fn default() -> Self { .Bottom }
+}
+
+pub fn Popover.Side.as_str(s: Popover.Side) -> str {
+    match s {
+        .Top => "top",
+        .Bottom => "bottom",
+        .Left => "left",
+        .Right => "right",
+    }
+}
+
+/// Cross-axis alignment along the chosen `Popover.Side`.
+@derive(Copy, Eq, Hash, Show, web.Wire)
+pub enum Popover.Align {
+    Start
+    Center
+    End
+}
+
+impl Default for Popover.Align {
+    fn default() -> Self { .Start }
+}
+
+pub fn Popover.Align.as_str(a: Popover.Align) -> str {
+    match a {
+        .Start => "start",
+        .Center => "center",
+        .End => "end",
+    }
+}
+
+/// Native HTML `popover` attribute mode.
+@derive(Copy, Eq, Hash, Show, web.Wire)
+pub enum Popover.Mode {
+    /// Light-dismiss on outside click and `Escape`.
+    Auto
+    /// Explicit open/close only.
+    Manual
+}
+
+impl Default for Popover.Mode {
+    fn default() -> Self { .Auto }
+}
+
+pub fn Popover.Mode.as_str(m: Popover.Mode) -> str {
+    match m {
+        .Auto => "auto",
+        .Manual => "manual",
+    }
+}
+
+/// ARIA popup role emitted as `aria-haspopup` on the trigger and `role` on the panel.
+@derive(Copy, Eq, Hash, Show, web.Wire)
+pub enum Popover.PopupKind {
+    Dialog
+    Menu
+    Listbox
+    Tree
+    Grid
+}
+
+impl Default for Popover.PopupKind {
+    fn default() -> Self { .Dialog }
+}
+
+pub fn Popover.PopupKind.as_str(k: Popover.PopupKind) -> str {
+    match k {
+        .Dialog => "dialog",
+        .Menu => "menu",
+        .Listbox => "listbox",
+        .Tree => "tree",
+        .Grid => "grid",
+    }
+}
+
+/// How a `Popover` trigger button opens and closes its panel.
+@derive(Copy, Eq, Hash, Show, web.Wire)
+pub enum Popover.TriggerMode {
+    /// Attaches `popovertarget` for zero-JS toggling.
+    Native
+    /// Emits `Popover.Event.RequestToggle` on click. Prefer `mode: .Manual` so `.Auto`
+    /// light-dismiss does not hide the popover on `pointerup` right before `click` reopens it.
+    Controlled
+}
+
+impl Default for Popover.TriggerMode {
+    fn default() -> Self { .Native }
+}
+
+/// Open/closed state for a native `[popover]` panel.
+/// Contains no `fn` pointers so it stays `std.Storable` across `std.hot` reloads.
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub struct Popover {
+    pub open: bool = false
+    priv id_bits: u64 = 0u64
+}
+
+/// Presentation and accessibility options for `Popover`.
+@derive(Copy)
+pub struct Popover.Options {
+    pub mode: Popover.Mode = .Auto
+    pub side: Popover.Side = .Bottom
+    pub align: Popover.Align = .Start
+    /// ARIA popup role for `aria-haspopup` on the trigger and `role` on the panel (`.None` omits both).
+    pub haspopup: Option<Popover.PopupKind> = .Some(.Dialog)
+    pub label: view str = ""
+    pub class: view str = ""
+    pub trigger_class: view str = ""
+    pub disabled: bool = false
+    pub trigger: Popover.TriggerMode = .Native
+}
+
+/// Events emitted by `Popover` view helpers and consumed by `Popover.step`.
+@derive(Copy, Eq, Show)
+pub enum Popover.Event {
+    /// Synchronizes state (and panel `web.Id`) from the native `toggle` event.
+    Toggle { open: bool, id: web.Id }
+    /// Emitted when `trigger` is `.Controlled` and the trigger is clicked.
+    RequestToggle(web.Id)
+}
+
+pub fn Popover.new() -> Popover {
+    Popover { open: false, id_bits: 0u64 }
+}
+
+pub fn Popover.is_open(p: Popover) -> bool { p.open }
+
+pub fn Popover.id(p: Popover) -> Option<web.Id> {
+    if p.id_bits == 0u64 { .None } else { .Some(web.Id.from_bits(p.id_bits)) }
+}
+
+/// Shows the keyed `[popover]` element via `Cmds.show_popover`.
+pub fn Popover.show<M>(mut p: Popover, id: web.Id, mut c: web.Cmds<M>) {
+    p.open = true
+    p.id_bits = id.raw()
+    c.show_popover(id)
+}
+
+/// Hides the popover using the `web.Id` stored by the most recent `show`, `toggle`, or native `Toggle` event.
+pub fn Popover.hide<M>(mut p: Popover, mut c: web.Cmds<M>) {
+    p.open = false
+    if p.id_bits != 0u64 {
+        c.hide_popover(web.Id.from_bits(p.id_bits))
+    }
+}
+
+/// Hides the popover for an explicit `id`.
+pub fn Popover.hide_id<M>(mut p: Popover, id: web.Id, mut c: web.Cmds<M>) {
+    p.open = false
+    p.id_bits = id.raw()
+    c.hide_popover(id)
+}
+
+/// Toggles the keyed `[popover]` element via `Cmds.toggle_popover`.
+pub fn Popover.toggle<M>(mut p: Popover, id: web.Id, mut c: web.Cmds<M>) {
+    p.open = !p.open
+    p.id_bits = id.raw()
+    c.toggle_popover(id)
+}
+
+/// Updates `open` directly from a native `toggle` event without issuing a host command.
+pub fn Popover.set_open(mut p: Popover, open: bool) {
+    p.open = open
+}
+
+/// Advances `Popover` state for one `Popover.Event`.
+/// `RequestToggle` issues an explicit `hide_popover` when `p.open` is `true` and `show_popover`
+/// when `false` (instead of `toggle_popover`) so controlled state stays aligned with the DOM.
+pub fn Popover.step<M>(mut p: Popover, event: Popover.Event, mut c: web.Cmds<M>) {
+    match event {
+        .Toggle { open, id } => {
+            p.set_open(open)
+            if !id.is_none() { p.id_bits = id.raw() }
+        },
+        .RequestToggle(id) => {
+            if p.open {
+                p.hide_id(id, mut c)
+            } else {
+                p.show(id, mut c)
+            }
+        },
+    }
+}
+
+/// Renders an accessible `<button>` trigger linked to `panel_id`.
+pub fn Popover.draw_trigger<M: std.Storable>(
+    p: Popover,
+    mut v: web.View<M>,
+    key: str,
+    panel_id: web.Id,
+    send: (Popover.Event) -> M,
+    options: Popover.Options = Popover.Options {},
+    body: (mut web.View<M>) -> (),
+) {
+    let panel_dom = dom_id(panel_id)
+    v.el("button", key: key, class: "bw-popover__trigger", disabled: options.disabled) { v =>
+        if !options.trigger_class.is_empty() { v.class(options.trigger_class) }
+        v.attr("type", "button")
+        v.attr("data-state", if p.open { "open" } else { "closed" })
+        v.aria(.Expanded(p.open))
+        v.aria(.Controls(panel_id))
+        if options.haspopup is .Some(kind) {
+            v.attr("aria-haspopup", kind.as_str())
+        }
+        match options.trigger {
+            .Native => v.attr("popovertarget", panel_dom),
+            .Controlled => v.on(web.CLICK) { _ev => .Some(send(.RequestToggle(panel_id))) },
+        }
+        body(mut v)
+    }
+}
+
+/// Renders the native `[popover]` panel and returns its `web.Id`.
+pub fn Popover.draw_panel<M: std.Storable>(
+    p: Popover,
+    mut v: web.View<M>,
+    key: str,
+    send: (Popover.Event) -> M,
+    options: Popover.Options = Popover.Options {},
+    body: (mut web.View<M>) -> (),
+) -> web.Id {
+    let panel_id = v.child_id(key)
+    let panel_dom = dom_id(panel_id)
+    let panel_role = if options.haspopup is .Some(kind) { kind.as_str() } else { "" }
+    v.div(key: key, id: panel_dom, class: "bw-popover", role: panel_role, label: options.label) { v =>
+        if !options.class.is_empty() { v.class(options.class) }
+        v.attr("popover", options.mode.as_str())
+        v.attr("data-state", if p.open { "open" } else { "closed" })
+        v.attr("data-side", options.side.as_str())
+        v.attr("data-align", options.align.as_str())
+        v.on(web.TOGGLE) { ev => .Some(send(.Toggle { open: ev.open, id: panel_id })) }
+        body(mut v)
+    }
+    panel_id
+}
+
+/// Renders a paired trigger and panel inside a scoped wrapper and returns the panel's `web.Id`.
+pub fn Popover.draw<M: std.Storable>(
+    p: Popover,
+    mut v: web.View<M>,
+    key: str,
+    send: (Popover.Event) -> M,
+    options: Popover.Options,
+    trigger: (mut web.View<M>) -> (),
+    panel: (mut web.View<M>) -> (),
+) -> web.Id {
+    let root_id = v.child_id(key)
+    let panel_id = root_id.child("panel")
+    v.span(key: key, class: "bw-popover-root") { v =>
+        p.draw_trigger(mut v, "trigger", panel_id, send, options, trigger)
+        let _ = p.draw_panel(mut v, "panel", send, options, panel)
+    }
+    panel_id
+}

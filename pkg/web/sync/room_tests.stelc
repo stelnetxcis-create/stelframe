@@ -1,0 +1,176 @@
+/// Tests for `web.sync.Room` request headers, `gen` query parameter, `Show` redaction, and `web.Wire` round-trip.
+namespace web.sync
+
+@derive(Copy, Eq, Show, std.Json, web.Wire)
+priv struct Counter {
+    pub n: i64 = 0i64
+}
+
+@derive(Copy, Eq, Show, std.Json, web.Wire)
+priv enum CounterOp {
+    Add(i64)
+}
+
+impl sync.Apply<Counter> for CounterOp {
+    fn apply(op: Self, mut s: Counter) {
+        match op {
+            .Add(d) => { s.n += d },
+        }
+    }
+}
+
+priv struct HarnessState {
+    pub room: Room<Counter, CounterOp>
+}
+
+priv enum HarnessMsg {
+    Sync(Msg)
+    Add(i64)
+    Retry
+    RefreshAuth(str)
+}
+
+priv fn h_init(move p: (u64, u64)) -> HarnessState {
+    let room = Room.seeded<Counter, CounterOp, CounterOp>(
+        "/sync/c",
+        Counter { n: 0i64 },
+        p.0,
+        p.1,
+        Options {
+            config: sync.RoomConfig { schema: 1u32 },
+            headers: [
+                ("Authorization", "Bearer tok-123"),
+                ("X-Tenant", "acme"),
+                ("content-type", "text/plain"),
+            ],
+        },
+    )
+    HarnessState { room: move room }
+}
+
+priv fn h_draw(_s: HarnessState, mut _v: web.View<HarnessMsg>) {}
+
+priv fn h_mount(mut s: HarnessState, env: web.Env, mut c: web.Cmds<HarnessMsg>) {
+    let _ = s.room.mount(env, mut c)
+}
+
+priv fn h_on(mut s: HarnessState, move m: HarnessMsg, mut c: web.Cmds<HarnessMsg>) {
+    match move m {
+        .Sync(sm) => { let _ = s.room.step(move sm, mut c) },
+        .Add(d) => { let _ = s.room.submit(.Add(d), mut c) },
+        .Retry => { let _ = s.room.retry_now(mut c) },
+        .RefreshAuth(tok) => {
+            s.room.set_headers([("Authorization", "Bearer ${tok}")])
+            let _ = s.room.resume(mut c)
+        },
+    }
+}
+
+priv fn h_listen(s: HarnessState, mut sub: web.Subs<HarnessMsg>) {
+    s.room.listen(mut sub) { move sm => .Sync(move sm) }
+}
+
+priv fn find_fetch(t: web.TestApp<HarnessState, HarnessMsg>, id: web.RequestId) -> Option<web.Request> {
+    let all = t.fetches()
+    for i in 0..all.len() {
+        if all[i].0 == id { return .Some(all[i].1.clone()) }
+    }
+    .None
+}
+
+test "web.sync.Room attaches Options.headers, skips Content-Type, appends gen, redacts Show, and round-trips Wire" {
+    let app = web.App.from("sync-hdr", h_init, h_draw, h_on)
+        .on_mount(h_mount)
+        .listen(h_listen)
+    let t = web.TestApp.new(app, (0u64, 0u64), web.Env { seed: (0x1u64, 0x2u64) })?
+
+    // Initial pull has gen == 0 (no &gen= query param) and skips Content-Type (case-insensitive).
+    let p1 = t.state().room.pull_request() ?? fail NotFound {}
+    let r1 = find_fetch(t, p1) ?? fail NotFound {}
+    assert !r1.url.contains("&gen=")
+    assert r1.headers == [
+        ("Authorization", "Bearer tok-123"),
+        ("X-Tenant", "acme"),
+    ]
+
+    // Reply with gen == 3 snapshot; room adopts gen == 3.
+    let snap: sync.PullResponse<Counter, CounterOp> = .{
+        seq: 5u64,
+        through: 0u64,
+        body: .Snapshot { state: Counter { n: 10i64 } },
+        gen: 3u64,
+    }
+    t.reply_json(p1, 200u16, snap)
+    assert t.state().room.gen() == 3u64
+    assert t.state().room.base_seq() == 5u64
+
+    // Next pull includes &gen=3.
+    t.send(.Retry)
+    let p2 = t.state().room.pull_request() ?? fail NotFound {}
+    let r2 = find_fetch(t, p2) ?? fail NotFound {}
+    assert r2.url.contains("&gen=3")
+
+    // Push carries configured headers except Content-Type (case-insensitive).
+    t.send(.Add(2i64))
+    let push_id = t.state().room.push_request() ?? fail NotFound {}
+    let pr = find_fetch(t, push_id) ?? fail NotFound {}
+    assert pr.headers == [
+        ("Authorization", "Bearer tok-123"),
+        ("X-Tenant", "acme"),
+    ]
+
+    // Show redacts header values on both Options and Room.
+    let opts = Options { headers: [("Authorization", "Bearer tok-secret")] }
+    let opts_s = ""
+    std.Show.show(opts, mut opts_s)
+    assert opts_s.contains("Authorization")
+    assert opts_s.contains("<redacted>")
+    assert !opts_s.contains("tok-secret")
+
+    let room_s = ""
+    std.Show.show(t.state().room, mut room_s)
+    assert room_s.contains("Authorization")
+    assert room_s.contains("<redacted>")
+    assert !room_s.contains("tok-123")
+    assert !room_s.contains("acme")
+
+    // web.Wire round-trip preserves gen and headers.
+    let out = web.WireOut.new()
+    web.Wire.put<Room<Counter, CounterOp>>(t.state().room, mut out)
+    let src = web.WireIn.from_vec(out.into_vec())
+    let decoded = web.Wire.take<Room<Counter, CounterOp>>(mut src)?
+    assert decoded.gen() == 3u64
+    assert decoded == t.state().room
+}
+
+test "web.sync.Room set_headers refreshes bearer token after 401 and preserves outbox and seeded gen" {
+    let app = web.App.from("sync-auth", h_init, h_draw, h_on)
+        .on_mount(h_mount)
+        .listen(h_listen)
+    let t = web.TestApp.new(app, (4u64, 7u64), web.Env { seed: (0x3u64, 0x4u64) })?
+
+    // Seeded gen survives Room.mount and is sent on the initial pull.
+    assert t.state().room.gen() == 7u64
+    let p1 = t.state().room.pull_request() ?? fail NotFound {}
+    let r1 = find_fetch(t, p1) ?? fail NotFound {}
+    assert r1.url.contains("&gen=7")
+
+    // Queue an op and fail both pull and push with 401 -> AuthPaused with outbox intact.
+    t.send(.Add(5i64))
+    let push1 = t.state().room.push_request() ?? fail NotFound {}
+    t.reply_error(p1, .Status(401u16, "expired"))
+    t.reply_error(push1, .Status(401u16, "expired"))
+    assert t.state().room.status() is .AuthPaused { .. }
+    assert t.state().room.pending_len() == 1u64
+    assert t.state().room.get().n == 5i64
+
+    // Refresh headers and resume -> new token is sent on both pull and retried push.
+    t.send(.RefreshAuth("tok-fresh"))
+    assert t.state().room.pending_len() == 1u64
+    let push2 = t.state().room.push_request() ?? fail NotFound {}
+    let pr2 = find_fetch(t, push2) ?? fail NotFound {}
+    assert pr2.headers == [("Authorization", "Bearer tok-fresh")]
+    let p2 = t.state().room.pull_request() ?? fail NotFound {}
+    let r2 = find_fetch(t, p2) ?? fail NotFound {}
+    assert r2.headers == [("Authorization", "Bearer tok-fresh")]
+}

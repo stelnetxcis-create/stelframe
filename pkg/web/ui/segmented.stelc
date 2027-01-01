@@ -1,0 +1,208 @@
+/// Accessible segmented control (`role="radiogroup"` or `role="tablist"`) with roving
+/// `tabindex`, `ArrowLeft`/`ArrowRight`/`ArrowUp`/`ArrowDown`/`Home`/`End` navigation
+/// skipping disabled items, `data-bw-keys`, and a `Choice`-typed `segmented_choice` helper.
+namespace web.ui
+
+/// ARIA role pair for a segmented control.
+@derive(Copy, Eq, Hash, Show, web.Wire)
+pub enum SegmentedRole {
+    /// `role="radiogroup"` with `role="radio"` and `aria-checked`.
+    RadioGroup
+    /// `role="tablist"` with `role="tab"` and `aria-selected`.
+    TabList
+}
+
+impl Default for SegmentedRole {
+    fn default() -> Self { .RadioGroup }
+}
+
+/// One segment in a `segmented` control.
+@derive(Eq, Show, web.Wire)
+pub struct SegmentedItem {
+    pub value: str
+    pub label: str
+    pub disabled: bool = false
+}
+
+/// Behavior and presentation options for `segmented` and `segmented_choice`.
+@derive(Copy)
+pub struct SegmentedOptions {
+    pub label: view str = ""
+    pub class: view str = ""
+    pub role: SegmentedRole = .RadioGroup
+    pub wrap: EdgeBehavior = .Wrap
+    pub disabled: bool = false
+}
+
+/// Events emitted by `segmented` and consumed by `segmented_step`.
+@derive(Eq, Show)
+pub enum SegmentedEvent {
+    Select { index: u64, value: str, target: web.Id }
+    Key { index: u64, event: web.KeyEvent, group: web.Id }
+}
+
+priv fn first_enabled(items: [SegmentedItem]) -> Option<u64> {
+    for i in 0..items.len() {
+        if !items[i].disabled { return .Some(i) }
+    }
+    .None
+}
+
+priv fn last_enabled(items: [SegmentedItem]) -> Option<u64> {
+    let i = items.len()
+    while i > 0u64 {
+        i -= 1u64
+        if !items[i].disabled { return .Some(i) }
+    }
+    .None
+}
+
+priv fn step_direction(items: [SegmentedItem], current: u64, direction: Direction, wrap: EdgeBehavior) -> Option<u64> {
+    let n = items.len()
+    if n == 0u64 { return .None }
+    let start = if current < n { current } else { 0u64 }
+    let forward = direction is .Forward
+    let wraps = wrap is .Wrap
+    for step in 1u64..=n {
+        let idx: u64 = if forward {
+            let raw = start + step
+            if raw >= n {
+                if !wraps { return .None }
+                raw - n
+            } else {
+                raw
+            }
+        } else if step > start {
+            if !wraps { return .None }
+            n - (step - start)
+        } else {
+            start - step
+        }
+        if !items[idx].disabled { return .Some(idx) }
+    }
+    .None
+}
+
+/// Computes the next enabled segment index for a navigation key, or `.None` if unhandled
+/// or no enabled destination exists.
+pub fn segmented_next_index(
+    items: [SegmentedItem],
+    current: u64,
+    key: str,
+    wrap: EdgeBehavior = .Wrap,
+) -> Option<u64> {
+    match key {
+        "ArrowRight" | "ArrowDown" => step_direction(items, current, .Forward, wrap),
+        "ArrowLeft" | "ArrowUp" => step_direction(items, current, .Backward, wrap),
+        "Home" => first_enabled(items),
+        "End" => last_enabled(items),
+        _ => .None,
+    }
+}
+
+/// Handles a `SegmentedEvent`, moving focus on keyboard navigation and returning the
+/// newly selected segment index (or `.None` if ignored).
+pub fn segmented_step<M>(
+    items: [SegmentedItem],
+    move event: SegmentedEvent,
+    mut c: web.Cmds<M>,
+    options: SegmentedOptions = SegmentedOptions {},
+) -> Option<u64> {
+    if options.disabled { return .None }
+    match move event {
+        .Select { index, .. } => {
+            if index < items.len() && !items[index].disabled { .Some(index) } else { .None }
+        },
+        .Key { index, event: kev, group } => {
+            if kev.composing || has_nav_mod(kev) { return .None }
+            let .Some(next) = segmented_next_index(items, index, kev.key, options.wrap) else { return .None }
+            c.prevent_default()
+            if !group.is_none() {
+                let seg_key = "seg-${next}"
+                c.focus(group.child(seg_key))
+            }
+            .Some(next)
+        },
+    }
+}
+
+priv fn is_segmented_key(k: str) -> bool {
+    k == "ArrowLeft" || k == "ArrowRight" || k == "ArrowUp" || k == "ArrowDown" || k == "Home" || k == "End"
+}
+
+/// Renders a segmented control with roving `tabindex` and `radiogroup` or `tablist` semantics.
+pub fn segmented<M: std.Storable>(
+    mut v: web.View<M>,
+    key: str,
+    items: [SegmentedItem],
+    selected: u64,
+    options: SegmentedOptions = SegmentedOptions {},
+    send: (move SegmentedEvent) -> M,
+) {
+    let is_tabs = options.role is .TabList
+    let group_role = if is_tabs { "tablist" } else { "radiogroup" }
+    let item_role = if is_tabs { "tab" } else { "radio" }
+    let tab_index: Option<u64> = if options.disabled {
+        .None
+    } else if selected < items.len() && !items[selected].disabled {
+        .Some(selected)
+    } else {
+        first_enabled(items)
+    }
+    let group_id = v.child_id(key)
+    v.div(key: key, class: "bw-segmented", role: group_role, label: options.label) { v =>
+        if !options.class.is_empty() { v.class(options.class) }
+        v.attr("data-bw-keys", "")
+        for i in 0..items.len() {
+            let it = items[i]
+            let is_sel = i == selected
+            let is_dis = options.disabled || it.disabled
+            let is_stop = if tab_index is .Some(t) { t == i } else { false }
+            let seg_key = "seg-${i}"
+            let btn_id = group_id.child(seg_key)
+            let btn_dom = dom_id(btn_id)
+            let tab_stop: web.TabStop = if is_stop { .Yes } else { .Skip }
+            v.el("button", key: seg_key, id: btn_dom, class: "bw-segmented__item", role: item_role, tab: tab_stop, disabled: is_dis) { v =>
+                v.attr("type", "button")
+                v.attr("data-bw-keys", "")
+                v.attr("data-state", if is_sel { "selected" } else { "idle" })
+                if is_tabs {
+                    v.aria(.Selected(is_sel))
+                } else {
+                    v.aria(.Checked(is_sel))
+                }
+                if !is_dis {
+                    let val = it.value
+                    v.on(web.CLICK) { _ev =>
+                        .Some(send(.Select { index: i, value: val.clone(), target: btn_id }))
+                    }
+                    v.on(web.KEY_DOWN) { ev =>
+                        if ev.composing || has_nav_mod(ev) || !is_segmented_key(ev.key) {
+                            .None
+                        } else {
+                            .Some(send(.Key { index: i, event: ev.clone(), group: group_id }))
+                        }
+                    }
+                }
+                v.text(it.label)
+            }
+        }
+    }
+}
+
+/// Renders a segmented control directly from any `Choice` type.
+pub fn segmented_choice<M: std.Storable, C: Choice>(
+    mut v: web.View<M>,
+    key: str,
+    current: C,
+    options: SegmentedOptions = SegmentedOptions {},
+    send: (move SegmentedEvent) -> M,
+) {
+    let n = C.count()
+    let items: Vec<SegmentedItem> = Vec.with_capacity(n)
+    for i in 0..n {
+        let lbl = C.label(i)
+        items.push(SegmentedItem { value: lbl.clone(), label: move lbl, disabled: false })
+    }
+    segmented(mut v, key, items, C.index(current), options, send)
+}

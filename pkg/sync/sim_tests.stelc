@@ -1,0 +1,793 @@
+/// Deterministic multi-client fault-injection simulation (`Event != Op`, 4 clients, 2 users,
+/// per-user privacy filtering, server-trimmed titles & timestamps, `ReachTracker`, heal & quiesce).
+namespace sync
+
+@derive(Eq, std.Show, std.Json)
+priv struct TodoItem {
+    priv id: EntityId,
+    priv owner: UserId,
+    priv is_private: bool,
+    priv title: str,
+    priv done: bool,
+    priv created_at: u64,
+    priv author: UserId,
+}
+
+@derive(Eq, std.Show, std.Json)
+priv struct TodoState {
+    priv items: Vec<TodoItem>,
+}
+
+priv fn TodoState.empty() -> TodoState {
+    TodoState { items: [] }
+}
+
+priv fn TodoState.find(s: TodoState, id: EntityId) -> Option<u64> {
+    for i in 0u64..s.items.len() {
+        if s.items[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Client-submitted operation (`Op`).
+@derive(Eq, std.Show, std.Json)
+priv enum TodoOp {
+    Create { id: EntityId, owner_hint: UserId, title: str, is_private: bool },
+    Rename { id: EntityId, title: str },
+    SetDone { id: EntityId, done: bool },
+    Delete { id: EntityId },
+}
+
+/// Server-authoritative event (`Event != Op`): carries trimmed title, `created_at`, `author`, and
+/// canonical `owner`/`is_private` for per-user filtering.
+@derive(Eq, std.Show, std.Json)
+priv enum TodoEvent {
+    Created {
+        id: EntityId,
+        owner: UserId,
+        is_private: bool,
+        title: str,
+        created_at: u64,
+        author: UserId,
+    },
+    Renamed { id: EntityId, owner: UserId, is_private: bool, title: str },
+    DoneSet { id: EntityId, owner: UserId, is_private: bool, done: bool },
+    Deleted { id: EntityId, owner: UserId, is_private: bool },
+}
+
+/// Optimistic client prediction (`Apply<TodoState>` for `TodoOp`).
+impl Apply<TodoState> for TodoOp {
+    fn apply(op: TodoOp, mut s: TodoState) {
+        match op {
+            .Create { id, owner_hint, title, is_private } => {
+                // Insert-only: never overwrite an existing row.
+                if s.find(id).is_none() {
+                    s.items.push(TodoItem {
+                        id,
+                        owner: owner_hint,
+                        is_private,
+                        title: title.clone(),
+                        done: false,
+                        created_at: 0u64,
+                        author: owner_hint,
+                    })
+                }
+            },
+            .Rename { id, title } => {
+                if s.find(id) is .Some(i) {
+                    s.items[i].title = title.clone()
+                }
+            },
+            .SetDone { id, done } => {
+                if s.find(id) is .Some(i) {
+                    s.items[i].done = done
+                }
+            },
+            .Delete { id } => {
+                s.items.retain { it => it.id != id }
+            },
+        }
+    }
+}
+
+/// Authoritative event fold (`Apply<TodoState>` for `TodoEvent`).
+impl Apply<TodoState> for TodoEvent {
+    fn apply(ev: TodoEvent, mut s: TodoState) {
+        match ev {
+            .Created { id, owner, is_private, title, created_at, author } => {
+                if s.find(id).is_none() {
+                    s.items.push(TodoItem {
+                        id,
+                        owner,
+                        is_private,
+                        title: title.clone(),
+                        done: false,
+                        created_at,
+                        author,
+                    })
+                }
+            },
+            .Renamed { id, title, .. } => {
+                if s.find(id) is .Some(i) {
+                    s.items[i].title = title.clone()
+                }
+            },
+            .DoneSet { id, done, .. } => {
+                if s.find(id) is .Some(i) {
+                    s.items[i].done = done
+                }
+            },
+            .Deleted { id, .. } => {
+                s.items.retain { it => it.id != id }
+            },
+        }
+    }
+}
+
+@derive(Copy, Eq, std.Show)
+priv struct TodoPolicy {}
+
+impl ServerPolicy<TodoState, TodoOp, TodoEvent> for TodoPolicy {
+    fn execute(_p: Self, user: UserId, state: TodoState, op: TodoOp, next_seq: u64) -> Result<Vec<TodoEvent>, str> {
+        match op {
+            .Create { id, title, is_private, .. } => {
+                let trimmed: str = title.trim()
+                if trimmed.is_empty() {
+                    return .Err("empty title")
+                }
+                if state.find(id).is_some() {
+                    // Insert-only idempotent no-op.
+                    return .Ok([])
+                }
+                .Ok([TodoEvent.Created {
+                    id,
+                    owner: user,
+                    is_private,
+                    title: move trimmed,
+                    created_at: next_seq * 100u64,
+                    author: user,
+                }])
+            },
+            .Rename { id, title } => {
+                let trimmed: str = title.trim()
+                if trimmed.is_empty() {
+                    return .Err("empty title")
+                }
+                let .Some(i) = state.find(id) else {
+                    return .Ok([]) // Total: missing row is a harmless no-op.
+                }
+                if state.items[i].is_private && state.items[i].owner != user {
+                    return .Err("forbidden")
+                }
+                .Ok([TodoEvent.Renamed {
+                    id,
+                    owner: state.items[i].owner,
+                    is_private: state.items[i].is_private,
+                    title: move trimmed,
+                }])
+            },
+            .SetDone { id, done } => {
+                let .Some(i) = state.find(id) else {
+                    return .Ok([]) // e.g. SetDone(x) after rejected Create(x)!
+                }
+                if state.items[i].is_private && state.items[i].owner != user {
+                    return .Err("forbidden")
+                }
+                .Ok([TodoEvent.DoneSet {
+                    id,
+                    owner: state.items[i].owner,
+                    is_private: state.items[i].is_private,
+                    done,
+                }])
+            },
+            .Delete { id } => {
+                let .Some(i) = state.find(id) else {
+                    return .Ok([])
+                }
+                if state.items[i].is_private && state.items[i].owner != user {
+                    return .Err("forbidden")
+                }
+                .Ok([TodoEvent.Deleted {
+                    id,
+                    owner: state.items[i].owner,
+                    is_private: state.items[i].is_private,
+                }])
+            },
+        }
+    }
+
+    fn visible(_p: Self, user: UserId, ev: TodoEvent) -> bool {
+        match ev {
+            .Created { owner, is_private, .. } => !is_private || owner == user,
+            .Renamed { owner, is_private, .. } => !is_private || owner == user,
+            .DoneSet { owner, is_private, .. } => !is_private || owner == user,
+            .Deleted { owner, is_private, .. } => !is_private || owner == user,
+        }
+    }
+
+    fn project(_p: Self, user: UserId, state: TodoState) -> TodoState {
+        let out: Vec<TodoItem> = []
+        for i in 0u64..state.items.len() {
+            if !state.items[i].is_private || state.items[i].owner == user {
+                out.push(state.items[i].clone())
+            }
+        }
+        TodoState { items: move out }
+    }
+}
+
+priv fn has_private_leak(user: UserId, s: view TodoState) -> bool {
+    for i in 0u64..s.items.len() {
+        if s.items[i].is_private && s.items[i].owner != user {
+            return true
+        }
+    }
+    false
+}
+
+priv enum Packet {
+    PushReq { ci: u64, attempt: AttemptId, req: PushRequest<TodoOp> },
+    PushResp { ci: u64, attempt: AttemptId, resp: PushResponse },
+    PushErr { ci: u64, attempt: AttemptId, err: Error },
+    PullReq { ci: u64, attempt: AttemptId, req: PullRequest },
+    PullResp { ci: u64, attempt: AttemptId, resp: PullResponse<TodoState, TodoEvent> },
+    PullErr { ci: u64, attempt: AttemptId, err: Error },
+    PokeMsg { ci: u64, poke: Poke },
+}
+
+priv fn swap_remove_pkt(mut v: Vec<Packet>, idx: u64) -> Packet {
+    let last: u64 = v.len() - 1u64
+    if idx != last {
+        let tail: Packet = try { v.pop()? } catch { std.NotFound {} => return .PokeMsg { ci: 0u64, poke: Poke { seq: 0u64 } } }
+        std.mem.replace(mut v[idx], move tail)
+    } else {
+        try { v.pop()? } catch { std.NotFound {} => .PokeMsg { ci: 0u64, poke: Poke { seq: 0u64 } } }
+    }
+}
+
+priv struct SimClient {
+    priv user: UserId,
+    priv room: Room<TodoState, TodoOp, TodoEvent>,
+    priv reported_rej: Vec<u64>,
+    priv known_ids: Vec<EntityId>,
+}
+
+priv fn enqueue_step(
+    ci: u64,
+    mut sc: SimClient,
+    move st: Step<TodoOp>,
+    mut net: Vec<Packet>,
+    mut rt: verify.ReachTracker,
+) -> Option<str> {
+    let Step { effects, outcomes } = move st
+    for ef in move effects {
+        match ef {
+            .Push { attempt, request } => {
+                net.push(.PushReq { ci, attempt, req: move request })
+            },
+            .Pull { attempt, request } => {
+                net.push(.PullReq { ci, attempt, req: request })
+            },
+            _ => {},
+        }
+    }
+    for oc in move outcomes {
+        match oc {
+            .Rejected { id, .. } => {
+                if sc.reported_rej.contains(id.raw) {
+                    return .Some("duplicate Outcome.Rejected for id=${id.raw}")
+                }
+                sc.reported_rej.push(id.raw)
+                rt.reachable("outcome_rejected")
+            },
+            .SnapshotApplied { .. } => {
+                rt.reachable("snapshot_applied")
+            },
+            .Discarded { .. } => {},
+        }
+    }
+    .None
+}
+
+priv fn pick_transient_err(mut t: std.Tape) -> Error {
+    match t.pick(8u64) {
+        0u64 => .RateLimited,
+        1u64 => .Conflict,
+        2u64 => .ServerError { status: 500u16 },
+        3u64 => .ServerError { status: 502u16 },
+        4u64 => .ServerError { status: 503u16 },
+        5u64 => .Offline,
+        6u64 => .Timeout,
+        _ => .Aborted,
+    }
+}
+
+priv fn run_one_sim(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let mask: verify.SwarmMask = verify.swarm_fault_mask(mut t, 10u64)
+    let sse_dead: bool = t.bool()
+    if sse_dead { rt.reachable("sse_dead_trial") }
+    let max_tail: u64 = t.uint_span(1u64, 4u64)
+    let srv_schema: u32 = 1u32
+    let srv: ServerCore<TodoState, TodoOp, TodoEvent> = ServerCore.new(
+        TodoState.empty(),
+        ServerConfig { schema: srv_schema, max_tail },
+    )
+    let next_cid: u64 = 1u64
+    let clients: Vec<SimClient> = []
+    let net: Vec<Packet> = []
+    let all_ids: Vec<EntityId> = []
+
+    for ci in 0u64..4u64 {
+        let user: UserId = UserId.new(if ci < 2u64 { 1u64 } else { 2u64 })
+        let cid: ClientId = ClientId.new(0xabcd_0000u64 + ci, next_cid)
+        next_cid += 1u64
+        let cfg: RoomConfig = RoomConfig { schema: 1u32, max_batch: 3u64, stall_after: 3u32 }
+        let room: Room<TodoState, TodoOp, TodoEvent> = Room.new(cid, TodoState.empty(), cfg)
+        let st: Step<TodoOp> = room.start()
+        let sc: SimClient = SimClient { user, room: move room, reported_rej: [], known_ids: [] }
+        if enqueue_step(ci, mut sc, move st, mut net, mut rt) is .Some(msg) {
+            return verify.Check.fail("start", .Custom("dup_reject"), msg)
+        }
+        clients.push(move sc)
+    }
+
+    let steps: u64 = t.uint_span(10u64, 40u64)
+    for _step in 0u64..steps {
+        let kind: u64 = t.pick(12u64)
+        if kind < 3u64 {
+            // Submit a local op (including dependent rejected Create -> SetDone!).
+            let ci: u64 = t.pick(4u64)
+            let u: UserId = clients[ci].user
+            let op_pick: u64 = t.pick(6u64)
+            if op_pick == 0u64 {
+                // Dependent Create(x, "   ") [will be rejected!] -> SetDone(x, true)
+                let eid: EntityId = clients[ci].room.next_entity_id()
+                let (_i1, s1) = clients[ci].room.submit(.Create { id: eid, owner_hint: u, title: "   ", is_private: false })
+                if enqueue_step(ci, mut clients[ci], move s1, mut net, mut rt) is .Some(msg) {
+                    return verify.Check.fail("submit", .Custom("dup_reject"), msg)
+                }
+                let (_i2, s2) = clients[ci].room.submit(.SetDone { id: eid, done: true })
+                if enqueue_step(ci, mut clients[ci], move s2, mut net, mut rt) is .Some(msg) {
+                    return verify.Check.fail("submit", .Custom("dup_reject"), msg)
+                }
+                rt.reachable("dependent_rejected_create")
+            } else if op_pick <= 2u64 || all_ids.is_empty() {
+                let eid: EntityId = clients[ci].room.next_entity_id()
+                let is_priv: bool = t.bool()
+                let title: str = if t.bool() { "  task-${next_cid}-${_step}  " } else { "item-${_step}" }
+                all_ids.push(eid)
+                clients[ci].known_ids.push(eid)
+                let (_i, s1) = clients[ci].room.submit(.Create { id: eid, owner_hint: u, title: move title, is_private: is_priv })
+                if enqueue_step(ci, mut clients[ci], move s1, mut net, mut rt) is .Some(msg) {
+                    return verify.Check.fail("submit", .Custom("dup_reject"), msg)
+                }
+                if is_priv { rt.reachable("private_create") }
+            } else {
+                let eid: EntityId = all_ids[t.pick(all_ids.len())]
+                let op: TodoOp = if op_pick == 3u64 {
+                    .Rename { id: eid, title: "  ren-${_step} " }
+                } else if op_pick == 4u64 {
+                    .SetDone { id: eid, done: t.bool() }
+                } else {
+                    .Delete { id: eid }
+                }
+                let (_i, s1) = clients[ci].room.submit(move op)
+                if enqueue_step(ci, mut clients[ci], move s1, mut net, mut rt) is .Some(msg) {
+                    return verify.Check.fail("submit", .Custom("dup_reject"), msg)
+                }
+            }
+        } else if kind < 8u64 && !net.is_empty() {
+            // Pick an arbitrary packet (reorder!) and optionally drop/dup/fault it.
+            let idx: u64 = t.pick(net.len())
+            let pkt: Packet = swap_remove_pkt(mut net, idx)
+            let is_local_err: bool = (pkt is .PushErr { .. }) || (pkt is .PullErr { .. })
+            if !is_local_err && mask.enabled(0u64) && t.pick(6u64) == 0u64 {
+                // Drop network packet -> client's local transport timer eventually yields Timeout.
+                rt.reachable("packet_drop")
+                match pkt {
+                    .PushReq { ci, attempt, .. } => net.push(.PushErr { ci, attempt, err: .Timeout }),
+                    .PushResp { ci, attempt, .. } => net.push(.PushErr { ci, attempt, err: .Timeout }),
+                    .PullReq { ci, attempt, .. } => net.push(.PullErr { ci, attempt, err: .Timeout }),
+                    .PullResp { ci, attempt, .. } => net.push(.PullErr { ci, attempt, err: .Timeout }),
+                    _ => {},
+                }
+                continue
+            }
+            if mask.enabled(1u64) && t.pick(8u64) == 0u64 && net.len() < 64u64 {
+                // Duplicate packet!
+                rt.reachable("packet_dup")
+                net.push(pkt.clone())
+            }
+            match pkt {
+                .PushReq { ci, attempt, req } => {
+                    if mask.enabled(2u64) && t.pick(8u64) == 0u64 {
+                        let err: Error = if t.bool() { .Unauthorized } else { .Forbidden }
+                        rt.reachable("auth_error")
+                        net.push(.PushErr { ci, attempt, err })
+                    } else if mask.enabled(3u64) && t.pick(6u64) == 0u64 {
+                        rt.reachable("transient_error")
+                        net.push(.PushErr { ci, attempt, err: pick_transient_err(mut t) })
+                    } else {
+                        try {
+                            let out: PushOutcome = srv.push(TodoPolicy {}, clients[ci].user, req)?
+                            if out.poke is .Some(pk) {
+                                if !sse_dead {
+                                    for k in 0u64..4u64 {
+                                        net.push(.PokeMsg { ci: k, poke: pk })
+                                    }
+                                }
+                            }
+                            let PushOutcome { response, .. } = move out
+                            net.push(.PushResp { ci, attempt, resp: move response })
+                        } catch {
+                            ServerError.SchemaMismatch { expected, .. } => {
+                                rt.reachable("schema_mismatch")
+                                net.push(.PushErr { ci, attempt, err: .SchemaMismatch { server_schema: expected } })
+                            },
+                            ServerError.Gap { expected, got } => {
+                                return verify.Check.fail("push", .Custom("unexpected_gap"), "expected=${expected} got=${got}")
+                            },
+                        }
+                    }
+                },
+                .PushResp { ci, attempt, resp } => {
+                    let had_pull_first: bool = !resp.rejected.is_empty() &&
+                        clients[ci].room.pulled_through() >= resp.through
+                    let st: Step<TodoOp> = clients[ci].room.on_push_ok(attempt, resp)
+                    if had_pull_first && !st.outcomes.is_empty() {
+                        rt.reachable("pull_before_push_reject")
+                    }
+                    if enqueue_step(ci, mut clients[ci], move st, mut net, mut rt) is .Some(msg) {
+                        return verify.Check.fail("push_ok", .Custom("dup_reject"), msg)
+                    }
+                },
+                .PushErr { ci, attempt, err } => {
+                    let before: u64 = clients[ci].room.pending_len()
+                    let st: Step<TodoOp> = clients[ci].room.on_push_err(attempt, err)
+                    if clients[ci].room.pending_len() != before {
+                        return verify.Check.fail("push_err", .Custom("dropped_on_error"), "pending shrank on error")
+                    }
+                    if enqueue_step(ci, mut clients[ci], move st, mut net, mut rt) is .Some(msg) {
+                        return verify.Check.fail("push_err", .Custom("dup_reject"), msg)
+                    }
+                },
+                .PullReq { ci, attempt, req } => {
+                    if mask.enabled(4u64) && t.pick(8u64) == 0u64 {
+                        rt.reachable("transient_error")
+                        net.push(.PullErr { ci, attempt, err: pick_transient_err(mut t) })
+                    } else if mask.enabled(5u64) && t.pick(12u64) == 0u64 {
+                        // Inject a gapped Changes response to test client snapshot fallback!
+                        rt.reachable("gapped_changes")
+                        let gapped: PullResponse<TodoState, TodoEvent> = PullResponse {
+                            seq: srv.seq() + 5u64,
+                            through: clients[ci].room.pulled_through(),
+                            body: .Changes { from_seq: srv.seq() + 4u64, events: [] },
+                        }
+                        net.push(.PullResp { ci, attempt, resp: move gapped })
+                    } else {
+                        try {
+                            let resp: PullResponse<TodoState, TodoEvent> = srv.pull(TodoPolicy {}, clients[ci].user, req)?
+                            // Check zero private leak on the wire!
+                            match resp.body {
+                                .Changes { events, .. } => {
+                                    if events.is_empty() && resp.seq > req.since {
+                                        rt.reachable("filtered_empty_changes")
+                                    }
+                                    for ei in 0u64..events.len() {
+                                        if !ServerPolicy.visible(TodoPolicy {}, clients[ci].user, events[ei].event) {
+                                            return verify.Check.fail("pull", .Custom("private_leak_wire"), "event leaked")
+                                        }
+                                    }
+                                },
+                                .Snapshot { state } => {
+                                    if has_private_leak(clients[ci].user, state) {
+                                        return verify.Check.fail("pull", .Custom("private_leak_snap"), "snapshot leaked")
+                                    }
+                                },
+                            }
+                            net.push(.PullResp { ci, attempt, resp: move resp })
+                        } catch {
+                            ServerError.SchemaMismatch { expected, .. } => {
+                                rt.reachable("schema_mismatch")
+                                net.push(.PullErr { ci, attempt, err: .SchemaMismatch { server_schema: expected } })
+                            },
+                            ServerError.Gap { expected, got } => {
+                                return verify.Check.fail("pull", .Custom("unexpected_gap"), "expected=${expected} got=${got}")
+                            },
+                        }
+                    }
+                },
+                .PullResp { ci, attempt, resp } => {
+                    if resp.seq < clients[ci].room.base_seq() {
+                        rt.reachable("stale_pull")
+                    }
+                    let st: Step<TodoOp> = clients[ci].room.on_pull_ok(attempt, move resp)
+                    if enqueue_step(ci, mut clients[ci], move st, mut net, mut rt) is .Some(msg) {
+                        return verify.Check.fail("pull_ok", .Custom("dup_reject"), msg)
+                    }
+                },
+                .PullErr { ci, attempt, err } => {
+                    let before: u64 = clients[ci].room.pending_len()
+                    let st: Step<TodoOp> = clients[ci].room.on_pull_err(attempt, err)
+                    if clients[ci].room.pending_len() != before {
+                        return verify.Check.fail("pull_err", .Custom("dropped_on_error"), "pending shrank on pull error")
+                    }
+                    if enqueue_step(ci, mut clients[ci], move st, mut net, mut rt) is .Some(msg) {
+                        return verify.Check.fail("pull_err", .Custom("dup_reject"), msg)
+                    }
+                },
+                .PokeMsg { ci, poke } => {
+                    if !sse_dead {
+                        let st: Step<TodoOp> = clients[ci].room.on_poke(poke)
+                        if enqueue_step(ci, mut clients[ci], move st, mut net, mut rt) is .Some(msg) {
+                            return verify.Check.fail("poke", .Custom("dup_reject"), msg)
+                        }
+                    }
+                },
+            }
+        } else if kind == 8u64 {
+            // Fire a timer or SSE lifecycle event.
+            let ci: u64 = t.pick(4u64)
+            let tk: u64 = t.pick(6u64)
+            let st: Step<TodoOp> = if tk == 0u64 {
+                clients[ci].room.on_timer(.PushRetry)
+            } else if tk == 1u64 {
+                clients[ci].room.on_timer(.PullRetry)
+            } else if tk == 2u64 {
+                clients[ci].room.on_timer(.FallbackPoll)
+            } else if tk == 3u64 {
+                rt.reachable("heartbeat_timeout")
+                clients[ci].room.on_timer(.Heartbeat)
+            } else if tk == 4u64 && !sse_dead {
+                match clients[ci].room.live_attempt_id() {
+                    .Some(a) => clients[ci].room.on_live_open(a),
+                    .None => clients[ci].room.on_timer(.LiveReconnect),
+                }
+            } else {
+                match clients[ci].room.live_attempt_id() {
+                    .Some(a) => clients[ci].room.on_live_closed(a),
+                    .None => Step.empty(),
+                }
+            }
+            if enqueue_step(ci, mut clients[ci], move st, mut net, mut rt) is .Some(msg) {
+                return verify.Check.fail("timer", .Custom("dup_reject"), msg)
+            }
+        } else if kind == 9u64 && mask.enabled(6u64) {
+            // Truncate server tail to 0 (forces snapshot).
+            srv.truncate_tail(0u64)
+            rt.reachable("tail_truncate")
+        } else if kind == 10u64 && mask.enabled(7u64) {
+            // HMR restore (losing some or all in-flight attempts) or auth resume.
+            let ci: u64 = t.pick(4u64)
+            if clients[ci].room.status() is .AuthPaused { .. } {
+                let st: Step<TodoOp> = clients[ci].room.resume()
+                let _ = enqueue_step(ci, mut clients[ci], move st, mut net, mut rt)
+            } else {
+                let keep: Vec<AttemptId> = []
+                if t.bool() {
+                    if clients[ci].room.in_flight_push_id() is .Some(a) { keep.push(a) }
+                }
+                if t.bool() {
+                    if clients[ci].room.in_flight_pull_id() is .Some(a) { keep.push(a) }
+                }
+                rt.reachable("hmr_restore")
+                let st: Step<TodoOp> = clients[ci].room.restore(keep.view_of())
+                if enqueue_step(ci, mut clients[ci], move st, mut net, mut rt) is .Some(msg) {
+                    return verify.Check.fail("hmr", .Custom("dup_reject"), msg)
+                }
+            }
+        } else if kind == 11u64 {
+            if mask.enabled(8u64) && t.pick(4u64) == 0u64 {
+                // Full reset with a BRAND-NEW ClientId!
+                let ci: u64 = t.pick(4u64)
+                let new_cid: ClientId = ClientId.new(0xbeef_0000u64 + ci, next_cid)
+                next_cid += 1u64
+                let cfg: RoomConfig = RoomConfig { schema: srv_schema, max_batch: 3u64, stall_after: 3u32 }
+                let st: Step<TodoOp> = try {
+                    clients[ci].room.reset_with_config(new_cid, TodoState.empty(), cfg)?
+                } catch {
+                    SameClientId {} => return verify.Check.fail("reset", .Custom("same_cid"), "unexpected"),
+                }
+                clients[ci].reported_rej.clear()
+                rt.reachable("client_reset")
+                if enqueue_step(ci, mut clients[ci], move st, mut net, mut rt) is .Some(msg) {
+                    return verify.Check.fail("reset", .Custom("dup_reject"), msg)
+                }
+            } else if mask.enabled(9u64) && srv_schema == 1u32 && t.pick(10u64) == 0u64 {
+                // Simulate a post-deploy schema bump!
+                srv_schema = 2u32
+                srv.set_schema(2u32)
+            }
+        }
+
+        // Per-step safety invariants across all 4 clients.
+        for ci in 0u64..4u64 {
+            if has_private_leak(clients[ci].user, clients[ci].room.base()) {
+                return verify.Check.fail("inv", .Custom("private_leak_base"), "client ${ci} base leaked")
+            }
+            if has_private_leak(clients[ci].user, clients[ci].room.get()) {
+                return verify.Check.fail("inv", .Custom("private_leak_view"), "client ${ci} view leaked")
+            }
+            if clients[ci].room.base_seq() > srv.seq() {
+                return verify.Check.fail("inv", .Custom("base_seq_ahead"), "client ${ci} ahead of server")
+            }
+        }
+    }
+
+    // ========================================================================
+    // HEAL & QUIESCE PHASE (note: SSE stays DEAD if `sse_dead`!)
+    // ========================================================================
+    for ci in 0u64..4u64 {
+        // Reload any client on an older schema with a fresh ClientId + current schema.
+        if clients[ci].room.config.schema != srv_schema ||
+            (clients[ci].room.status() is .SchemaMismatch { .. }) {
+            let new_cid: ClientId = ClientId.new(0xcafe_0000u64 + ci, next_cid)
+            next_cid += 1u64
+            let cfg: RoomConfig = RoomConfig { schema: srv_schema, max_batch: 3u64, stall_after: 3u32 }
+            let st: Step<TodoOp> = try {
+                clients[ci].room.reset_with_config(new_cid, TodoState.empty(), cfg)?
+            } catch {
+                SameClientId {} => return verify.Check.fail("heal", .Custom("same_cid"), "unexpected"),
+            }
+            clients[ci].reported_rej.clear()
+            let _ = enqueue_step(ci, mut clients[ci], move st, mut net, mut rt)
+        }
+        if clients[ci].room.status() is .AuthPaused { .. } {
+            let st: Step<TodoOp> = clients[ci].room.resume()
+            let _ = enqueue_step(ci, mut clients[ci], move st, mut net, mut rt)
+        }
+    }
+
+    for _round in 0u64..64u64 {
+        // Drain all queued network packets cleanly (no new faults).
+        let guard: u64 = 0u64
+        while !net.is_empty() && guard < 256u64 {
+            guard += 1u64
+            let pkt: Packet = swap_remove_pkt(mut net, 0u64)
+            match pkt {
+                .PushReq { ci, attempt, req } => {
+                    try {
+                        let out: PushOutcome = srv.push(TodoPolicy {}, clients[ci].user, req)?
+                        let PushOutcome { response, .. } = move out
+                        net.push(.PushResp { ci, attempt, resp: move response })
+                    } catch {
+                        ServerError.SchemaMismatch { expected, .. } =>
+                            net.push(.PushErr { ci, attempt, err: .SchemaMismatch { server_schema: expected } }),
+                        ServerError.Gap { expected, got } =>
+                            return verify.Check.fail("heal_push", .Custom("unexpected_gap"), "expected=${expected} got=${got}"),
+                    }
+                },
+                .PushResp { ci, attempt, resp } => {
+                    let st: Step<TodoOp> = clients[ci].room.on_push_ok(attempt, resp)
+                    if enqueue_step(ci, mut clients[ci], move st, mut net, mut rt) is .Some(msg) {
+                        return verify.Check.fail("heal_push_ok", .Custom("dup_reject"), msg)
+                    }
+                },
+                .PushErr { ci, attempt, err } => {
+                    let st: Step<TodoOp> = clients[ci].room.on_push_err(attempt, err)
+                    let _ = enqueue_step(ci, mut clients[ci], move st, mut net, mut rt)
+                },
+                .PullReq { ci, attempt, req } => {
+                    try {
+                        let resp: PullResponse<TodoState, TodoEvent> = srv.pull(TodoPolicy {}, clients[ci].user, req)?
+                        net.push(.PullResp { ci, attempt, resp: move resp })
+                    } catch {
+                        ServerError.SchemaMismatch { expected, .. } =>
+                            net.push(.PullErr { ci, attempt, err: .SchemaMismatch { server_schema: expected } }),
+                        ServerError.Gap { expected, got } =>
+                            return verify.Check.fail("heal_pull", .Custom("unexpected_gap"), "expected=${expected} got=${got}"),
+                    }
+                },
+                .PullResp { ci, attempt, resp } => {
+                    let st: Step<TodoOp> = clients[ci].room.on_pull_ok(attempt, move resp)
+                    let _ = enqueue_step(ci, mut clients[ci], move st, mut net, mut rt)
+                },
+                .PullErr { ci, attempt, err } => {
+                    let st: Step<TodoOp> = clients[ci].room.on_pull_err(attempt, err)
+                    let _ = enqueue_step(ci, mut clients[ci], move st, mut net, mut rt)
+                },
+                .PokeMsg { ci, poke } => {
+                    if !sse_dead {
+                        let st: Step<TodoOp> = clients[ci].room.on_poke(poke)
+                        let _ = enqueue_step(ci, mut clients[ci], move st, mut net, mut rt)
+                    }
+                },
+            }
+        }
+        // Resume any client that received a leftover queued 401/403, fire retry + fallback timers.
+        let any_work: bool = false
+        for ci in 0u64..4u64 {
+            if clients[ci].room.status() is .AuthPaused { .. } {
+                let st: Step<TodoOp> = clients[ci].room.resume()
+                let _ = enqueue_step(ci, mut clients[ci], move st, mut net, mut rt)
+                any_work = true
+            }
+            if clients[ci].room.is_push_backoff() {
+                let st: Step<TodoOp> = clients[ci].room.on_timer(.PushRetry)
+                let _ = enqueue_step(ci, mut clients[ci], move st, mut net, mut rt)
+                any_work = true
+            }
+            if clients[ci].room.is_pull_backoff() {
+                let st: Step<TodoOp> = clients[ci].room.on_timer(.PullRetry)
+                let _ = enqueue_step(ci, mut clients[ci], move st, mut net, mut rt)
+                any_work = true
+            }
+            if clients[ci].room.base_seq() < srv.seq() || clients[ci].room.pending_len() > 0u64 {
+                let st: Step<TodoOp> = clients[ci].room.on_timer(.FallbackPoll)
+                let _ = enqueue_step(ci, mut clients[ci], move st, mut net, mut rt)
+                any_work = true
+            }
+            if clients[ci].room.has_in_flight_push() || clients[ci].room.has_in_flight_pull() {
+                any_work = true
+            }
+        }
+        if !any_work && net.is_empty() {
+            break
+        }
+    }
+
+    // Assert 100% exact convergence & zero private data leak!
+    for ci in 0u64..4u64 {
+        let u: UserId = clients[ci].user
+        let want: TodoState = ServerPolicy.project(TodoPolicy {}, u, srv.state().to_owned())
+        if clients[ci].room.pending_len() != 0u64 {
+            return verify.Check.fail("quiesce", .Custom("pending_not_empty"), "client ${ci} pending=${clients[ci].room.pending_len()}")
+        }
+        if clients[ci].room.base_seq() != srv.seq() {
+            return verify.Check.fail("quiesce", .Custom("seq_mismatch"), "client ${ci} seq=${clients[ci].room.base_seq()} srv=${srv.seq()}")
+        }
+        if clients[ci].room.base().to_owned() != want {
+            return verify.Check.fail("quiesce", .Custom("state_diverged"), "client ${ci} base != projected server state")
+        }
+        if clients[ci].room.get().to_owned() != want {
+            return verify.Check.fail("quiesce", .Custom("view_diverged"), "client ${ci} view != projected server state")
+        }
+        if clients[ci].room.status() != .Idle {
+            return verify.Check.fail("quiesce", .Custom("not_idle"), "client ${ci} not idle")
+        }
+    }
+    rt.maximize("max_srv_seq", srv.seq().to_i64())
+    verify.Check.Pass
+}
+
+test "sim: 2500 deterministic 4-client 2-user fault-injection trials" {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Reachable, "sse_dead_trial")
+    rt.expect(.Reachable, "dependent_rejected_create")
+    rt.expect(.Reachable, "private_create")
+    rt.expect(.Reachable, "packet_drop")
+    rt.expect(.Reachable, "packet_dup")
+    rt.expect(.Reachable, "auth_error")
+    rt.expect(.Reachable, "transient_error")
+    rt.expect(.Reachable, "schema_mismatch")
+    rt.expect(.Reachable, "gapped_changes")
+    rt.expect(.Reachable, "filtered_empty_changes")
+    rt.expect(.Reachable, "snapshot_applied")
+    rt.expect(.Reachable, "outcome_rejected")
+    rt.expect(.Reachable, "pull_before_push_reject")
+    rt.expect(.Reachable, "heartbeat_timeout")
+    rt.expect(.Reachable, "tail_truncate")
+    rt.expect(.Reachable, "hmr_restore")
+    rt.expect(.Reachable, "client_reset")
+
+    let proof = verify.simulate_with(
+        "sync_4c_2u_chaos",
+        .{ seed: 20261229u64, trials: 2500u64, shrink_replays: 256u64 },
+        mut rt,
+        { mut t: std.Tape, mut r: verify.ReachTracker => run_one_sim(mut t, mut r) },
+    )
+    provide { std.sys.Host } {
+        std.sys.Stdio.eprintln(rt.summary())
+    }
+    proof.assert_ok()
+    rt.assert_all()
+}
+
+test "sim: fuzz single trial" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    let chk: verify.Check = run_one_sim(mut t, mut rt)
+    assert chk is .Pass
+}

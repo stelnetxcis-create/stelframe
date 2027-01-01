@@ -1,0 +1,243 @@
+/// Tests for `pkg/web/intl.stelc`: batched `HC_INTL` encoding and strict `HK_INTL_REPLY` decoding.
+namespace web
+
+priv fn route_intl_reply(key: str, move payload: Vec<u8>) -> Vec<IntlResult> {
+    let sub = subs_route<IntlResult>(
+        .Host { kind: HK_INTL_REPLY, key: key.clone() },
+        move payload,
+    )
+    sub.intl("fmt") { move res => res }
+    subs_finish_route(move sub)
+}
+
+test "Cmds.format_intl encodes all IntlItem variants and defaults" {
+    let c = Cmds.new<()>()
+    let items: [IntlItem; 7] = [
+        .DateTime { epoch_ms: 1_700_000_000_000i64 },
+        .DateTime {
+            epoch_ms: -86_400_000i64,
+            options: DateTimeOptions {
+                locale: "en-GB",
+                time_zone: "UTC",
+                date_style: .Full,
+                time_style: .Short,
+                hour12: .Some(false),
+            },
+        },
+        .Number {
+            value: 1234.5,
+            options: NumberOptions {
+                locale: "en-US",
+                style: .Currency,
+                currency: "USD",
+                min_fraction: .Some(2u8),
+                max_fraction: .Some(2u8),
+                grouping: false,
+            },
+        },
+        .Number { value: 99.0 },
+        .Number {
+            value: 1.5,
+            options: NumberOptions {
+                min_fraction: .Some(255u8),
+                max_fraction: .Some(21u8),
+            },
+        },
+        .RelativeTime {
+            value: -3.0,
+            unit: .Day,
+            options: RelativeTimeOptions { locale: "fr", short: true, auto_numeric: false },
+        },
+        .DisplayName { code: "JP", kind: .Region, locale: "en" },
+    ]
+    c.format_intl("fmt", items)
+
+    let ops = emit_single_host_ops(c)
+    assert ops.len() == 1u64
+    assert ops[0u64].0 == HC_INTL
+    let r = WireIn.new(ops[0u64].1)
+    assert r.str()? == "fmt"
+    assert r.u32()? == 7u32
+
+    // 0: default DateTime
+    assert r.u8()? == 0u8
+    assert r.i64()? == 1_700_000_000_000i64
+    assert r.str()? == ""
+    assert r.str()? == ""
+    assert r.u8()? == 2u8 // Medium
+    assert r.u8()? == 0u8 // None
+    assert r.u8()? == 0u8 // hour12 None
+
+    // 1: custom DateTime (negative epoch_ms, hour12 false)
+    assert r.u8()? == 0u8
+    assert r.i64()? == -86_400_000i64
+    assert r.str()? == "en-GB"
+    assert r.str()? == "UTC"
+    assert r.u8()? == 4u8 // Full
+    assert r.u8()? == 1u8 // Short
+    assert r.u8()? == 1u8 // hour12 Some(false)
+
+    // 2: Number (explicit fraction digits)
+    assert r.u8()? == 1u8
+    assert r.f64()? == 1234.5
+    assert r.str()? == "en-US"
+    assert r.u8()? == 2u8 // Currency
+    assert r.str()? == "USD"
+    assert r.u8()? == 2u8
+    assert r.u8()? == 2u8
+    assert r.bool()? == false
+
+    // 3: Number defaults (.None -> 255, grouping true)
+    assert r.u8()? == 1u8
+    assert r.f64()? == 99.0
+    assert r.str()? == ""
+    assert r.u8()? == 0u8 // Decimal
+    assert r.str()? == ""
+    assert r.u8()? == 255u8
+    assert r.u8()? == 255u8
+    assert r.bool()? == true
+
+    // 4: Number clamping (.Some(255) and .Some(21) -> 20, never 255 sentinel)
+    assert r.u8()? == 1u8
+    assert r.f64()? == 1.5
+    assert r.str()? == ""
+    assert r.u8()? == 0u8
+    assert r.str()? == ""
+    assert r.u8()? == 20u8
+    assert r.u8()? == 20u8
+    assert r.bool()? == true
+
+    // 5: RelativeTime
+    assert r.u8()? == 2u8
+    assert r.f64()? == -3.0
+    assert r.u8()? == 3u8 // Day
+    assert r.str()? == "fr"
+    assert r.bool()? == true
+    assert r.bool()? == false
+
+    // 6: DisplayName
+    assert r.u8()? == 3u8
+    assert r.str()? == "JP"
+    assert r.u8()? == 0u8 // Region
+    assert r.str()? == "en"
+
+    assert r.remaining() == 0u64
+}
+
+test "Cmds.format_date matches single-item format_intl and batch caps at 1024" {
+    let c1 = Cmds.new<()>()
+    c1.format_date("d", 42_000i64, DateTimeOptions {
+        locale: "de-DE",
+        time_zone: "Europe/Berlin",
+        date_style: .Long,
+        time_style: .Medium,
+        hour12: .Some(true),
+    })
+    let c2 = Cmds.new<()>()
+    c2.format_intl("d", [.DateTime {
+        epoch_ms: 42_000i64,
+        options: DateTimeOptions {
+            locale: "de-DE",
+            time_zone: "Europe/Berlin",
+            date_style: .Long,
+            time_style: .Medium,
+            hour12: .Some(true),
+        },
+    }])
+    let ops1 = emit_single_host_ops(c1)
+    let ops2 = emit_single_host_ops(c2)
+    assert ops1 == ops2
+
+    let r = WireIn.new(ops1[0u64].1)
+    assert r.str()? == "d"
+    assert r.u32()? == 1u32
+    assert r.u8()? == 0u8
+    assert r.i64()? == 42_000i64
+    assert r.str()? == "de-DE"
+    assert r.str()? == "Europe/Berlin"
+    assert r.u8()? == 3u8 // Long
+    assert r.u8()? == 2u8 // Medium
+    assert r.u8()? == 2u8 // hour12 Some(true)
+    assert r.remaining() == 0u64
+
+    // Batch cap at 1024 items.
+    let big = Vec.with_capacity<IntlItem>(1030u64)
+    for _i in 0..1030u64 {
+        big.push(.Number { value: 1.0 })
+    }
+    let cb = Cmds.new<()>()
+    cb.format_intl("big", big)
+    let bops = emit_single_host_ops(cb)
+    let rb = WireIn.new(bops[0u64].1)
+    assert rb.str()? == "big"
+    assert rb.u32()? == 1024u32
+}
+
+test "Subs.intl sets wants_host and strictly decodes HK_INTL_REPLY" {
+    let sc = subs_collect<IntlResult>(false)
+    sc.intl("fmt") { move res => res }
+    assert sc.core.wants_host
+    assert sc.core.host_decls.is_empty()
+
+    // Valid reply (including empty slot for a failed item).
+    let w = WireOut.new()
+    w.str("en-US")
+    w.str("America/New_York")
+    w.u32(3u32)
+    w.str("Nov 14, 2023")
+    w.str("")
+    w.str("$1,234.50")
+    let ok_bytes = w.into_vec()
+
+    let got = route_intl_reply("fmt", ok_bytes.clone())
+    assert got.len() == 1u64
+    assert got[0u64] == IntlResult {
+        locale: "en-US",
+        time_zone: "America/New_York",
+        values: ["Nov 14, 2023", "", "$1,234.50"],
+    }
+
+    // Wrong key is ignored.
+    assert route_intl_reply("other", ok_bytes.clone()).is_empty()
+
+    // Empty batch is valid.
+    let we = WireOut.new()
+    we.str(""); we.str(""); we.u32(0u32)
+    let gote = route_intl_reply("fmt", we.into_vec())
+    assert gote.len() == 1u64
+    assert gote[0u64] == IntlResult { locale: "", time_zone: "", values: [] }
+
+    // Trailing byte is rejected.
+    let trailing = ok_bytes.clone()
+    trailing.push(0u8)
+    assert route_intl_reply("fmt", move trailing).is_empty()
+
+    // Truncated payload is rejected.
+    let trunc = ok_bytes[0u64..(ok_bytes.len() - 1u64)].to_vec()
+    assert route_intl_reply("fmt", move trunc).is_empty()
+    assert route_intl_reply("fmt", []).is_empty()
+
+    // Count larger than remaining bytes (OOM guard) is rejected.
+    let wo = WireOut.new()
+    wo.str("en"); wo.str("UTC"); wo.u32(10u32)
+    assert route_intl_reply("fmt", wo.into_vec()).is_empty()
+
+    // Count above MAX_INTL_BATCH (1024) is rejected.
+    let wc = WireOut.new()
+    wc.str("en"); wc.str("UTC"); wc.u32(1025u32)
+    for _i in 0..1025u64 { wc.str("") }
+    assert route_intl_reply("fmt", wc.into_vec()).is_empty()
+
+    // Invalid UTF-8 in locale, time_zone, or value is rejected.
+    let bad_loc = WireOut.new()
+    bad_loc.bytes([0xffu8, 0xfeu8]); bad_loc.str("UTC"); bad_loc.u32(0u32)
+    assert route_intl_reply("fmt", bad_loc.into_vec()).is_empty()
+
+    let bad_tz = WireOut.new()
+    bad_tz.str("en"); bad_tz.bytes([0xc3u8, 0x28u8]); bad_tz.u32(0u32)
+    assert route_intl_reply("fmt", bad_tz.into_vec()).is_empty()
+
+    let bad_val = WireOut.new()
+    bad_val.str("en"); bad_val.str("UTC"); bad_val.u32(1u32); bad_val.bytes([0x80u8])
+    assert route_intl_reply("fmt", bad_val.into_vec()).is_empty()
+}

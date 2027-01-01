@@ -1,0 +1,463 @@
+/// Tests for post-adopt `on_mount`, `FieldKind.Password`, `Head.manifest` / `Head.include_tap`,
+/// `query` / `percent_encode` / `build_query` / `with_query`, and `Subs.page_restore`.
+namespace web
+
+@derive(Default, Eq, Show, Wire)
+priv struct PlMountState {
+    pub label: str = "ssr"
+    pub now_ms: i64 = 0i64
+    pub mounted: bool = false
+}
+
+@derive(Copy)
+priv enum PlMountMsg {
+    Noop
+}
+
+priv fn pl_mount_fn(mut s: PlMountState, env: Env, mut c: Cmds<PlMountMsg>) {
+    s.label = "hydrated"
+    s.now_ms = env.now_ms
+    s.mounted = true
+    c.focus(Id.root().child("box"))
+}
+
+priv fn pl_mount_on(mut _s: PlMountState, move _m: PlMountMsg, mut _c: Cmds<PlMountMsg>) {}
+
+priv fn pl_mount_draw(s: PlMountState, mut v: View<PlMountMsg>) {
+    v.span { v => v.text("${s.label}:${s.now_ms}") }
+}
+
+priv fn pl_mount_app() -> App<PlMountState, PlMountMsg, ()> {
+    App.new("pl-mount", pl_mount_draw, pl_mount_on).on_mount(pl_mount_fn)
+}
+
+priv fn pl_open_bytes(name: str, now_ms: i64) -> Vec<u8> {
+    let empty: [u8; 0] = []
+    let w = WireOut.new()
+    w.str(name); w.u8(0u8); w.bytes(empty)
+    w.i64(now_ms); w.u8(1u8); w.str("/"); w.str(""); w.str(""); w.u64(1u64); w.u64(2u64)
+    w.into_vec()
+}
+
+priv fn pl_flags(patch: [u8]) -> u16 {
+    if patch.len() < 8u64 { return 0u16 }
+    patch[6u64].to_u16() | (patch[7u64].to_u16() << 8u16)
+}
+
+priv fn pl_ends_with_focus(patch: [u8], want_id: u64) -> bool {
+    if patch.len() < web.internal.BWOP_HEADER_LEN { return false }
+    let r = WireIn.new(patch[16u64..20u64])
+    let ops_len = (r.u32() ?? 0u32).to_u64()
+    if ops_len < 9u64 { return false }
+    let end = web.internal.BWOP_HEADER_LEN + ops_len
+    let tail = WireIn.new(patch[end - 9u64..end])
+    (tail.u8() ?? 0u8) == web.internal.OP_CMD_FOCUS && (tail.u64() ?? 0u64) == want_id
+}
+
+priv fn pl_call(mode: u8, op: u32, h: u64, input: [u8], mut out: [u8]) -> u64 {
+    let app = pl_mount_app()
+    if mode == 0u8 {
+        web.host.dispatch(app, op, h, 1u32, input, mut out)
+    } else if mode == 1u8 {
+        web.host.dispatch_prod(app, op, h, 1u32, input, mut out)
+    } else {
+        web.host.dispatch_bare(app, op, h, 1u32, input, mut out)
+    }
+}
+
+test "on_mount runs after HOST_ADOPT and sets FLAG_POST_MOUNT (dispatch, prod, bare)" {
+    let empty: [u8; 0] = []
+    let buf: [u8; 4096] = [0u8; 4096]
+    let focus_id = Id.root().child("box").raw()
+
+    for mode in [0u8, 1u8, 2u8] {
+        let h = pl_call(mode, web.internal.HOST_INIT, 0u64, empty, mut buf)
+        assert pl_call(mode, web.internal.HOST_OPEN, h, pl_open_bytes("pl-mount", 4242i64), mut buf) == 1u64
+
+        // HOST_ADOPT renders pure init() state ("ssr:0") with no focus cmd, then runs on_mount and flags post-mount.
+        let an = pl_call(mode, web.internal.HOST_ADOPT, h, empty, mut buf)
+        let adopt = buf[0u64..an].to_vec()
+        let adopt_txt = std.text.from_utf8_lossy(adopt)
+        assert (pl_flags(adopt) & web.internal.FLAG_POST_MOUNT) != 0u16
+        assert adopt_txt.contains("ssr:0")
+        assert !adopt_txt.contains("hydrated:4242")
+        assert count_op(adopt, web.internal.OP_ADOPT_EL) == 1u32
+        assert count_op(adopt, web.internal.OP_CREATE_EL) == 0u32
+        assert !pl_ends_with_focus(adopt, focus_id)
+
+        // Follow-up HOST_COMMIT patches in place (OP_SET_TEXT, 0 OP_CREATE_EL) and emits the queued focus cmd.
+        let cn = pl_call(mode, web.internal.HOST_COMMIT, h, empty, mut buf)
+        let post = buf[0u64..cn].to_vec()
+        let post_txt = std.text.from_utf8_lossy(post)
+        assert (pl_flags(post) & web.internal.FLAG_POST_MOUNT) == 0u16
+        assert post_txt.contains("hydrated:4242")
+        assert count_op(post, web.internal.OP_CREATE_EL) == 0u32
+        assert count_op(post, web.internal.OP_SET_TEXT) == 1u32
+        assert pl_ends_with_focus(post, focus_id)
+
+        let _ = pl_call(mode, web.internal.HOST_CLOSE, h, empty, mut buf)
+    }
+}
+
+test "client-only HOST_COMMIT runs pending on_mount once before drawing; no-mount omits FLAG_POST_MOUNT" {
+    let empty: [u8; 0] = []
+    let buf: [u8; 4096] = [0u8; 4096]
+    let focus_id = Id.root().child("box").raw()
+
+    let h = pl_call(0u8, web.internal.HOST_INIT, 0u64, empty, mut buf)
+    assert pl_call(0u8, web.internal.HOST_OPEN, h, pl_open_bytes("pl-mount", 99i64), mut buf) == 1u64
+    let cn = pl_call(0u8, web.internal.HOST_COMMIT, h, empty, mut buf)
+    let patch = buf[0u64..cn].to_vec()
+    assert (pl_flags(patch) & web.internal.FLAG_POST_MOUNT) == 0u16
+    assert std.text.from_utf8_lossy(patch).contains("hydrated:99")
+    assert pl_ends_with_focus(patch, focus_id)
+    let _ = pl_call(0u8, web.internal.HOST_CLOSE, h, empty, mut buf)
+
+    // Without on_mount, HOST_ADOPT does not set FLAG_POST_MOUNT.
+    let plain = App.new("pl-plain", pl_mount_draw, pl_mount_on)
+    let hp = web.host.dispatch(plain, web.internal.HOST_INIT, 0u64, 0u32, empty, mut buf)
+    assert web.host.dispatch(plain, web.internal.HOST_OPEN, hp, 1u32, pl_open_bytes("pl-plain", 1i64), mut buf) == 1u64
+    let an = web.host.dispatch(plain, web.internal.HOST_ADOPT, hp, 1u32, empty, mut buf)
+    assert (pl_flags(buf[0u64..an]) & web.internal.FLAG_POST_MOUNT) == 0u16
+    let _ = web.host.dispatch(plain, web.internal.HOST_CLOSE, hp, 1u32, empty, mut buf)
+}
+
+test "FieldKind.Password renders type=password" {
+    let html = page(Head { title: "Login" }) { v =>
+        v.field("pw", "Password", "", kind: .Password) { move _s => () }
+    }
+    assert html.contains("type=\"password\"")
+    assert html.contains("name=\"pw\"")
+}
+
+test "Head.manifest validates URL and Head.include_tap sets RenderedPage.has_tap" {
+    let ok = render_page(Head {
+        title: "App",
+        manifest: "/site.webmanifest",
+        include_tap: true,
+    }) { v => v.p { v => v.text("no tap attr here") } }
+    assert ok.html.contains("<link rel=\"manifest\" href=\"/site.webmanifest\">")
+    assert ok.has_tap
+
+    let plain = render_page(Head { title: "Plain" }) { v => v.p { v => v.text("static") } }
+    assert !plain.html.contains("rel=\"manifest\"")
+    assert !plain.has_tap
+
+    let bad_head = Head { title: "Bad", manifest: "javascript:alert(1)" }
+    let issues = bad_head.validate()
+    assert issues.contains("Head.manifest omitted (unsafe URL)")
+    let bad_html = page(bad_head) { _v => () }
+    assert !bad_html.contains("rel=\"manifest\"")
+}
+
+test "web.query ignores fragments and bare pathnames/URLs; percent_encode, build_query, with_query" {
+    assert query("/a#b?x=1", "x") is .None
+    assert query("/a=1&b=2", "a") is .None
+    assert query("/a=1", "/a") is .None
+    assert query("https://example.com/a=1", "a") is .None
+    assert query("https://example.com/a?x=1#y=2", "x") == .Some("1")
+    assert query("https://example.com/a?x=1#y=2", "y") is .None
+    assert query("/items?q=hello%20world&tag=a+b#top", "q") == .Some("hello world")
+    assert query("/items?q=hello%20world&tag=a+b#top", "tag") == .Some("a b")
+    assert query("a=1&b=2", "a") == .Some("1")
+    assert query("a=1&b=2#c=3", "c") is .None
+    assert query("flag", "flag") == .Some("")
+    assert query("since=5&ref=https://app.example", "since") == .Some("5")
+    assert query("ref=https://app.example", "ref") == .Some("https://app.example")
+    assert query("https://app.example/a=b", "a") is .None
+
+    assert percent_encode("AZaz09-_.~") == "AZaz09-_.~"
+    assert percent_encode("hello world! a+b=c&d/e?f#g") == "hello%20world%21%20a%2Bb%3Dc%26d%2Fe%3Ff%23g"
+    assert percent_encode("café") == "caf%C3%A9"
+
+    let empty_pairs: [(str, str); 0] = []
+    assert build_query(empty_pairs) == ""
+    assert build_query([("q", "a b"), ("k=1", "v&2")]) == "q=a%20b&k%3D1=v%262"
+
+    assert with_query("/items#top", empty_pairs) == "/items"
+    assert with_query("/items#top", [("page", "2"), ("q", "hi there")]) == "/items?page=2&q=hi%20there"
+    assert with_query("/items?sort=asc#top", [("page", "2")]) == "/items?sort=asc&page=2"
+    assert with_query("/items?", [("a", "1")]) == "/items?a=1"
+    assert with_query("/items?x=1&", [("a", "1")]) == "/items?x=1&a=1"
+}
+
+@derive(Copy, Default, Eq, Show, Wire)
+priv struct PlRestoreState { pub count: u32 = 0u32 }
+@derive(Copy)
+priv enum PlRestoreMsg { Restored }
+priv fn pl_restore_on(mut s: PlRestoreState, move _m: PlRestoreMsg, mut _c: Cmds<PlRestoreMsg>) { s.count += 1u32 }
+priv fn pl_restore_draw(s: PlRestoreState, mut v: View<PlRestoreMsg>) { v.span { v => v.text("r=${s.count}") } }
+priv fn pl_restore_listen(_s: PlRestoreState, mut sub: Subs<PlRestoreMsg>) { sub.page_restore(.Restored) }
+
+test "Subs.page_restore declares HK_PAGE_RESTORE and routes IN_HOST" {
+    let sc = subs_collect<PlRestoreMsg>(false)
+    sc.page_restore(.Restored)
+    assert sc.core.wants_host
+    assert sc.core.host_decls.len() == 1u64
+    assert sc.core.host_decls[0u64].kind == HK_PAGE_RESTORE
+
+    let app = App.new("pl-restore", pl_restore_draw, pl_restore_on).listen(pl_restore_listen)
+    let empty: [u8; 0] = []
+    let buf: [u8; 4096] = [0u8; 4096]
+    let h = web.host.dispatch(app, web.internal.HOST_INIT, 0u64, 0u32, empty, mut buf)
+    let ow = WireOut.new(); ow.str("pl-restore"); ow.u8(0u8); ow.bytes(empty)
+    assert web.host.dispatch(app, web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut buf) == 1u64
+    let _ = web.host.dispatch(app, web.internal.HOST_COMMIT, h, 1u32, empty, mut buf)
+
+    let ew = WireOut.new()
+    ew.u8(web.internal.IN_HOST); ew.u8(HK_PAGE_RESTORE); ew.str(scoped_key("", "")); ew.bytes(empty)
+    let en = web.host.dispatch(app, web.internal.HOST_EVENT, h, 1u32, ew.into_vec(), mut buf)
+    assert std.text.from_utf8_lossy(buf[0u64..en]).contains("r=1")
+    let _ = web.host.dispatch(app, web.internal.HOST_CLOSE, h, 1u32, empty, mut buf)
+}
+
+test "View.checkbox emits name from key, and FieldOptions.inputmode forwards inputmode" {
+    let html = render_view<()> { v =>
+        v.checkbox("agree", "Agree", true) { _on => () }
+        v.checkbox("", "Anon", false) { _on => () }
+        v.field("pin", "PIN", "", inputmode: "numeric") { move _s => () }
+        v.field("note", "Note", "") { move _s => () }
+    }
+    assert html.contains("type=\"checkbox\" name=\"agree\"")
+    assert !html.contains("name=\"\"")
+    assert html.contains("name=\"pin\" inputmode=\"numeric\"")
+    assert html.contains("name=\"note\"")
+    let note_only = render_view<()> { v =>
+        v.field("note", "Note", "") { move _s => () }
+    }
+    assert !note_only.contains("inputmode=")
+}
+
+test "Id.dom_id matches View.aria and FieldOptions.hint" {
+    let panel = Id.root().child("panel")
+    let heading = Id.root().child("heading")
+    let hint = Id.root().child("hint")
+    assert panel.dom_id() == "bw-${panel.raw()}"
+
+    let html = render_view<()> { v =>
+        let hid = hint.dom_id()
+        v.p(id: hid) { v => v.text("At least 8 characters") }
+        v.el("button") { v =>
+            v.aria(.Controls(panel))
+            v.aria(.LabelledBy(heading))
+            v.aria(.DescribedBy(hint))
+        }
+        v.field("pw", "Password", "", hint: hint) { move _s => () }
+    }
+    assert html.contains("id=\"${hint.dom_id()}\"")
+    assert html.contains("aria-controls=\"${panel.dom_id()}\"")
+    assert html.contains("aria-labelledby=\"${heading.dom_id()}\"")
+    assert html.contains("aria-describedby=\"${hint.dom_id()}\"")
+}
+
+test "Tap.Toggle and Tap.DocAttr default aria-expanded and aria-pressed without overwriting" {
+    let ssr = render_view<()> { v =>
+        v.el("button") { v => v.tap(.Toggle { target: "menu" }) }
+        v.el("button") { v =>
+            v.aria(.Expanded(true))
+            v.tap(.Toggle { target: "open-menu" })
+        }
+        v.el("button") { v =>
+            v.tap(.Toggle { target: "after-menu" })
+            v.aria(.Expanded(true))
+        }
+        v.el("button") { v => v.tap(.DocAttr { name: "data-theme", value: "dark" }) }
+        v.el("button") { v =>
+            v.aria(.Pressed(true))
+            v.tap(.DocAttr { name: "data-theme", value: "light" })
+        }
+    }
+    assert ssr.contains("data-bw-target=\"menu\" aria-expanded=\"false\"")
+    assert ssr.contains("aria-expanded=\"true\" data-bw-tap=\"toggle\" data-bw-target=\"open-menu\">")
+    assert ssr.contains("data-bw-target=\"after-menu\" aria-expanded=\"true\">")
+    assert ssr.contains("data-bw-value=\"dark\" aria-pressed=\"false\"")
+    assert ssr.contains("aria-pressed=\"true\" data-bw-tap=\"doc-attr\" data-bw-name=\"data-theme\" data-bw-value=\"light\">")
+
+    // Tree (client render) parity.
+    let rv = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    rv.el("button") { v => v.tap(.Toggle { target: "m" }) }
+    rv.el("button") { v =>
+        v.aria(.Expanded(true))
+        v.tap(.Toggle { target: "m2" })
+    }
+    rv.el("button") { v =>
+        v.aria(.Pressed(true))
+        v.tap(.DocAttr { name: "data-theme", value: "dark" })
+    }
+    let View { core, routed: _ } = rv
+    let out = std.bytes.Bytes.new()
+    render_tree_html(core.tree, mut out)
+    let th = std.bytes.Bytes.into_str_lossy(move out)
+    assert th.contains("data-bw-target=\"m\" aria-expanded=\"false\"")
+    assert th.contains("aria-expanded=\"true\" data-bw-tap=\"toggle\" data-bw-target=\"m2\">")
+    assert th.contains("aria-pressed=\"true\" data-bw-tap=\"doc-attr\" data-bw-name=\"data-theme\" data-bw-value=\"dark\">")
+}
+
+@derive(Copy, Eq, Show, Default, Wire)
+priv struct LoopState { pub count: u32 }
+
+@derive(Copy, Eq, Show)
+priv enum LoopMsg { Spin(u32) }
+
+priv fn loop_draw(s: LoopState, mut v: View<LoopMsg>) {
+    v.button("go", "${s.count}", .Spin(100u32))
+}
+
+priv fn loop_on(mut s: LoopState, move m: LoopMsg, mut c: Cmds<LoopMsg>) {
+    match m {
+        .Spin(rem) => {
+            s.count += 1u32
+            if rem > 0u32 { c.send(.Spin(rem - 1u32)) }
+        },
+    }
+}
+
+priv fn loop_mount(mut _s: LoopState, _env: Env, mut c: Cmds<LoopMsg>) {
+    c.send(.Spin(100u32))
+}
+
+test "Cmds.send 16-round cap records a Fault in TestApp, dispatch, and dispatch_bare" {
+    let app = App.new("loop", loop_draw, loop_on)
+    let t = TestApp.new(app, ())?
+    t.send(.Spin(2u32))
+    assert t.state().count == 3u32
+    assert t.faults().is_empty()
+
+    t.send(.Spin(100u32))
+    assert t.state().count == 19u32
+    assert t.faults().len() == 1u64
+    assert t.faults()[0u64].what.contains("16 rounds")
+
+    // Full dispatch (via on_mount -> drain_messages).
+    let mapp = App.new("loop", loop_draw, loop_on).on_mount(loop_mount)
+    let empty: [u8; 0] = []
+    let buf: [u8; 4096] = [0u8; 4096]
+    let h = web.host.dispatch(mapp, web.internal.HOST_INIT, 0u64, 0u32, empty, mut buf)
+    let ow = WireOut.new(); ow.str("loop"); ow.u8(0u8); ow.bytes(empty)
+    assert web.host.dispatch(mapp, web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut buf) == 1u64
+    let _ = web.host.dispatch(mapp, web.internal.HOST_COMMIT, h, 1u32, empty, mut buf)
+    let .Some(tbl) = std.hot.try_box_take<InstanceTable>(h) else { assert false; return }
+    assert tbl.islands.len() == 1u64
+    assert tbl.islands[0u64].store.faults.len() == 1u64
+    assert tbl.islands[0u64].store.faults[0u64].what.contains("16 rounds")
+    assert tbl.islands[0u64].store.faults[0u64].part == "loop"
+    let _ = std.hot.try_box_put<InstanceTable>(h, move tbl)
+    let _ = web.host.dispatch(mapp, web.internal.HOST_CLOSE, h, 1u32, empty, mut buf)
+
+    // dispatch_bare (via on_mount -> bare_drain).
+    let hb = web.host.dispatch_bare(mapp, web.internal.HOST_INIT, 0u64, 0u32, empty, mut buf)
+    let ow2 = WireOut.new(); ow2.str("loop"); ow2.u8(0u8); ow2.bytes(empty)
+    assert web.host.dispatch_bare(mapp, web.internal.HOST_OPEN, hb, 1u32, ow2.into_vec(), mut buf) == 1u64
+    let _ = web.host.dispatch_bare(mapp, web.internal.HOST_COMMIT, hb, 1u32, empty, mut buf)
+    let .Some(be) = std.hot.try_box_take<BareEntry<LoopState>>(hb) else { assert false; return }
+    assert be.store.faults.len() == 1u64
+    assert be.store.faults[0u64].what.contains("16 rounds")
+    assert be.store.faults[0u64].part == "loop"
+    let _ = std.hot.try_box_put<BareEntry<LoopState>>(hb, move be)
+    let _ = web.host.dispatch_bare(mapp, web.internal.HOST_CLOSE, hb, 1u32, empty, mut buf)
+}
+
+test "dispatch_bare mounts and records a Fault when App.listen is set" {
+    let app = App.new("pl-restore", pl_restore_draw, pl_restore_on).listen(pl_restore_listen)
+    let empty: [u8; 0] = []
+    let buf: [u8; 4096] = [0u8; 4096]
+    let h = web.host.dispatch_bare(app, web.internal.HOST_INIT, 0u64, 0u32, empty, mut buf)
+    let ow = WireOut.new(); ow.str("pl-restore"); ow.u8(0u8); ow.bytes(empty)
+    assert web.host.dispatch_bare(app, web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut buf) == 1u64
+    assert web.host.dispatch_bare(app, web.internal.HOST_COMMIT, h, 1u32, empty, mut buf) > 0u64
+    let .Some(be) = std.hot.try_box_take<BareEntry<PlRestoreState>>(h) else { assert false; return }
+    assert be.state is .Some(_)
+    assert be.store.faults.len() == 1u64
+    assert be.store.faults[0u64].what.contains("App.listen")
+    assert be.store.faults[0u64].part == "pl-restore"
+    let _ = std.hot.try_box_put<BareEntry<PlRestoreState>>(h, move be)
+    let _ = web.host.dispatch_bare(app, web.internal.HOST_CLOSE, h, 1u32, empty, mut buf)
+}
+
+@derive(Copy, Eq, Show)
+priv enum LeafMsg { Bump }
+
+@derive(Copy, Eq, Show)
+priv enum ChildMsg { Clear, Inner(LeafMsg) }
+
+@derive(Copy, Eq, Show)
+priv enum ParentMsg { Left(ChildMsg), Right(ChildMsg) }
+
+priv fn draw_leaf(mut v: View<LeafMsg>) {
+    v.button("bump", "+", .Bump)
+}
+
+priv fn draw_child(label: str, mut v: View<ChildMsg>) {
+    let cid = v.child_id("box").dom_id()
+    v.div(id: cid) { v =>
+        v.button("clear", label, .Clear)
+        v.scope("leaf", { move m => .Inner(m) }) { lv => draw_leaf(mut lv) }
+    }
+}
+
+priv fn draw_parent(mut v: View<ParentMsg>) {
+    v.scope("left", { move m => .Left(m) }) { cv => draw_child("L", mut cv) }
+    v.scope("right", { move m => .Right(m) }) { cv => draw_child("R", mut cv) }
+}
+
+test "View.scope isolates sibling web.Ids, renders SSR, and routes nested child messages" {
+    let left_box = Id.root().child("left").child("box")
+    let right_box = Id.root().child("right").child("box")
+    assert left_box != right_box
+
+    let html = render_view<ParentMsg> { v => draw_parent(mut v) }
+    assert html.contains("id=\"${left_box.dom_id()}\"")
+    assert html.contains("id=\"${right_box.dom_id()}\"")
+    assert html.contains(">L</button>")
+    assert html.contains(">R</button>")
+    assert html.contains(">+</button>")
+
+    // Route click on right/clear -> ParentMsg.Right(.Clear).
+    let right_clear_id = Id.root().child("right").child("clear")
+    let hid_rc = wire_mix(wire_mix(right_clear_id.raw(), 0u64), EV_CLICK.to_u64())
+    let vr1 = view_from_core<ParentMsg>(ViewCore.new_route(Store.new(), .Dom { handler_id: hid_rc, ev_code: EV_CLICK }, []))
+    draw_parent(mut vr1)
+    assert vr1.routed == [ParentMsg.Right(.Clear)]
+
+    // Route click on nested left/leaf/bump -> ParentMsg.Left(.Inner(.Bump)).
+    let left_bump_id = Id.root().child("left").child("leaf").child("bump")
+    let hid_lb = wire_mix(wire_mix(left_bump_id.raw(), 0u64), EV_CLICK.to_u64())
+    let vr2 = view_from_core<ParentMsg>(ViewCore.new_route(Store.new(), .Dom { handler_id: hid_lb, ev_code: EV_CLICK }, []))
+    draw_parent(mut vr2)
+    assert vr2.routed == [ParentMsg.Left(.Inner(.Bump))]
+}
+
+test "Tap ARIA defaults respect case-insensitive overrides before and after v.tap" {
+    let before_ssr = render_html { v =>
+        v.el("button") { v =>
+            v.attr("ARIA-EXPANDED", "true")
+            v.tap(.Toggle { target: "menu" })
+        }
+    }
+    assert before_ssr.contains("ARIA-EXPANDED=\"true\"")
+    assert !before_ssr.contains("aria-expanded=\"false\"")
+
+    let after_ssr = render_html { v =>
+        v.el("button") { v =>
+            v.tap(.Toggle { target: "menu" })
+            v.attr("ARIA-EXPANDED", "true")
+        }
+    }
+    assert !after_ssr.contains("\"false\"")
+    assert after_ssr.contains("\"true\"")
+
+    let vt = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    vt.el("button") { v =>
+        v.attr("ARIA-EXPANDED", "true")
+        v.tap(.Toggle { target: "menu" })
+    }
+    vt.el("button") { v =>
+        v.tap(.Toggle { target: "menu" })
+        v.attr("ARIA-EXPANDED", "true")
+    }
+    let View { core, routed: _ } = vt
+    let b = std.bytes.Bytes.new()
+    render_tree_html(core.tree, mut b)
+    let th = std.bytes.Bytes.into_str_lossy(move b)
+    assert !th.contains("\"false\"")
+}

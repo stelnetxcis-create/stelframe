@@ -1,0 +1,477 @@
+/// Full-stack deterministic `std.Tape` chaos simulator for `web.sync.Room`, `BWSY` v1,
+/// and `web.Wire` v5 against a real `sync.ServerCore`.
+namespace web.sync
+
+priv const SIM_SENTINEL: str = "SENTINEL_SECRET_DO_NOT_PERSIST_9941"
+priv const SIM_URL: str = "/sync/chaos"
+priv const SIM_SCHEMA: u32 = 1u32
+
+@derive(Copy, Eq, Show, std.Json, web.Wire)
+priv enum SimOp {
+    Add { uid: u64 }
+    Bad { uid: u64 }
+}
+
+@derive(Eq, Show, std.Json, web.Wire)
+priv struct SimDoc {
+    pub applied: Vec<u64>
+    pub bad_count: u64
+}
+
+impl sync.Apply<SimDoc> for SimOp {
+    fn apply(op: SimOp, mut s: SimDoc) {
+        match op {
+            .Add { uid } => s.applied.push(uid),
+            .Bad { .. } => { s.bad_count += 1u64 },
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct SimPolicy {}
+
+impl sync.ServerPolicy<SimDoc, SimOp, SimOp> for SimPolicy {
+    fn execute(_p: Self, _user: sync.UserId, _state: SimDoc, op: SimOp, _next_seq: u64) -> Result<Vec<SimOp>, str> {
+        match op {
+            .Add { uid } => .Ok([SimOp.Add { uid }]),
+            .Bad { .. } => .Err("rejected"),
+        }
+    }
+    fn visible(_p: Self, _user: sync.UserId, _ev: SimOp) -> bool { true }
+    fn project(_p: Self, _user: sync.UserId, state: SimDoc) -> SimDoc { state.clone() }
+}
+
+@derive(Eq, Show)
+priv struct SavedBlob {
+    pub bytes: Vec<u8>
+    pub pending_good: Vec<u64>
+    pub rev: u64
+    pub is_clean: bool
+    pub save_seq: u64
+}
+
+@derive(Eq, Show)
+priv enum SimPkt {
+    PushReq { ci: u64, epoch: u64, attempt: sync.AttemptId, req: sync.PushRequest<SimOp> }
+    PushResp { ci: u64, epoch: u64, attempt: sync.AttemptId, result: Result<web.Response, web.NetError> }
+    PullReq { ci: u64, epoch: u64, attempt: sync.AttemptId, req: sync.PullRequest }
+    PullResp { ci: u64, epoch: u64, attempt: sync.AttemptId, result: Result<web.Response, web.NetError> }
+}
+
+priv struct SimClient {
+    pub user: sync.UserId
+    pub scope: str
+    pub room: Room<SimDoc, SimOp>
+    pub epoch: u64
+    pub mounted: bool
+    pub seeded_env: Option<(u64, u64)>
+    pub seen_push: Option<sync.AttemptId>
+    pub seen_pull: Option<sync.AttemptId>
+    pub expected_good: Vec<u64>
+    pub pending_idb_load: Option<SavedBlob>
+    pub pruned_stuck: bool
+}
+
+priv fn sim_opts(max_batch: u64) -> Options {
+    Options {
+        config: sync.RoomConfig { schema: SIM_SCHEMA, max_batch, stall_after: 3u32 },
+        headers: [("Authorization", "Bearer ${SIM_SENTINEL}")],
+    }
+}
+
+priv fn sim_persist_opts(scope: str) -> PersistOptions {
+    PersistOptions { scope: scope.clone(), schema_version: 1u32 }
+}
+
+priv fn fresh_seed(mut next_seed: u64) -> (u64, u64) {
+    let s = next_seed
+    next_seed += 1u64
+    (sync.splitmix64(s ^ 0x1111u64) | 1u64, sync.splitmix64(s ^ 0x2222u64))
+}
+
+priv fn new_sim_client(user: sync.UserId, scope: str, max_batch: u64, epoch: u64) -> SimClient {
+    SimClient {
+        user,
+        scope: scope.clone(),
+        room: Room.seeded<SimDoc, SimOp, SimOp>(SIM_URL, SimDoc { applied: [], bad_count: 0u64 }, 0u64, 0u64, sim_opts(max_batch)),
+        epoch,
+        mounted: false,
+        seeded_env: .None,
+        seen_push: .None,
+        seen_pull: .None,
+        expected_good: [],
+        pending_idb_load: .None,
+        pruned_stuck: false,
+    }
+}
+
+priv fn push_unique_u64(mut xs: Vec<u64>, v: u64) {
+    if !xs.contains(v) { xs.push(v) }
+}
+
+priv fn count_u64(xs: [u64], v: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..xs.len() {
+        if xs[i] == v { n += 1u64 }
+    }
+    n
+}
+
+priv fn pending_good_uids(r: Room<SimDoc, SimOp>) -> Vec<u64> {
+    let s = r.inner.to_snapshot()
+    let out: Vec<u64> = []
+    for i in 0..s.pending.len() {
+        if s.pending[i].op is .Add { uid } {
+            out.push(uid)
+        }
+    }
+    out
+}
+
+priv fn snap_bytes_if_ready(r: Room<SimDoc, SimOp>, scope: str) -> Option<Vec<u8>> {
+    if r.client_id().is_zero() || r.is_persist_blocked() { return .None }
+    match r.save_bytes(sim_persist_opts(scope)) {
+        .Ok(b) => .Some(move b),
+        .Err(_) => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum RevMode {
+    Strict
+    AllowCleanRestore
+}
+
+priv fn check_post_step(
+    op_name: str,
+    ci: u64,
+    mut cl: SimClient,
+    prev_rev: u64,
+    before: Option<Vec<u8>>,
+    mode: RevMode,
+    mut net: Vec<SimPkt>,
+    mut pushed_under: Vec<(u64, sync.ClientId)>,
+) -> Option<verify.Check> {
+    let next_rev = cl.room.persist_rev()
+    if next_rev < prev_rev {
+        return .Some(verify.Check.fail(op_name, .Custom("persist_rev_regressed"), "ci=${ci} ${prev_rev} -> ${next_rev}"))
+    }
+    let after = snap_bytes_if_ready(cl.room, cl.scope)
+    if after is .Some(ab) {
+        if contains_bytes(ab, SIM_SENTINEL) {
+            return .Some(verify.Check.fail(op_name, .Custom("secret_leaked_in_bwsy"), "ci=${ci}"))
+        }
+        if mode is .Strict {
+            if before is .Some(bb) {
+                if bb != ab && next_rev == prev_rev {
+                    return .Some(verify.Check.fail(
+                        op_name,
+                        .Custom("missed_persist_rev_bump"),
+                        "ci=${ci} rev=${prev_rev} bytes changed (${bb.len()} -> ${ab.len()})",
+                    ))
+                }
+            }
+        }
+        // BWSY v1 round-trip on every single step.
+        let tmp_c = web.Cmds.new<()>()
+        let probe = Room.seeded<SimDoc, SimOp, SimOp>(SIM_URL, SimDoc { applied: [], bad_count: 0u64 })
+        let rr = probe.restore_bytes(ab, mut tmp_c, sim_persist_opts(cl.scope))
+        if !(rr is .Ok(.Applied)) {
+            return .Some(verify.Check.fail(op_name, .Custom("bwsy_roundtrip_failed"), "ci=${ci} got=${rr}"))
+        }
+    }
+
+    // Harvest newly emitted Push/Pull requests and check transport invariants.
+    let snap = cl.room.inner.to_snapshot()
+    match snap.in_flight_push {
+        .Some((att, ops)) => {
+            if cl.seen_push != .Some(att) {
+                cl.seen_push = .Some(att)
+                if snap.client_id.is_zero() {
+                    return .Some(verify.Check.fail(op_name, .Custom("zero_cid_push"), "ci=${ci}"))
+                }
+                if snap.restored_max_op_id > 0u64 {
+                    for i in 0..ops.len() {
+                        if ops[i].id > snap.restored_max_op_id {
+                            return .Some(verify.Check.fail(
+                                op_name,
+                                .Custom("post_restore_under_old_cid"),
+                                "ci=${ci} op.id=${ops[i].id} rmax=${snap.restored_max_op_id}",
+                            ))
+                        }
+                    }
+                }
+                for i in 0..ops.len() {
+                    if ops[i].op is .Add { uid } {
+                        pushed_under.push((uid, snap.client_id))
+                    }
+                }
+                net.push(.PushReq {
+                    ci,
+                    epoch: cl.epoch,
+                    attempt: att,
+                    req: sync.PushRequest { client: snap.client_id, schema: SIM_SCHEMA, ops: ops.clone() },
+                })
+            }
+        },
+        .None => { cl.seen_push = .None },
+    }
+    match snap.in_flight_pull {
+        .Some(att) => {
+            if cl.seen_pull != .Some(att) {
+                cl.seen_pull = .Some(att)
+                if snap.client_id.is_zero() {
+                    return .Some(verify.Check.fail(op_name, .Custom("zero_cid_pull"), "ci=${ci}"))
+                }
+                let force = snap.need_snapshot
+                let since = if force { 0u64 } else { snap.base_seq }
+                net.push(.PullReq {
+                    ci,
+                    epoch: cl.epoch,
+                    attempt: att,
+                    req: sync.PullRequest {
+                        client: snap.client_id,
+                        schema: SIM_SCHEMA,
+                        since,
+                        force_snapshot: force,
+                        gen: snap.gen,
+                    },
+                })
+            }
+        },
+        .None => { cl.seen_pull = .None },
+    }
+    .None
+}
+
+priv fn do_wire_swap(ci: u64, mut cl: SimClient) -> Option<verify.Check> {
+    let s0 = cl.room.inner.to_snapshot()
+    let prev_rev = cl.room.persist_rev()
+    let prev_saved = cl.room.saved_rev
+    let prev_blocked = cl.room.is_persist_blocked()
+    let prev_eseed = cl.room.entity_seed
+    let prev_ectr = cl.room.entity_counter
+    let prev_view = cl.room.get().to_owned()
+    let prev_base = cl.room.base().to_owned()
+
+    let w = web.WireOut.new()
+    web.Wire.put<Room<SimDoc, SimOp>>(cl.room, mut w)
+    let raw = w.into_vec()
+    let src = web.WireIn.new(raw)
+    let .Ok(r2) = try { web.Wire.take<Room<SimDoc, SimOp>>(mut src)? } else {
+        return .Some(verify.Check.fail("wire_swap", .Custom("wire_decode_failed"), "ci=${ci}"))
+    }
+    if src.remaining() != 0u64 {
+        return .Some(verify.Check.fail("wire_swap", .Custom("wire_trailing_bytes"), "ci=${ci}"))
+    }
+    let s1 = r2.inner.to_snapshot()
+    if s1.client_id != s0.client_id
+        || s1.fresh_client_id != s0.fresh_client_id
+        || s1.restored_max_op_id != s0.restored_max_op_id
+        || s1.awaiting_reconcile != s0.awaiting_reconcile
+        || r2.persist_rev() != prev_rev
+        || r2.saved_rev != prev_saved
+        || r2.is_persist_blocked() != prev_blocked
+        || r2.entity_seed != prev_eseed
+        || r2.entity_counter != prev_ectr
+        || r2.get().to_owned() != prev_view
+        || r2.base().to_owned() != prev_base
+    {
+        return .Some(verify.Check.fail("wire_swap", .Custom("wire_field_mismatch"), "ci=${ci}"))
+    }
+    cl.room = move r2
+    .None
+}
+
+priv fn apply_restore(
+    ci: u64,
+    mut cl: SimClient,
+    blob: SavedBlob,
+    mut net: Vec<SimPkt>,
+    mut pushed_under: Vec<(u64, sync.ClientId)>,
+    mut rt: verify.ReachTracker,
+) -> Option<verify.Check> {
+    let prev_rev = cl.room.persist_rev()
+    let before = snap_bytes_if_ready(cl.room, cl.scope)
+    let c = web.Cmds.new<()>()
+    let res = cl.room.restore_bytes(blob.bytes, mut c, sim_persist_opts(cl.scope))
+    let mode: RevMode = match res {
+        .Ok(.Applied) => {
+            rt.reachable("restore_applied")
+            if cl.room.is_dirty() {
+                return .Some(verify.Check.fail("restore", .Custom("applied_still_dirty"), "ci=${ci}"))
+            }
+            for i in 0..blob.pending_good.len() {
+                push_unique_u64(mut cl.expected_good, blob.pending_good[i])
+            }
+            .AllowCleanRestore
+        },
+        .Ok(.RecoveredOutbox { .. }) => {
+            rt.reachable("restore_recovered_outbox")
+            for i in 0..blob.pending_good.len() {
+                push_unique_u64(mut cl.expected_good, blob.pending_good[i])
+            }
+            .Strict
+        },
+        .Ok(.SkippedDirty { skipped_pending }) => {
+            rt.reachable("restore_skipped_dirty")
+            if skipped_pending > 0u64 && !cl.room.is_persist_blocked() {
+                return .Some(verify.Check.fail("restore", .Custom("skipped_dirty_not_blocked"), "ci=${ci}"))
+            }
+            .Strict
+        },
+        .Ok(.SkippedStale { skipped_pending }) => {
+            rt.reachable("restore_skipped_stale")
+            if skipped_pending > 0u64 && !cl.room.is_persist_blocked() {
+                return .Some(verify.Check.fail("restore", .Custom("skipped_stale_not_blocked"), "ci=${ci}"))
+            }
+            .Strict
+        },
+        .Err(e) => {
+            return .Some(verify.Check.fail("restore", .Custom("valid_blob_rejected"), "ci=${ci} err=${e}"))
+        },
+    }
+    check_post_step("restore_bytes", ci, mut cl, prev_rev, before, mode, mut net, mut pushed_under)
+}
+
+priv fn step_room_msg(
+    op_name: str,
+    ci: u64,
+    mut cl: SimClient,
+    move msg: Msg,
+    mut net: Vec<SimPkt>,
+    mut pushed_under: Vec<(u64, sync.ClientId)>,
+    mut rotated_since_save: bool,
+    mut rt: verify.ReachTracker,
+) -> Option<verify.Check> {
+    let prev_rev = cl.room.persist_rev()
+    let prev_cid = cl.room.client_id()
+    let before = snap_bytes_if_ready(cl.room, cl.scope)
+    let c = web.Cmds.new<()>()
+    let outs = cl.room.step(move msg, mut c)
+    for i in 0..outs.len() {
+        if outs[i] is .Rejected { .. } {
+            rt.reachable("outcome_rejected")
+        }
+    }
+    if ci == 0u64 && !prev_cid.is_zero() && cl.room.client_id() != prev_cid {
+        rt.reachable("client_rotated")
+        rotated_since_save = true
+        if cl.room.persist_rev() <= prev_rev {
+            return .Some(verify.Check.fail(op_name, .Custom("rotation_missed_persist_rev"), "ci=0 rev=${prev_rev}"))
+        }
+    }
+    check_post_step(op_name, ci, mut cl, prev_rev, before, .Strict, mut net, mut pushed_under)
+}
+
+priv fn save_client0(
+    mut cl: SimClient,
+    mut idb_slot: Option<SavedBlob>,
+    mut idb_clean: Option<SavedBlob>,
+    mut save_seq: u64,
+    mut rotated_since_save: bool,
+    mark_now: bool,
+) {
+    if cl.room.client_id().is_zero() || cl.room.is_persist_blocked() { return }
+    let .Ok(bytes) = cl.room.save_bytes(sim_persist_opts(cl.scope)) else { return }
+    let rev = cl.room.persist_rev()
+    let is_clean = cl.room.pending_len() == 0u64
+    save_seq += 1u64
+    let blob = SavedBlob {
+        bytes: move bytes,
+        pending_good: pending_good_uids(cl.room),
+        rev,
+        is_clean,
+        save_seq,
+    }
+    if is_clean {
+        idb_clean = .Some(blob.clone())
+    }
+    idb_slot = .Some(move blob)
+    rotated_since_save = false
+    if mark_now {
+        cl.room.mark_saved(rev)
+    }
+}
+
+priv fn has_pruned(pruned: [(u64, sync.ClientId)], user: sync.UserId, cid: sync.ClientId) -> bool {
+    for i in 0..pruned.len() {
+        if pruned[i].0 == user.raw && pruned[i].1 == cid { return true }
+    }
+    false
+}
+
+priv fn deliver_one_pkt(
+    move pkt: SimPkt,
+    mut srv: sync.ServerCore<SimDoc, SimOp, SimOp>,
+    mut clients: Vec<SimClient>,
+    mut net: Vec<SimPkt>,
+    mut pushed_under: Vec<(u64, sync.ClientId)>,
+    mut rotated_since_save: bool,
+    pruned: [(u64, sync.ClientId)],
+    mut rt: verify.ReachTracker,
+) -> Option<verify.Check> {
+    match move pkt {
+        .PushReq { ci, epoch, attempt, req } => {
+            let user = clients[ci].user
+            let is_dead = epoch != clients[ci].epoch
+            let cid = req.client
+            let res: Result<sync.PushOutcome, sync.ServerError> = try {
+                srv.push(SimPolicy {}, user, req)?
+            }
+            if is_dead {
+                rt.reachable("dead_tab_push_delivered")
+                return .None
+            }
+            match res {
+                .Ok(out) => {
+                    net.push(.PushResp { ci, epoch, attempt, result: .Ok(json_resp(out.response)) })
+                },
+                .Err(.Gap { expected, got }) => {
+                    if !has_pruned(pruned, user, cid) {
+                        return .Some(verify.Check.fail("push_req", .Custom("unexpected_server_gap"), "ci=${ci} exp=${expected} got=${got}"))
+                    }
+                    rt.reachable("pruned_cursor_gap")
+                    net.push(.PushResp { ci, epoch, attempt, result: .Err(.Status(409u16, "gap")) })
+                },
+                .Err(.SchemaMismatch { .. }) => {
+                    net.push(.PushResp { ci, epoch, attempt, result: .Err(.Status(426u16, "{}")) })
+                },
+            }
+            .None
+        },
+        .PushResp { ci, epoch, attempt, result } => {
+            if epoch != clients[ci].epoch { return .None }
+            step_room_msg("push_reply", ci, mut clients[ci], .PushReply { attempt, result: move result }, mut net, mut pushed_under, mut rotated_since_save, mut rt)
+        },
+        .PullReq { ci, epoch, attempt, req } => {
+            if epoch != clients[ci].epoch { return .None }
+            let user = clients[ci].user
+            let res: Result<sync.PullResponse<SimDoc, SimOp>, sync.ServerError> = try {
+                srv.pull(SimPolicy {}, user, req)?
+            }
+            match res {
+                .Ok(resp) => net.push(.PullResp { ci, epoch, attempt, result: .Ok(json_resp(resp)) }),
+                .Err(_) => net.push(.PullResp { ci, epoch, attempt, result: .Err(.Status(500u16, "err")) }),
+            }
+            .None
+        },
+        .PullResp { ci, epoch, attempt, result } => {
+            if epoch != clients[ci].epoch { return .None }
+            step_room_msg("pull_reply", ci, mut clients[ci], .PullReply { attempt, result: move result }, mut net, mut pushed_under, mut rotated_since_save, mut rt)
+        },
+    }
+}
+
+priv fn has_live_pkt_for(net: [SimPkt], ci: u64, epoch: u64, att: sync.AttemptId) -> bool {
+    for i in 0..net.len() {
+        let hit = match net[i] {
+            .PushReq { ci: c, epoch: e, attempt: a, .. } => c == ci && e == epoch && a == att,
+            .PushResp { ci: c, epoch: e, attempt: a, .. } => c == ci && e == epoch && a == att,
+            .PullReq { ci: c, epoch: e, attempt: a, .. } => c == ci && e == epoch && a == att,
+            .PullResp { ci: c, epoch: e, attempt: a, .. } => c == ci && e == epoch && a == att,
+        }
+        if hit { return true }
+    }
+    false
+}

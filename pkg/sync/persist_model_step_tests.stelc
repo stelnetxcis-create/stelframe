@@ -1,0 +1,788 @@
+/// `verify.Model`, `verify.Named`, and `verify.Temporal` implementations for `PersistModel`.
+namespace sync
+
+priv fn pm_is_gen_changed(c: PMClient, resp_gen: u8) -> bool {
+    resp_gen != 0u8 && ((c.gen != 0u8 && resp_gen != c.gen) || (c.gen == 0u8 && c.base_seq > 0u8))
+}
+
+priv fn pm_pull_drop_cap(c: PMClient, through: u8, mutant: PMMutant) -> u8 {
+    if !(mutant is .DropPostRestoreOnPull)
+        && (c.awaiting_reconcile || c.restored_max > 0u8)
+        && c.restored_max < through
+    {
+        c.restored_max
+    } else {
+        through
+    }
+}
+
+priv fn pm_finish_pull_reconcile(mut c: PMClient, through: u8, drop_cap: u8, mutant: PMMutant) {
+    if c.awaiting_reconcile || c.restored_max > 0u8 {
+        c.awaiting_reconcile = false
+        let no_fresh = c.fresh_cid == 0u8 || mutant is .NoRotateAfterDrain
+        if no_fresh && !pm_has_restored(c) && c.push_stage is .Idle {
+            let floor = if through > c.pushed { through } else { c.pushed }
+            pm_reconcile_after_restore(mut c, c.restored_max, floor)
+            c.restored_max = 0u8
+            c.pulled = through
+        } else if drop_cap > c.pulled {
+            c.pulled = drop_cap
+        }
+    } else {
+        if c.next_op < through + 1u8 { c.next_op = through + 1u8 }
+        c.pulled = through
+    }
+}
+
+priv fn pm_finish_gen_change(mut c: PMClient, gen: u8, seq: u8, through: u8, mutant: PMMutant) -> bool {
+    let surviving = pm_count_restored(c)
+    let has_fresh = c.fresh_cid != 0u8 && !(mutant is .NoRotateAfterDrain)
+    let prev_pushed = c.pushed
+    let unknown_lag = c.pushed_gen == 0u8 && prev_pushed > c.pulled && through < prev_pushed
+    let (renumbers_down, keep_pushed) = if unknown_lag {
+        pm_gen_change_fence(c, through, prev_pushed)
+    } else {
+        (false, 0u8)
+    }
+    c.awaiting_reconcile = false
+    c.gen = gen
+    c.base_seq = seq
+    c.wanted_seq = seq
+    c.push_stage = .Idle
+    c.push_pkt = pm_pkt_empty()
+    c.push_resp_through = 0u8
+    c.push_resp_rej = 0u8
+    c.push_resp_gen = 0u8
+    c.push_failed = false
+    c.push_backoff = false
+    c.pull_dirty = false
+    c.need_snap = false
+    let fence = if renumbers_down {
+        if has_fresh && surviving < keep_pushed { surviving } else { keep_pushed }
+    } else {
+        surviving
+    }
+    if has_fresh && fence == 0u8 {
+        pm_rotate(mut c)
+    } else {
+        pm_renumber_from(mut c, through + 1u8)
+        c.restored_max = if has_fresh { through + fence } else { 0u8 }
+        c.pulled = through
+        c.pushed = through
+        c.pushed_gen = gen
+    }
+    renumbers_down
+}
+
+priv fn pm_schedule_stale_retry(mut c: PMClient) {
+    c.pull_failed = true
+    c.pull_backoff = true
+    c.pull_dirty = true
+}
+
+priv fn pm_push_dead(mut s: PMState, pkt: PMPkt) {
+    if pkt.len > 0u8 && s.dead_len < 2u8 {
+        s.dead[s.dead_len.to_u64()] = pkt
+        s.dead_len += 1u8
+    }
+}
+
+priv fn pm_remove_dead(mut s: PMState, idx: u8) -> PMPkt {
+    let pkt = s.dead[idx.to_u64()]
+    if idx == 0u8 && s.dead_len == 2u8 {
+        s.dead[0u64] = s.dead[1u64]
+    }
+    s.dead_len -= 1u8
+    s.dead[s.dead_len.to_u64()] = pm_pkt_empty()
+    pkt
+}
+
+priv fn pm_apply_pull_ok(mut s: PMState, mutant: PMMutant) {
+    let resp = s.c.pull_resp
+    s.c.pull_stage = .Idle
+    s.c.pull_req_cid = 0u8
+    s.c.pull_req_since = 0u8
+    s.c.pull_req_gen = 0u8
+    s.c.pull_req_force = false
+    s.c.pull_resp = pm_pull_resp_empty()
+    s.c.pull_failed = false
+    s.c.pull_backoff = false
+
+    let prev_cid = s.c.cid
+    let prev_rmax = s.c.restored_max
+    let prev_seq = s.c.base_seq
+    let prev_gen = s.c.gen
+    let prev_pend = s.c.pending_len
+    let prev_pulled = s.c.pulled
+    let prev_pushed = s.c.pushed
+    let prev_need = s.c.need_snap
+    let prev_next = s.c.next_op
+    let prev_await = s.c.awaiting_reconcile
+    let prev_push_acked = s.c.push_acked_during_pull
+    let defer_gen = pm_should_defer_gen_snap(s.c, resp.gen, resp.through)
+    s.c.push_acked_during_pull = false
+
+    let ignored_stale = false
+    let requested_snap = false
+    if pm_is_gen_changed(s.c, resp.gen) {
+        match resp.kind {
+            .Snapshot => {
+                if defer_gen {
+                    s.c.need_snap = true
+                    s.c.pull_dirty = true
+                    requested_snap = prev_push_acked
+                } else {
+                    let cap = pm_pull_drop_cap(s.c, resp.through, mutant)
+                    s.c.base_doc = resp.doc
+                    pm_drop_through(mut s.c, cap)
+                    let fenced = pm_finish_gen_change(mut s.c, resp.gen, resp.seq, resp.through, mutant)
+                    if fenced && (s.dead_len > 0u8 || s.srv_through[prev_cid.to_u64()] > resp.through) {
+                        s.dup_exempt = true
+                    }
+                }
+            },
+            .Changes => {
+                s.c.need_snap = true
+                s.c.pull_dirty = true
+                requested_snap = true
+            },
+        }
+    } else if resp.seq >= s.c.base_seq && resp.through >= s.c.pulled {
+        match resp.kind {
+            .Snapshot => {
+                let cap = pm_pull_drop_cap(s.c, resp.through, mutant)
+                s.c.base_doc = resp.doc
+                pm_drop_through(mut s.c, cap)
+                if s.c.gen == 0u8 && resp.gen != 0u8 { s.c.gen = resp.gen }
+                s.c.base_seq = resp.seq
+                s.c.need_snap = false
+                pm_finish_pull_reconcile(mut s.c, resp.through, cap, mutant)
+            },
+            .Changes => {
+                if resp.from_seq > s.c.base_seq {
+                    s.c.need_snap = true
+                    s.c.pull_dirty = true
+                    requested_snap = true
+                } else {
+                    let cap = pm_pull_drop_cap(s.c, resp.through, mutant)
+                    s.c.base_doc = s.c.base_doc | resp.doc
+                    pm_drop_through(mut s.c, cap)
+                    if s.c.gen == 0u8 && resp.gen != 0u8 { s.c.gen = resp.gen }
+                    s.c.base_seq = resp.seq
+                    pm_finish_pull_reconcile(mut s.c, resp.through, cap, mutant)
+                }
+            },
+        }
+    } else {
+        ignored_stale = true
+        if !(mutant is .StalePullHangsReconcile) && s.c.awaiting_reconcile && resp.through < s.c.pulled {
+            s.c.awaiting_reconcile = false
+        }
+    }
+
+    if s.c.push_stage is .Idle && s.c.pulled > s.c.pushed {
+        s.c.pushed = s.c.pulled
+        s.c.pushed_gen = s.c.gen
+    }
+    pm_maybe_rotate(mut s.c, mutant)
+    if s.c.wanted_seq > s.c.base_seq || s.c.pushed > s.c.pulled || s.c.need_snap {
+        s.c.pull_dirty = true
+    }
+    let lagging_through = !prev_push_acked && !requested_snap
+        && s.c.pushed > s.c.pulled && s.c.pulled == prev_pulled
+    let stale_restored = ignored_stale && s.c.restored_max > 0u8 && pm_has_restored(s.c)
+        && s.c.push_stage is .Idle && !pm_has_unpushed(s.c, mutant)
+    if !(mutant is .StalePullHangsReconcile) && (lagging_through || stale_restored) {
+        pm_schedule_stale_retry(mut s.c)
+    }
+    pm_pump(mut s, mutant)
+    if !(mutant is .StalePullHangsReconcile)
+        && ignored_stale && s.c.restored_max > 0u8 && s.c.push_stage is .Idle
+        && s.c.pull_stage is .Idle && !s.c.pull_backoff
+    {
+        pm_schedule_stale_retry(mut s.c)
+    }
+    pm_recompute_view(mut s.c)
+    if s.c.base_seq != prev_seq || s.c.gen != prev_gen || s.c.pending_len != prev_pend
+        || s.c.pulled != prev_pulled || s.c.pushed != prev_pushed || s.c.need_snap != prev_need
+        || s.c.next_op != prev_next || s.c.awaiting_reconcile != prev_await
+        || s.c.cid != prev_cid || s.c.restored_max != prev_rmax
+    {
+        s.c.dirty = true
+    }
+    pm_note_rotation(mut s, prev_cid, prev_rmax)
+    pm_check_flicker(mut s)
+}
+
+impl verify.Model<PMState, PMAct> for PersistModel {
+    fn init(m: Self, mut out: Vec<PMState>) {
+        let cid = if m.start_mounted { 1u8 } else { 0u8 }
+        let next_cid = if m.start_mounted { 2u8 } else { 1u8 }
+        out.push(PMState {
+            srv_gen: 1u8, srv_seq: 0u8, srv_tail_from: 0u8, srv_doc: 0u8, srv_dup: false,
+            srv_hist: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+            srv_through: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+            srv_gen_through: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+            srv_rej: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+            srv_pruned: 0u8,
+            saved: pm_snap_empty(),
+            dead_len: 0u8,
+            dead: [pm_pkt_empty(), pm_pkt_empty()],
+            c: pm_client_new(m.start_mounted, cid),
+            next_uid: 1u8,
+            next_cid,
+            expected_uids: 0u8,
+            discarded_uids: 0u8,
+            flicker_exempt_uids: 0u8,
+            rotated_since_save: false,
+            dup_exempt: false,
+            saw_post_restore_push: false,
+            saw_zero_cid_net: false,
+            saw_flicker: false,
+            crashes_left: m.max_crashes,
+            faults_left: m.max_faults,
+            saves_left: m.max_saves,
+        })
+    }
+
+    fn actions(m: Self, s: PMState, mut out: Vec<PMAct>) {
+        if !s.c.mounted && s.next_cid <= 5u8 {
+            out.push(.Mount)
+        }
+        if s.next_uid <= m.max_edits && s.c.pending_len < 4u8 && s.c.next_op <= 7u8 {
+            out.push(.SubmitGood)
+            if m.allow_bad { out.push(.SubmitBad) }
+        }
+        if s.saves_left > 0u8 && s.c.cid != 0u8 && s.c.dirty {
+            out.push(.SaveSnapshot)
+        }
+        if s.crashes_left > 0u8 && s.saved.has && s.next_cid <= 5u8 {
+            out.push(.CrashAndReload)
+        }
+        match s.c.push_stage {
+            .Idle => {},
+            .Req => {
+                out.push(.DeliverPush)
+                if m.allow_dup && s.faults_left > 0u8 { out.push(.DupLivePush) }
+                if m.allow_push_err && s.faults_left > 0u8 { out.push(.DeliverPushErr) }
+            },
+            .RespOk => {
+                out.push(.DeliverPushOk)
+                if m.allow_push_err && s.faults_left > 0u8 { out.push(.DeliverPushErr) }
+            },
+            .RespGap => {
+                out.push(.DeliverPushGapErr)
+            },
+        }
+        for i in 0u8..s.dead_len {
+            out.push(.DeliverDeadPush { idx: i })
+            if m.allow_dup && s.faults_left > 0u8 {
+                out.push(.DupDeadPush { idx: i })
+            }
+        }
+        match s.c.pull_stage {
+            .Idle => {},
+            .Req => {
+                out.push(.DeliverPull)
+                if m.allow_stale_pull && s.faults_left > 0u8 && (s.c.pulled > 0u8 || s.c.base_seq > 0u8) {
+                    out.push(.DeliverPullStale)
+                }
+                if m.allow_stale_gen_snap && s.faults_left > 0u8 && pm_is_gen_changed(s.c, s.srv_gen)
+                    && s.srv_through[s.c.pull_req_cid.to_u64()] > s.srv_gen_through[s.c.pull_req_cid.to_u64()]
+                {
+                    out.push(.DeliverPullStaleGen)
+                }
+                if m.allow_wrong_gen && s.faults_left > 0u8 && s.c.gen > 0u8 {
+                    out.push(.DeliverPullWrongGenChanges)
+                }
+                if m.allow_pull_err && s.faults_left > 0u8 {
+                    out.push(.DeliverPullErr)
+                }
+            },
+            .Resp => {
+                out.push(.DeliverPullOk)
+                if m.allow_pull_err && s.faults_left > 0u8 {
+                    out.push(.DeliverPullErr)
+                }
+            },
+        }
+        if s.c.push_backoff { out.push(.FirePushRetry) }
+        if s.c.pull_backoff { out.push(.FirePullRetry) }
+        if m.allow_fallback && s.c.mounted && !s.c.pull_backoff && !s.c.pull_dirty
+            && (s.c.base_seq < s.srv_seq || s.c.gen != s.srv_gen
+                || (!(s.c.pull_stage is .Idle) && s.c.pushed > s.c.pulled))
+        {
+            out.push(.FireFallbackPoll)
+        }
+        if m.allow_gen_bump && s.faults_left > 0u8 && s.srv_seq < 8u8 {
+            out.push(.GenBump)
+        }
+        if m.allow_prune && s.faults_left > 0u8 && s.c.cid > 0u8 && s.srv_through[s.c.cid.to_u64()] > 0u8 {
+            out.push(.PruneClientCursor)
+        }
+        if m.allow_discard && s.faults_left > 0u8 && s.c.mounted && s.c.cid > 0u8
+            && s.c.pending_len > 0u8 && s.next_cid <= 5u8
+        {
+            out.push(.DiscardHead)
+        }
+        if m.allow_hmr && s.faults_left > 0u8 && s.c.mounted {
+            out.push(.HmrRestore)
+        }
+        if out.is_empty() {
+            out.push(.IdleTick)
+        }
+    }
+
+    fn step(m: Self, s0: PMState, a: PMAct) -> Option<PMState> {
+        let s = s0.clone()
+        match a {
+            .Mount => {
+                let cid = s.next_cid
+                s.next_cid += 1u8
+                s.c.mounted = true
+                if s.c.cid == 0u8 {
+                    s.c.cid = cid
+                } else if s.c.restored_max > 0u8 || s.c.awaiting_reconcile {
+                    s.c.fresh_cid = cid
+                }
+                s.c.pull_dirty = true
+                pm_pump(mut s, m.mutant)
+            },
+            .SubmitGood | .SubmitBad => {
+                let kind: PMOpKind = if a is .SubmitGood { .Good } else { .Bad }
+                let uid = s.next_uid
+                s.next_uid += 1u8
+                let id = s.c.next_op
+                s.c.next_op += 1u8
+                s.c.pending[s.c.pending_len.to_u64()] = PMEntry { id, uid, kind }
+                s.c.pending_len += 1u8
+                s.c.dirty = true
+                if kind is .Good {
+                    s.expected_uids = s.expected_uids | pm_bit(uid)
+                }
+                pm_recompute_view(mut s.c)
+                if s.c.mounted || m.mutant is .AllowZeroCidPush {
+                    pm_pump(mut s, m.mutant)
+                }
+            },
+            .SaveSnapshot => {
+                s.saves_left -= 1u8
+                let rmax: u8 = if s.c.pending_len == 0u8 {
+                    0u8
+                } else {
+                    let last = s.c.pending[(s.c.pending_len - 1u8).to_u64()].id
+                    if (s.c.awaiting_reconcile || s.c.restored_max > 0u8) && s.c.restored_max < last {
+                        s.c.restored_max
+                    } else {
+                        last
+                    }
+                }
+                let eff_pushed = if s.c.pulled > s.c.pushed { s.c.pulled } else { s.c.pushed }
+                s.saved = PMSnap {
+                    has: true,
+                    cid: s.c.cid,
+                    gen: s.c.gen,
+                    base_seq: s.c.base_seq,
+                    base_doc: s.c.base_doc,
+                    pulled: s.c.pulled,
+                    pushed: eff_pushed,
+                    next_op: s.c.next_op,
+                    restored_max: rmax,
+                    need_snap: s.c.need_snap,
+                    pending_len: s.c.pending_len,
+                    pending: s.c.pending,
+                }
+                s.c.dirty = false
+                s.rotated_since_save = false
+            },
+            .CrashAndReload => {
+                s.crashes_left -= 1u8
+                if s.c.push_stage is .Req {
+                    pm_push_dead(mut s, s.c.push_pkt)
+                }
+                if s.rotated_since_save {
+                    s.dup_exempt = true
+                }
+                let fresh = s.next_cid
+                s.next_cid += 1u8
+                let sv = s.saved
+                let nc = pm_client_new(true, if sv.pending_len == 0u8 { fresh } else { sv.cid })
+                nc.gen = sv.gen
+                nc.base_seq = sv.base_seq
+                nc.base_doc = sv.base_doc
+                nc.wanted_seq = sv.base_seq
+                nc.need_snap = sv.need_snap
+                nc.pull_dirty = true
+                let exp: u8 = 0u8
+                if sv.pending_len > 0u8 {
+                    nc.fresh_cid = fresh
+                    nc.pulled = sv.pulled
+                    nc.pushed = sv.pushed
+                    nc.next_op = sv.next_op
+                    nc.pending_len = sv.pending_len
+                    nc.pending = sv.pending
+                    nc.awaiting_reconcile = true
+                    nc.restored_max = sv.restored_max
+                    for i in 0u64..sv.pending_len.to_u64() {
+                        if sv.pending[i].kind is .Good {
+                            exp = exp | pm_bit(sv.pending[i].uid)
+                        }
+                    }
+                }
+                pm_recompute_view(mut nc)
+                s.c = nc
+                s.expected_uids = exp
+                s.discarded_uids = 0u8
+                s.flicker_exempt_uids = 0u8
+                s.rotated_since_save = false
+                pm_pump(mut s, m.mutant)
+            },
+            .DeliverPush => {
+                match pm_exec_push(mut s, s.c.push_pkt) {
+                    .Some((th, rej)) => {
+                        s.c.push_stage = .RespOk
+                        s.c.push_resp_through = th
+                        s.c.push_resp_rej = rej
+                        s.c.push_resp_gen = s.srv_gen
+                    },
+                    .None => {
+                        s.c.push_stage = .RespGap
+                    },
+                }
+            },
+            .DeliverDeadPush { idx } => {
+                let pkt = pm_remove_dead(mut s, idx)
+                let _ = pm_exec_push(mut s, pkt)
+            },
+            .DupDeadPush { idx } => {
+                s.faults_left -= 1u8
+                let pkt = s.dead[idx.to_u64()]
+                let _ = pm_exec_push(mut s, pkt)
+            },
+            .DupLivePush => {
+                s.faults_left -= 1u8
+                let _ = pm_exec_push(mut s, s.c.push_pkt)
+            },
+            .DeliverPushOk => {
+                let prev_cid = s.c.cid
+                let prev_rmax = s.c.restored_max
+                let prev_th = s.c.pushed
+                let resp_th = s.c.push_resp_through
+                let resp_rej = s.c.push_resp_rej
+                let resp_gen = s.c.push_resp_gen
+                s.c.push_stage = .Idle
+                s.c.push_pkt = pm_pkt_empty()
+                s.c.push_resp_through = 0u8
+                s.c.push_resp_rej = 0u8
+                s.c.push_resp_gen = 0u8
+                s.c.push_failed = false
+                s.c.push_backoff = false
+                let max_ack = if s.c.restored_max > 0u8 { s.c.restored_max } else { 255u8 }
+                for rid in 1u8..=7u8 {
+                    if (resp_rej & pm_bit(rid)) != 0u8 && rid > prev_th && rid <= max_ack {
+                        pm_drop_id(mut s.c, rid)
+                    }
+                }
+                let ack = if resp_th > max_ack { max_ack } else { resp_th }
+                if ack > s.c.pushed {
+                    s.c.pushed = ack
+                    s.c.pushed_gen = resp_gen
+                } else if ack == s.c.pushed && s.c.pushed_gen == 0u8 && resp_gen != 0u8 {
+                    s.c.pushed_gen = resp_gen
+                }
+                if s.c.pulled > s.c.pushed { s.c.pushed = s.c.pulled; s.c.pushed_gen = s.c.gen }
+                if s.c.pushed > s.c.pulled {
+                    s.c.pull_dirty = true
+                    if s.c.pushed > prev_th && !(s.c.pull_stage is .Idle) {
+                        s.c.push_acked_during_pull = true
+                    }
+                }
+                pm_maybe_rotate(mut s.c, m.mutant)
+                pm_pump(mut s, m.mutant)
+                pm_recompute_view(mut s.c)
+                s.c.dirty = true
+                pm_note_rotation(mut s, prev_cid, prev_rmax)
+                pm_check_flicker(mut s)
+            },
+            .DeliverPushGapErr | .DeliverPushErr => {
+                if a is .DeliverPushErr {
+                    s.faults_left -= 1u8
+                    if s.c.push_stage is .Req {
+                        pm_push_dead(mut s, s.c.push_pkt)
+                    }
+                }
+                let prev_cid = s.c.cid
+                let prev_rmax = s.c.restored_max
+                s.c.push_stage = .Idle
+                s.c.push_pkt = pm_pkt_empty()
+                s.c.push_resp_through = 0u8
+                s.c.push_resp_rej = 0u8
+                s.c.push_resp_gen = 0u8
+                if s.c.pulled > s.c.pushed { s.c.pushed = s.c.pulled; s.c.pushed_gen = s.c.gen }
+                if s.c.pull_stage is .Idle && !(m.mutant is .SkipRotateOnPushErr) {
+                    pm_maybe_rotate(mut s.c, m.mutant)
+                }
+                s.c.push_failed = true
+                s.c.push_backoff = pm_has_unpushed(s.c, m.mutant)
+                pm_note_rotation(mut s, prev_cid, prev_rmax)
+            },
+            .DeliverPull => {
+                let th = s.srv_through[s.c.pull_req_cid.to_u64()]
+                let gen_mis = s.c.pull_req_gen != 0u8 && s.c.pull_req_gen != s.srv_gen
+                let is_snap = s.c.pull_req_force || gen_mis
+                    || s.c.pull_req_since < s.srv_tail_from || s.c.pull_req_since > s.srv_seq
+                s.c.pull_stage = .Resp
+                s.c.pull_resp = PMPullResp {
+                    kind: if is_snap { .Snapshot } else { .Changes },
+                    gen: s.srv_gen,
+                    seq: s.srv_seq,
+                    from_seq: s.c.pull_req_since,
+                    through: th,
+                    doc: s.srv_doc,
+                }
+            },
+            .DeliverPullStale => {
+                s.faults_left -= 1u8
+                let (seq, th) = if s.c.pulled > 0u8 {
+                    (s.c.base_seq, s.c.pulled - 1u8)
+                } else {
+                    (s.c.base_seq - 1u8, s.c.pulled)
+                }
+                s.c.pull_stage = .Resp
+                s.c.pull_resp = PMPullResp {
+                    kind: .Snapshot, gen: s.c.gen, seq, from_seq: 0u8, through: th, doc: 0u8,
+                }
+            },
+            .DeliverPullStaleGen => {
+                s.faults_left -= 1u8
+                let seq = s.srv_tail_from
+                let th = s.srv_gen_through[s.c.pull_req_cid.to_u64()]
+                let doc = s.srv_hist[seq.to_u64()]
+                s.c.pull_stage = .Resp
+                s.c.pull_resp = PMPullResp {
+                    kind: .Snapshot, gen: s.srv_gen, seq, from_seq: 0u8, through: th, doc,
+                }
+            },
+            .DeliverPullWrongGenChanges => {
+                s.faults_left -= 1u8
+                s.c.pull_stage = .Resp
+                s.c.pull_resp = PMPullResp {
+                    kind: .Changes,
+                    gen: s.c.gen + 1u8,
+                    seq: s.c.base_seq + 1u8,
+                    from_seq: s.c.base_seq,
+                    through: s.c.pulled,
+                    doc: 0u8,
+                }
+            },
+            .DeliverPullOk => {
+                pm_apply_pull_ok(mut s, m.mutant)
+            },
+            .DeliverPullErr => {
+                s.faults_left -= 1u8
+                s.c.pull_stage = .Idle
+                s.c.pull_req_cid = 0u8
+                s.c.pull_req_since = 0u8
+                s.c.pull_req_gen = 0u8
+                s.c.pull_req_force = false
+                s.c.pull_resp = pm_pull_resp_empty()
+                s.c.push_acked_during_pull = false
+                s.c.pull_dirty = true
+                s.c.pull_failed = true
+                s.c.pull_backoff = true
+            },
+            .GenBump => {
+                s.faults_left -= 1u8
+                s.srv_gen += 1u8
+                s.srv_seq += 1u8
+                s.srv_tail_from = s.srv_seq
+                s.srv_hist[s.srv_seq.to_u64()] = s.srv_doc
+                s.srv_gen_through = s.srv_through
+            },
+            .PruneClientCursor => {
+                s.faults_left -= 1u8
+                let g = s.c.cid.to_u64()
+                s.srv_through[g] = 0u8
+                s.srv_rej[g] = 0u8
+                s.srv_pruned = s.srv_pruned | pm_bit(s.c.cid)
+                s.dup_exempt = true
+            },
+            .FirePushRetry => {
+                let prev_cid = s.c.cid
+                let prev_rmax = s.c.restored_max
+                s.c.push_backoff = false
+                pm_pump(mut s, m.mutant)
+                pm_note_rotation(mut s, prev_cid, prev_rmax)
+            },
+            .FirePullRetry => {
+                let prev_cid = s.c.cid
+                let prev_rmax = s.c.restored_max
+                s.c.pull_backoff = false
+                s.c.pull_dirty = true
+                pm_pump(mut s, m.mutant)
+                pm_note_rotation(mut s, prev_cid, prev_rmax)
+            },
+            .FireFallbackPoll => {
+                let prev_cid = s.c.cid
+                let prev_rmax = s.c.restored_max
+                s.c.pull_dirty = true
+                pm_pump(mut s, m.mutant)
+                pm_note_rotation(mut s, prev_cid, prev_rmax)
+            },
+            .DiscardHead => {
+                s.faults_left -= 1u8
+                if !s.c.awaiting_reconcile {
+                    if !(s.c.push_stage is .Idle) || s.dead_len > 0u8
+                        || s.srv_through[s.c.cid.to_u64()] > s.c.pushed
+                    {
+                        s.dup_exempt = true
+                    }
+                    let new_cid = s.next_cid
+                    s.next_cid += 1u8
+                    let out: [PMEntry; 4] = [pm_entry_zero(), pm_entry_zero(), pm_entry_zero(), pm_entry_zero()]
+                    let n: u8 = 0u8
+                    let dropped = false
+                    for i in 0u64..s.c.pending_len.to_u64() {
+                        let e = s.c.pending[i]
+                        if e.id <= s.c.pushed {
+                            if e.kind is .Good {
+                                s.flicker_exempt_uids = s.flicker_exempt_uids | pm_bit(e.uid)
+                            }
+                            continue
+                        }
+                        if !dropped {
+                            dropped = true
+                            if e.kind is .Good {
+                                s.discarded_uids = s.discarded_uids | pm_bit(e.uid)
+                            }
+                        } else {
+                            out[n.to_u64()] = PMEntry { id: n + 1u8, uid: e.uid, kind: e.kind }
+                            n += 1u8
+                        }
+                    }
+                    s.c.pending = out
+                    s.c.pending_len = n
+                    s.c.next_op = n + 1u8
+                    s.c.cid = new_cid
+                    s.c.fresh_cid = 0u8
+                    s.c.push_stage = .Idle
+                    s.c.push_pkt = pm_pkt_empty()
+                    s.c.push_resp_through = 0u8
+                    s.c.push_resp_rej = 0u8
+                    s.c.push_resp_gen = 0u8
+                    s.c.pull_stage = .Idle
+                    s.c.pull_req_cid = 0u8
+                    s.c.pull_req_since = 0u8
+                    s.c.pull_req_gen = 0u8
+                    s.c.pull_req_force = false
+                    s.c.pull_resp = pm_pull_resp_empty()
+                    s.c.push_acked_during_pull = false
+                    s.c.pulled = 0u8
+                    s.c.pushed = 0u8
+                    s.c.pushed_gen = 0u8
+                    s.c.restored_max = 0u8
+                    s.c.push_failed = false
+                    s.c.push_backoff = false
+                    s.c.pull_dirty = true
+                    s.c.dirty = true
+                    s.rotated_since_save = true
+                    pm_recompute_view(mut s.c)
+                    pm_pump(mut s, m.mutant)
+                }
+            },
+            .HmrRestore => {
+                s.faults_left -= 1u8
+                let prev_cid = s.c.cid
+                let prev_rmax = s.c.restored_max
+                if !(s.c.push_stage is .Idle) {
+                    if s.c.push_stage is .Req { pm_push_dead(mut s, s.c.push_pkt) }
+                    s.c.push_stage = .Idle
+                    s.c.push_pkt = pm_pkt_empty()
+                    s.c.push_resp_through = 0u8
+                    s.c.push_resp_rej = 0u8
+                    s.c.push_resp_gen = 0u8
+                    s.c.push_backoff = false
+                    if s.c.pulled > s.c.pushed { s.c.pushed = s.c.pulled; s.c.pushed_gen = s.c.gen }
+                }
+                if !(s.c.pull_stage is .Idle) {
+                    s.c.pull_stage = .Idle
+                    s.c.pull_req_cid = 0u8
+                    s.c.pull_req_since = 0u8
+                    s.c.pull_req_gen = 0u8
+                    s.c.pull_req_force = false
+                    s.c.pull_resp = pm_pull_resp_empty()
+                    s.c.push_acked_during_pull = false
+                    s.c.pull_backoff = false
+                    s.c.pull_dirty = true
+                }
+                if s.c.push_backoff { s.c.push_backoff = false }
+                if s.c.pull_backoff { s.c.pull_backoff = false; s.c.pull_dirty = true }
+                pm_pump(mut s, m.mutant)
+                pm_note_rotation(mut s, prev_cid, prev_rmax)
+            },
+            .IdleTick => {},
+        }
+        .Some(s)
+    }
+
+    fn check(_m: Self, s: PMState, mut broken: Vec<verify.FailureId>) {
+        // 1. No lost saved or post-reload edit.
+        let pend_good: u8 = 0u8
+        for i in 0u64..s.c.pending_len.to_u64() {
+            if s.c.pending[i].kind is .Good {
+                pend_good = pend_good | pm_bit(s.c.pending[i].uid)
+            }
+        }
+        let want = s.expected_uids & (255u8 ^ s.discarded_uids)
+        let alive = s.srv_doc | pend_good
+        if (want & alive) != want {
+            broken.push(verify.FailureId.invariant("persist", .Custom("no_lost_saved_or_post_reload_edit")))
+        }
+        // 2. No duplicate apply (unless explicitly exempt: unsaved-rotation crash, pruned cursor, or discard_head race).
+        if s.srv_dup && !s.dup_exempt {
+            broken.push(verify.FailureId.invariant("persist", .Custom("no_duplicate_apply")))
+        }
+        // 3. No post-restore op pushed under old client_id.
+        if s.saw_post_restore_push {
+            broken.push(verify.FailureId.invariant("persist", .Custom("no_post_restore_under_old_cid")))
+        }
+        // 4. No zero-ClientId push or pull.
+        if s.saw_zero_cid_net {
+            broken.push(verify.FailureId.invariant("persist", .Custom("no_zero_cid_push")))
+        }
+        // 5. Watermarks, contiguity, and strict BWSY v1 encodability.
+        if s.c.cid != 0u8 {
+            let eff_pushed = if s.c.pulled > s.c.pushed { s.c.pulled } else { s.c.pushed }
+            let ok = true
+            if s.c.push_stage is .Idle && s.c.pulled > s.c.pushed { ok = false }
+            if s.c.next_op == 0u8 || eff_pushed >= s.c.next_op { ok = false }
+            let prev: u8 = 0u8
+            let exp: u8 = eff_pushed + 1u8
+            for i in 0u64..s.c.pending_len.to_u64() {
+                let id = s.c.pending[i].id
+                if id == 0u8 || id <= s.c.pulled || id <= prev || id >= s.c.next_op { ok = false }
+                if id > eff_pushed {
+                    if id != exp { ok = false }
+                    exp += 1u8
+                }
+                prev = id
+            }
+            if s.c.next_op != exp { ok = false }
+            if !ok {
+                broken.push(verify.FailureId.invariant("persist", .Custom("watermarks_and_contiguity")))
+            }
+        }
+        // 6. Base matches server prefix (for matching gen) and no flicker.
+        if s.c.gen == s.srv_gen && s.c.base_seq <= s.srv_seq && s.c.base_seq.to_u64() < 10u64 {
+            if s.c.base_doc != s.srv_hist[s.c.base_seq.to_u64()] {
+                broken.push(verify.FailureId.invariant("persist", .Custom("base_matches_server_prefix")))
+            }
+        }
+        if s.saw_flicker {
+            broken.push(verify.FailureId.invariant("persist", .Custom("no_flicker")))
+        }
+        // Note: `persist_rev` monotonicity on `client_id` rotation belongs to `web.sync.Room`
+        // (not `sync.Room`) and is checked by the exact per-step `save_bytes` oracle in
+        // `pkg/web/sync/persist_sim_tests.stelc`.
+    }
+}

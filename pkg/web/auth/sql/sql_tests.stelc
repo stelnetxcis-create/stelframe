@@ -1,0 +1,282 @@
+/// In-memory SQLite tests for `web.auth.sql`.
+namespace web.auth.sql
+
+priv fn sample_entropy(seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        out.push(seed.wrapping_add(i.to_u8()))
+    }
+    out
+}
+
+test "sessions CRUD, upsert, touch, delete_user_sessions, and roles/scopes/actor_kind round-trip" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        migrate()?
+
+        let m1 = web.auth.mint_token(sample_entropy(1u8))?
+        let m2 = web.auth.mint_token(sample_entropy(2u8))?
+        let m3 = web.auth.mint_token(sample_entropy(3u8))?
+        let m4 = web.auth.mint_token(sample_entropy(4u8))?
+
+        let s1 = web.auth.Session {
+            id: "s1",
+            user_id: "u1",
+            token_hash: m1.hash_hex.clone(),
+            roles: ["admin", "editor"],
+            scopes: ["todos:read", "todos:write"],
+            actor_kind: .Human,
+            created_at_ms: 1_700_000_000_000i64,
+            expires_at_ms: 1_700_000_100_000i64,
+            max_expires_at_ms: 1_700_001_000_000i64,
+        }
+        put_session(s1)?
+        assert get_session_by_hash(m1.hash_hex)? == .Some(s1.clone())
+        assert get_session_by_hash("0000000000000000")? is .None
+
+        // Upsert by id replaces fields including token_hash and actor_kind.
+        let s1_v2 = web.auth.Session {
+            id: "s1",
+            user_id: "u1",
+            token_hash: m2.hash_hex.clone(),
+            roles: ["viewer"],
+            scopes: [],
+            actor_kind: .Service,
+            created_at_ms: 1_700_000_000_000i64,
+            expires_at_ms: 1_700_000_200_000i64,
+            max_expires_at_ms: 1_700_001_000_000i64,
+        }
+        put_session(s1_v2)?
+        assert get_session_by_hash(m1.hash_hex)? is .None
+        assert get_session_by_hash(m2.hash_hex)? == .Some(s1_v2.clone())
+
+        // Sliding touch_session updates expires_at_ms and reports missing ids.
+        assert touch_session("s1", 1_700_000_500_000i64)?
+        assert !touch_session("missing", 1_700_000_500_000i64)?
+        let touched = get_session_by_hash(m2.hash_hex)?
+        if touched is .Some(s) {
+            assert s.expires_at_ms == 1_700_000_500_000i64
+        } else {
+            assert false
+        }
+
+        // Duplicate token_hash on a different session id violates UNIQUE.
+        let dup = web.auth.Session {
+            id: "s_dup",
+            user_id: "u1",
+            token_hash: m2.hash_hex.clone(),
+            created_at_ms: 10i64,
+            expires_at_ms: 20i64,
+        }
+        let dup_res: Result<(), sql.Error> = try { put_session(dup)? }
+        assert dup_res is .Err(_)
+
+        // delete_user_sessions removes only that user's sessions.
+        put_session(web.auth.Session {
+            id: "s2",
+            user_id: "u1",
+            token_hash: m3.hash_hex.clone(),
+            actor_kind: .Agent,
+            created_at_ms: 10i64,
+            expires_at_ms: 100i64,
+        })?
+        put_session(web.auth.Session {
+            id: "s3",
+            user_id: "u2",
+            token_hash: m4.hash_hex.clone(),
+            created_at_ms: 10i64,
+            expires_at_ms: 100i64,
+        })?
+        assert delete_user_sessions("u1")? == 2u64
+        assert delete_user_sessions("u1")? == 0u64
+        assert get_session_by_hash(m2.hash_hex)? is .None
+        assert get_session_by_hash(m3.hash_hex)? is .None
+        assert get_session_by_hash(m4.hash_hex)? is .Some(_)
+
+        assert delete_session("s3")?
+        assert !delete_session("s3")?
+        assert get_session_by_hash(m4.hash_hex)? is .None
+    }
+}
+
+test "delete_expired_sessions matches sliding, absolute, and negative max_expires_at_ms" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let h_active = web.auth.hash_token("active-session-token")
+        let h_sliding = web.auth.hash_token("sliding-expired-token")
+        let h_abs = web.auth.hash_token("abs-expired-token")
+        let h_neg = web.auth.hash_token("neg-max-token")
+
+        put_session(.{ id: "active", user_id: "u1", token_hash: h_active.clone(), created_at_ms: 0i64, expires_at_ms: 200i64, max_expires_at_ms: 500i64 })?
+        put_session(.{ id: "sliding", user_id: "u1", token_hash: h_sliding.clone(), created_at_ms: 0i64, expires_at_ms: 100i64, max_expires_at_ms: 500i64 })?
+        put_session(.{ id: "abs", user_id: "u1", token_hash: h_abs.clone(), created_at_ms: 0i64, expires_at_ms: 200i64, max_expires_at_ms: 100i64 })?
+        put_session(.{ id: "neg", user_id: "u1", token_hash: h_neg.clone(), created_at_ms: 0i64, expires_at_ms: 200i64, max_expires_at_ms: -1i64 })?
+
+        assert delete_expired_sessions(100i64)? == 3u64
+        assert get_session_by_hash(h_active)? is .Some(_)
+        assert get_session_by_hash(h_sliding)? is .None
+        assert get_session_by_hash(h_abs)? is .None
+        assert get_session_by_hash(h_neg)? is .None
+    }
+}
+
+test "API tokens CRUD, revoke, and authenticate_credential over sql.Db" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        // Unmigrated database maps sql.Error to StoreFailed.
+        let unmig: Result<web.auth.Principal, web.auth.Error> =
+            try { authenticate_credential(.Bearer("pat_missing"), 1000i64)? }
+        assert unmig is .Err(.StoreFailed(_))
+
+        migrate()?
+        let sess_tok = web.auth.mint_token(sample_entropy(10u8), .{ prefix: "sess_" })?
+        let api_tok = web.auth.mint_token(sample_entropy(20u8), .{ prefix: "pat_" })?
+
+        put_session(.{
+            id: "s1",
+            user_id: "alice",
+            token_hash: sess_tok.hash_hex.clone(),
+            roles: ["member"],
+            scopes: ["sync:rw"],
+            actor_kind: .Human,
+            created_at_ms: 1000i64,
+            expires_at_ms: 5000i64,
+            max_expires_at_ms: 10_000i64,
+        })?
+        let p_sess = authenticate_credential(.Cookie(sess_tok.raw.clone()), 2000i64)?
+        assert p_sess.user_id == "alice"
+        assert p_sess.session_id == "s1"
+        assert p_sess.via_cookie
+        assert p_sess.has_role("member")
+        assert p_sess.has_scope("sync:rw")
+        assert p_sess.actor_kind == .Human
+
+        let exp_res: Result<web.auth.Principal, web.auth.Error> =
+            try { authenticate_credential(.Cookie(sess_tok.raw.clone()), 5000i64)? }
+        assert exp_res == .Err(.Expired)
+
+        let none_res: Result<web.auth.Principal, web.auth.Error> =
+            try { authenticate_credential(.None, 2000i64)? }
+        assert none_res == .Err(.Unauthenticated)
+
+        let mal_res: Result<web.auth.Principal, web.auth.Error> =
+            try { authenticate_credential(.MalformedBearer, 2000i64)? }
+        assert mal_res == .Err(.InvalidToken)
+
+        let tok = web.auth.ApiToken {
+            id: "t1",
+            user_id: "alice",
+            name: "ci-runner",
+            preview: api_tok.preview.clone(),
+            token_hash: api_tok.hash_hex.clone(),
+            scopes: ["sync:read", "sync:write"],
+            roles: ["bot"],
+            actor_kind: .Agent,
+            created_at_ms: 1000i64,
+            expires_at_ms: 0i64,
+            revoked: false,
+        }
+        put_token(tok)?
+        assert get_token_by_hash(api_tok.hash_hex)? == .Some(tok.clone())
+
+        let p_tok = authenticate_credential(.Bearer(api_tok.raw.clone()), 999_999i64)?
+        assert p_tok.user_id == "alice"
+        assert !p_tok.via_cookie
+        assert p_tok.actor_kind == .Agent
+        assert p_tok.has_scope("sync:write")
+        assert p_tok.has_role("bot")
+
+        // Upsert updates token metadata.
+        let tok_v2 = web.auth.ApiToken {
+            id: "t1",
+            user_id: "alice",
+            name: "ci-runner-v2",
+            preview: api_tok.preview.clone(),
+            token_hash: api_tok.hash_hex.clone(),
+            scopes: ["sync:read"],
+            roles: [],
+            actor_kind: .Service,
+            created_at_ms: 1000i64,
+            expires_at_ms: 0i64,
+            revoked: false,
+        }
+        put_token(tok_v2)?
+        assert get_token_by_hash(api_tok.hash_hex)? == .Some(tok_v2)
+
+        // Revoke fails closed.
+        assert revoke_token("t1")?
+        assert !revoke_token("missing")?
+        let rev_res: Result<web.auth.Principal, web.auth.Error> =
+            try { authenticate_credential(.Bearer(api_tok.raw), 2000i64)? }
+        assert rev_res == .Err(.InvalidToken)
+    }
+}
+
+test "web.auth.sql.Store layer implements web.auth.Store over sql.Db" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Store } {
+        // Unmigrated database maps sql.Error to StoreFailed through the layer.
+        let unmig: Result<web.auth.Principal, web.auth.Error> =
+            try { web.auth.authenticate_credential(.Cookie("sess_missing"), 1000i64)? }
+        assert unmig is .Err(.StoreFailed(_))
+
+        migrate()?
+        let s_tok = web.auth.mint_token(sample_entropy(30u8), .{ prefix: "sess_" })?
+        let s2_tok = web.auth.mint_token(sample_entropy(31u8), .{ prefix: "sess_" })?
+        let a_tok = web.auth.mint_token(sample_entropy(32u8), .{ prefix: "pat_" })?
+
+        let sess = web.auth.Session {
+            id: "ls1",
+            user_id: "bob",
+            token_hash: s_tok.hash_hex.clone(),
+            roles: ["member"],
+            scopes: ["notes:read"],
+            created_at_ms: 1000i64,
+            expires_at_ms: 5000i64,
+        }
+        web.auth.Store.put_session(sess)?
+        assert web.auth.Store.get_session_by_hash(s_tok.hash_hex)? == .Some(sess.clone())
+        assert web.auth.Store.touch_session("ls1", 9000i64)?
+        assert !web.auth.Store.touch_session("nope", 9000i64)?
+
+        let p_sess = web.auth.authenticate_credential(.Cookie(s_tok.raw.clone()), 6000i64)?
+        assert p_sess.user_id == "bob"
+        assert p_sess.via_cookie
+        assert p_sess.has_scope("notes:read")
+
+        let exp: Result<web.auth.Principal, web.auth.Error> =
+            try { web.auth.authenticate_credential(.Cookie(s_tok.raw), 9000i64)? }
+        assert exp == .Err(.Expired)
+
+        web.auth.Store.put_session(.{
+            id: "ls2",
+            user_id: "bob",
+            token_hash: s2_tok.hash_hex.clone(),
+            created_at_ms: 1000i64,
+            expires_at_ms: 5000i64,
+        })?
+        assert web.auth.Store.delete_session("ls1")?
+        assert !web.auth.Store.delete_session("ls1")?
+        assert web.auth.Store.delete_user_sessions("bob")? == 1u64
+
+        let tok = web.auth.ApiToken {
+            id: "lt1",
+            user_id: "bob",
+            name: "cli",
+            preview: a_tok.preview.clone(),
+            token_hash: a_tok.hash_hex.clone(),
+            scopes: ["notes:write"],
+            created_at_ms: 1000i64,
+        }
+        web.auth.Store.put_token(tok)?
+        assert web.auth.Store.get_token_by_hash(a_tok.hash_hex)? == .Some(tok)
+
+        let p_tok = web.auth.authenticate_credential(.Bearer(a_tok.raw.clone()), 2000i64)?
+        assert p_tok.user_id == "bob"
+        assert !p_tok.via_cookie
+        assert p_tok.has_scope("notes:write")
+
+        assert web.auth.Store.revoke_token("lt1")?
+        let rev: Result<web.auth.Principal, web.auth.Error> =
+            try { web.auth.authenticate_credential(.Bearer(a_tok.raw), 2000i64)? }
+        assert rev == .Err(.InvalidToken)
+    }
+}

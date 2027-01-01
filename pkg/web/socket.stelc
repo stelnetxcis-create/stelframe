@@ -1,0 +1,171 @@
+/// Opt-in bidirectional WebSocket client API (`Subs.socket`, `Cmds.socket_send`,
+/// `Cmds.socket_send_bytes`, `Cmds.socket_close`).
+///
+/// Kept in `namespace web` with `caps: []`, zero `unsafe`, and zero `fn` pointers in `Store`.
+/// Multiplexes over `OP_CMD_HOST` (47) and `IN_HOST` (11) into the lazy `stelc-host.js` chunk,
+/// so apps that never use WebSockets add zero bytes to `stelc-boot*.min.js`.
+namespace web
+
+/// Configuration options for `Subs.socket`.
+@derive(Eq, Show)
+pub struct SocketOptions {
+    /// Optional WebSocket subprotocols passed to `new WebSocket(url, protocols)`.
+    pub protocols: Vec<str> = []
+    /// Automatically reconnects after abnormal closes (codes other than `1000` and `1008`)
+    /// unless closed via `Cmds.socket_close` or unsubscribed.
+    pub reconnect: bool = false
+    /// Initial reconnect backoff delay in milliseconds.
+    pub reconnect_min_ms: u32 = 500u32
+    /// Maximum reconnect backoff delay in milliseconds.
+    pub reconnect_max_ms: u32 = 10_000u32
+    /// Maximum number of outbound frames buffered while `CONNECTING` before dropping
+    /// and emitting `SocketEvent.Error("send queue full")`.
+    pub max_queue: u32 = 64u32
+}
+
+/// Inbound lifecycle and message events delivered by `Subs.socket`.
+@derive(Eq, Show)
+pub enum SocketEvent {
+    /// The socket opened; `protocol` is the server-selected subprotocol (or `""`).
+    Open { protocol: str }
+    /// A UTF-8 text frame arrived.
+    Text(str)
+    /// A binary frame arrived.
+    Binary(Vec<u8>)
+    /// A connection, URL validation, or send-queue error occurred.
+    Error(str)
+    /// The socket closed with RFC 6455 `code`, `reason`, and `wasClean` flag.
+    Closed { code: u16, reason: str, clean: bool }
+}
+
+/// Returns `true` for `ws://`, `wss://`, and single-slash same-origin relative `/path` URLs
+/// free of ASCII control bytes. Rejects `//`, `/\`, `http:`, `https:`, `javascript:`, and `data:`.
+priv fn is_safe_ws_url(raw: str) -> bool {
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    let s = raw.trim()
+    if s.is_empty() { return false }
+    if s.byte(0u64) == '/' {
+        return s.len() < 2u64 || (s.byte(1u64) != '/' && s.byte(1u64) != '\\')
+    }
+    if starts_with_ci(s, "ws://") { return s.len() > 5u64 }
+    if starts_with_ci(s, "wss://") { return s.len() > 6u64 }
+    false
+}
+
+/// Strictly decodes an inbound `HK_SOCKET` payload. Returns `.None` on truncated frames,
+/// unknown tags, invalid UTF-8, non-boolean `clean` bytes, or trailing bytes.
+priv fn decode_socket_event(payload: [u8]) -> Option<SocketEvent> {
+    let r = WireIn.new(payload)
+    let .Ok(tag) = try { r.u8()? } else { return .None }
+    let ev: SocketEvent = match tag {
+        0u8 => {
+            let .Ok(protocol) = try { r.str()? } else { return .None }
+            .Open { protocol: move protocol }
+        },
+        1u8 => {
+            let .Ok(text) = try { r.str()? } else { return .None }
+            .Text(move text)
+        },
+        2u8 => {
+            let .Ok(data) = try { r.bytes()? } else { return .None }
+            .Binary(move data)
+        },
+        3u8 => {
+            let .Ok(msg) = try { r.str()? } else { return .None }
+            .Error(move msg)
+        },
+        4u8 => {
+            let .Ok(code) = try { r.u16()? } else { return .None }
+            let .Ok(reason) = try { r.str()? } else { return .None }
+            let .Ok(clean) = try { r.bool()? } else { return .None }
+            .Closed { code, reason: move reason, clean }
+        },
+        _ => return .None,
+    }
+    if r.remaining() != 0u64 { return .None }
+    .Some(move ev)
+}
+
+/// Opens and maintains a WebSocket connection while declared.
+///
+/// `url` may be `ws://...`, `wss://...`, or a same-origin relative `/path` (resolved against
+/// `location.href` with `http:` -> `ws:` and `https:` -> `wss:`). Invalid or unsafe URLs emit
+/// `SocketEvent.Error("invalid url")` without opening a socket.
+///
+/// Omitting `key` on a later commit closes the socket (`1000`). Changing `url`, `protocols`, or
+/// other `SocketOptions` for the same `key` cleanly closes the old socket and opens a new one.
+///
+/// Subscription identity and inbound routing respect `Subs.scope`. `Cmds.socket_send`,
+/// `Cmds.socket_send_bytes`, and `Cmds.socket_close` address the socket by the same raw `key`
+/// (since `Cmds` is unscoped, use distinct `key` values if sibling scopes send concurrently).
+pub fn Subs.socket<M>(
+    mut sub: Subs<M>,
+    key: str,
+    url: str,
+    o: SocketOptions = SocketOptions {},
+    send: (move SocketEvent) -> M,
+) {
+    let fk = scoped_key(sub.core.prefix, key)
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_SOCKET, fk) {
+            if decode_socket_event(sub.core.payload) is .Some(ev) {
+                sub.routed.push(send(move ev))
+            }
+        }
+        return
+    }
+    let wire_url = if is_safe_ws_url(url) { url.trim() } else { "" }
+    let n_proto = if o.protocols.len() > 0xffff_ffffu64 { 0xffff_ffffu64 } else { o.protocols.len() }
+    let cap: u64 = 25u64 + key.len() + wire_url.len()
+    for i in 0..n_proto {
+        cap += 4u64 + o.protocols[i].len()
+    }
+    let w = WireOut.with_capacity(cap)
+    w.str(key)
+    w.str(wire_url)
+    w.u32(n_proto.to_u32())
+    for i in 0..n_proto {
+        w.str(o.protocols[i])
+    }
+    w.bool(o.reconnect)
+    w.u32(o.reconnect_min_ms)
+    w.u32(o.reconnect_max_ms)
+    w.u32(o.max_queue)
+    decl_host_sub(mut sub, HK_SOCKET, move fk, w.into_vec())
+}
+
+/// Sends a UTF-8 text frame on the active `Subs.socket` registered under `key`.
+/// Frames sent while `CONNECTING` (or in the same turn the socket is first declared) are
+/// queued up to `SocketOptions.max_queue` and flushed on open.
+pub fn Cmds.socket_send<M>(mut c: Cmds<M>, key: str, text: str) {
+    let w = WireOut.with_capacity(9u64 + key.len() + text.len())
+    w.str(key)
+    w.u8(0u8)
+    w.str(text)
+    push_host_cmd(mut c, HC_WS_SEND, w.into_vec())
+}
+
+/// Sends a binary frame on the active `Subs.socket` registered under `key`.
+/// Frames sent while `CONNECTING` (or in the same turn the socket is first declared) are
+/// queued up to `SocketOptions.max_queue` and flushed on open.
+pub fn Cmds.socket_send_bytes<M>(mut c: Cmds<M>, key: str, data: [u8]) {
+    let w = WireOut.with_capacity(9u64 + key.len() + data.len())
+    w.str(key)
+    w.u8(1u8)
+    w.bytes(data)
+    push_host_cmd(mut c, HC_WS_SEND, w.into_vec())
+}
+
+/// Closes the active `Subs.socket` registered under `key` and suppresses automatic reconnect.
+/// In the browser, `code` values outside `1000` and `3000..=4999` fall back to `1000`, and
+/// `reason` is truncated to at most 123 UTF-8 bytes on a character boundary.
+pub fn Cmds.socket_close<M>(mut c: Cmds<M>, key: str, code: u16 = 1000u16, reason: str = "") {
+    let w = WireOut.with_capacity(10u64 + key.len() + reason.len())
+    w.str(key)
+    w.u16(code)
+    w.str(reason)
+    push_host_cmd(mut c, HC_WS_CLOSE, w.into_vec())
+}

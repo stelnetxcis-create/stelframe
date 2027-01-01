@@ -1,0 +1,540 @@
+/// Pure authentication, session, API-token, and authorization-guard primitives.
+///
+/// Capability-free (`caps: []`), zero `unsafe`, and zero FFI so it compiles for both
+/// native servers and `wasm32` edge workers. Callers supply random entropy from
+/// `std.sys.Random` and store only SHA-256 token hashes (`hash_hex`), never raw tokens.
+namespace web.auth
+
+/// Minimum caller-supplied entropy for minted opaque tokens (256 bits).
+pub const MIN_TOKEN_ENTROPY_BYTES: u64 = 32u64
+
+/// Classification of the authenticated caller.
+@derive(Copy, Eq, Show)
+pub enum ActorKind {
+    Human
+    Agent
+    Service
+}
+
+/// Authenticated identity attached to a request after credential verification.
+@derive(Eq, Show)
+pub struct Principal {
+    pub user_id: str
+    pub session_id: str = ""
+    pub via_cookie: bool = false
+    pub scopes: Vec<str> = []
+    pub roles: Vec<str> = []
+    pub actor_kind: ActorKind = .Human
+}
+
+/// Authentication and authorization failure.
+@derive(Eq, Show)
+pub enum Error {
+    Unauthenticated
+    Forbidden
+    InteractiveRequired
+    Expired
+    InvalidToken
+    CsrfRejected
+    WeakPassword
+    InvalidPassword
+    PasswordHashFailed
+    StoreFailed(str)
+}
+
+/// HTTP status code corresponding to `e`.
+pub fn Error.http_status(e: Error) -> u16 {
+    match e {
+        .Unauthenticated | .Expired | .InvalidToken | .InvalidPassword => 401u16,
+        .Forbidden | .InteractiveRequired | .CsrfRejected => 403u16,
+        .WeakPassword => 400u16,
+        .PasswordHashFailed | .StoreFailed(_) => 500u16,
+    }
+}
+
+/// Stable machine-readable error code corresponding to `e`.
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Unauthenticated => "unauthenticated",
+        .Forbidden => "forbidden",
+        .InteractiveRequired => "interactive_required",
+        .Expired => "expired",
+        .InvalidToken => "invalid_token",
+        .CsrfRejected => "csrf_rejected",
+        .WeakPassword => "weak_password",
+        .InvalidPassword => "invalid_password",
+        .PasswordHashFailed => "password_hash_failed",
+        .StoreFailed(_) => "store_failed",
+    }
+}
+
+/// Returns true when `p` holds `scope` by strict exact match (no wildcards).
+pub fn Principal.has_scope(p: Principal, scope: str) -> bool {
+    if scope.is_empty() { return false }
+    for i in 0..p.scopes.len() {
+        if p.scopes[i] == scope { return true }
+    }
+    false
+}
+
+/// Returns true when `p` holds at least one scope in `scopes` by strict exact match.
+pub fn Principal.has_any_scope(p: Principal, scopes: [str]) -> bool {
+    for i in 0..scopes.len() {
+        if p.has_scope(scopes[i]) { return true }
+    }
+    false
+}
+
+/// Returns true when `p` holds `role` by strict exact match.
+pub fn Principal.has_role(p: Principal, role: str) -> bool {
+    if role.is_empty() { return false }
+    for i in 0..p.roles.len() {
+        if p.roles[i] == role { return true }
+    }
+    false
+}
+
+/// Unwraps an authenticated `Principal`, failing with `.Unauthenticated` when absent.
+pub fn require_auth(p: Option<Principal>) -> Principal fails { Error } {
+    let .Some(principal) = p else { fail .Unauthenticated }
+    principal.clone()
+}
+
+/// Requires an interactive cookie-backed session (rejects bearer API tokens with
+/// `.InteractiveRequired` for sensitive actions such as password or token changes).
+pub fn require_cookie(p: Principal) fails { Error } {
+    if !p.via_cookie { fail .InteractiveRequired }
+}
+
+/// Requires `p` to hold `scope` (exact match), else fails with `.Forbidden`.
+pub fn require_scope(p: Principal, scope: str) fails { Error } {
+    if !p.has_scope(scope) { fail .Forbidden }
+}
+
+/// Requires `p` to hold at least one scope in `scopes`, else fails with `.Forbidden`.
+pub fn require_any_scope(p: Principal, scopes: [str]) fails { Error } {
+    if !p.has_any_scope(scopes) { fail .Forbidden }
+}
+
+/// Requires `p` to hold `role` (exact match), else fails with `.Forbidden`.
+pub fn require_role(p: Principal, role: str) fails { Error } {
+    if !p.has_role(role) { fail .Forbidden }
+}
+
+/// Best-effort constant-time byte-slice equality with no early return on mismatch.
+/// Delegates to `std.crypto.ct_eq`; pass untrusted input as `a` when `b.len()` is secret.
+pub fn ct_eq(a: [u8], b: [u8]) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+/// Best-effort constant-time string equality with no early return on mismatch.
+pub fn ct_eq_str(a: str, b: str) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+/// Encodes `data` as unpadded base64url (RFC 4648 section 5).
+pub fn base64url_encode(data: [u8]) -> str {
+    std.enc.base64_str(data, .UrlNoPad)
+}
+
+/// Options for `mint_token`.
+/// `preview_len` is capped at `prefix.len() + 8` bytes so a large value cannot expose the
+/// full raw token (including through `MintedToken`'s `std.Show`).
+@derive(Eq, Show)
+pub struct TokenOptions {
+    pub prefix: str = "sess_"
+    pub preview_len: u64 = 12u64
+}
+
+/// Newly minted opaque token. Return `raw` to the caller once and persist only `hash_hex`
+/// (and optionally `preview` for display). `std.Show` redacts `raw`.
+@derive(Eq)
+pub struct MintedToken {
+    pub raw: str
+    pub hash_hex: str
+    pub preview: str
+}
+
+impl std.Show for MintedToken {
+    fn show(x: Self, mut s: str) {
+        s.push("MintedToken { raw: \"<redacted>\", hash_hex: ")
+        std.Show.show(x.hash_hex, mut s)
+        s.push(", preview: ")
+        std.Show.show(x.preview, mut s)
+        s.push(" }")
+    }
+}
+
+/// Computes the lowercase 64-character hex SHA-256 digest of `raw`.
+///
+/// Uses `std.crypto.sha256` directly because `crypto.Crypto` does not expose unkeyed
+/// SHA-256 on Stelc 0.0.29. Store only this digest, never `raw`.
+pub fn hash_token(raw: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(raw)
+    std.enc.hex_str(digest)
+}
+
+/// Returns true when `hash_token(raw)` equals `expected_hash_hex` in constant time.
+pub fn verify_token_hash(raw: str, expected_hash_hex: str) -> bool {
+    let actual = hash_token(raw)
+    ct_eq_str(actual, expected_hash_hex)
+}
+
+/// Mints an opaque token from caller-supplied `entropy` (at least 32 bytes).
+/// Caps `preview` at `min(o.preview_len, o.prefix.len() + 8, raw.len())` bytes (rounded
+/// down to a UTF-8 char boundary) so it can never expose the full raw token.
+pub fn mint_token(entropy: [u8], o: TokenOptions = TokenOptions {}) -> MintedToken fails { Error } {
+    if entropy.len() < MIN_TOKEN_ENTROPY_BYTES {
+        fail .InvalidToken
+    }
+    let encoded = base64url_encode(entropy)
+    let raw = "${o.prefix}${encoded}"
+    let hash_hex = hash_token(raw)
+    let max_preview = std.num.min(o.prefix.len() + 8u64, raw.len())
+    let cut = raw.floor_char_boundary(std.num.min(o.preview_len, max_preview))
+    let preview = raw[0u64..cut].clone()
+    MintedToken { raw, hash_hex, preview }
+}
+
+/// Persisted interactive session record (stores `token_hash`, never the raw token).
+@derive(Eq, Show)
+pub struct Session {
+    pub id: str
+    pub user_id: str
+    pub token_hash: str
+    pub roles: Vec<str> = []
+    pub scopes: Vec<str> = []
+    pub actor_kind: ActorKind = .Human
+    pub created_at_ms: i64
+    pub expires_at_ms: i64
+    pub max_expires_at_ms: i64 = 0i64
+}
+
+/// Sliding and absolute session lifetime policy (defaults: 7d sliding, 30d max, refresh < 1d).
+@derive(Copy, Eq, Show)
+pub struct SessionPolicy {
+    pub ttl_ms: i64 = 604_800_000i64
+    pub max_ttl_ms: i64 = 2_592_000_000i64
+    pub refresh_within_ms: i64 = 86_400_000i64
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+/// Returns true when `s` has reached its sliding or absolute expiry at `now_ms`.
+/// A negative `max_expires_at_ms` is treated as expired (`0` means unset).
+pub fn Session.is_expired(s: Session, now_ms: i64) -> bool {
+    if s.max_expires_at_ms < 0i64 { return true }
+    if now_ms >= s.expires_at_ms { return true }
+    s.max_expires_at_ms > 0i64 && now_ms >= s.max_expires_at_ms
+}
+
+/// Returns `.Some(new_expires_at_ms)` clamped to both `created_at_ms + policy.max_ttl_ms`
+/// (when `policy.max_ttl_ms > 0`) and `max_expires_at_ms` (when `> 0`) when `s` is active
+/// and strictly less than `policy.refresh_within_ms` remains before `expires_at_ms`.
+pub fn Session.next_expiry(s: Session, now_ms: i64, policy: SessionPolicy) -> Option<i64> {
+    if s.is_expired(now_ms) { return .None }
+    if policy.ttl_ms <= 0i64 || policy.refresh_within_ms <= 0i64 { return .None }
+    let threshold = if s.expires_at_ms < std.i64.MIN + policy.refresh_within_ms {
+        std.i64.MIN
+    } else {
+        s.expires_at_ms - policy.refresh_within_ms
+    }
+    if now_ms <= threshold { return .None }
+    let clamped = sat_add_i64(now_ms, policy.ttl_ms)
+    if policy.max_ttl_ms > 0i64 {
+        let policy_cap = sat_add_i64(s.created_at_ms, policy.max_ttl_ms)
+        if clamped > policy_cap { clamped = policy_cap }
+    }
+    if s.max_expires_at_ms > 0i64 && clamped > s.max_expires_at_ms {
+        clamped = s.max_expires_at_ms
+    }
+    if clamped <= s.expires_at_ms { return .None }
+    .Some(clamped)
+}
+
+/// Projects `s` into a cookie-authenticated `Principal` (`via_cookie: true`).
+pub fn Session.to_principal(s: Session) -> Principal {
+    Principal {
+        user_id: s.user_id.clone(),
+        session_id: s.id.clone(),
+        via_cookie: true,
+        scopes: s.scopes.clone(),
+        roles: s.roles.clone(),
+        actor_kind: s.actor_kind,
+    }
+}
+
+/// Persisted API token (PAT) record. `expires_at_ms == 0` means non-expiring.
+@derive(Eq, Show)
+pub struct ApiToken {
+    pub id: str
+    pub user_id: str
+    pub name: str
+    pub preview: str
+    pub token_hash: str
+    pub scopes: Vec<str> = []
+    pub roles: Vec<str> = []
+    pub actor_kind: ActorKind = .Agent
+    pub created_at_ms: i64
+    pub expires_at_ms: i64 = 0i64
+    pub revoked: bool = false
+}
+
+/// Returns true when `t` is not revoked and not expired at `now_ms`.
+pub fn ApiToken.is_valid(t: ApiToken, now_ms: i64) -> bool {
+    if t.revoked { return false }
+    t.expires_at_ms == 0i64 || now_ms < t.expires_at_ms
+}
+
+/// Projects `t` into a bearer-authenticated `Principal` (`via_cookie: false`).
+pub fn ApiToken.to_principal(t: ApiToken) -> Principal {
+    Principal {
+        user_id: t.user_id.clone(),
+        session_id: "",
+        via_cookie: false,
+        scopes: t.scopes.clone(),
+        roles: t.roles.clone(),
+        actor_kind: t.actor_kind,
+    }
+}
+
+/// Extracted request credential with strict precedence: `MalformedBearer` and invalid or
+/// expired `Bearer` values always fail closed and never fall back to `Cookie`.
+/// `std.Show` redacts raw bearer and cookie values.
+@derive(Eq)
+pub enum Credential {
+    None
+    Bearer(str)
+    Cookie(str)
+    MalformedBearer
+}
+
+impl std.Show for Credential {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .None => s.push("Credential.None"),
+            .Bearer(_) => s.push("Credential.Bearer(\"<redacted>\")"),
+            .Cookie(_) => s.push("Credential.Cookie(\"<redacted>\")"),
+            .MalformedBearer => s.push("Credential.MalformedBearer"),
+        }
+    }
+}
+
+/// Persistence boundary for hashed sessions and API tokens.
+pub service Store {
+    fn put_session(session: Session) fails { Error }
+    fn get_session_by_hash(token_hash: str) -> Option<Session> fails { Error }
+    fn touch_session(session_id: str, expires_at_ms: i64) -> bool fails { Error }
+    fn delete_session(session_id: str) -> bool fails { Error }
+    fn delete_user_sessions(user_id: str) -> u64 fails { Error }
+    fn put_token(token: ApiToken) fails { Error }
+    fn get_token_by_hash(token_hash: str) -> Option<ApiToken> fails { Error }
+    fn revoke_token(token_id: str) -> bool fails { Error }
+}
+
+/// Pure in-memory session and API-token store for tests and single-process development.
+/// Lookups scan linearly with `ct_eq_str` (no unseeded hash map, no `Random` dependency).
+@derive(Eq, Show)
+pub struct MemoryStore {
+    priv sessions: Vec<Session>
+    priv tokens: Vec<ApiToken>
+}
+
+/// Creates an empty `MemoryStore`.
+pub fn MemoryStore.new() -> MemoryStore {
+    MemoryStore { sessions: [], tokens: [] }
+}
+
+/// Inserts or replaces a session by `id`.
+pub fn MemoryStore.put_session(mut store: MemoryStore, session: Session) {
+    for i in 0..store.sessions.len() {
+        if store.sessions[i].id == session.id {
+            store.sessions[i] = session.clone()
+            return
+        }
+    }
+    store.sessions.push(session.clone())
+}
+
+/// Finds a session matching `token_hash` using constant-time comparison across entries.
+pub fn MemoryStore.get_session_by_hash(store: MemoryStore, token_hash: str) -> Option<Session> {
+    let found: Option<Session> = .None
+    for i in 0..store.sessions.len() {
+        if ct_eq_str(token_hash, store.sessions[i].token_hash) {
+            found = .Some(store.sessions[i].clone())
+        }
+    }
+    found
+}
+
+/// Updates `expires_at_ms` for `session_id`, returning true if found.
+pub fn MemoryStore.touch_session(mut store: MemoryStore, session_id: str, expires_at_ms: i64) -> bool {
+    for i in 0..store.sessions.len() {
+        if store.sessions[i].id == session_id {
+            store.sessions[i].expires_at_ms = expires_at_ms
+            return true
+        }
+    }
+    false
+}
+
+/// Deletes `session_id`, returning true if a session was removed.
+pub fn MemoryStore.delete_session(mut store: MemoryStore, session_id: str) -> bool {
+    let next: Vec<Session> = Vec.with_capacity(store.sessions.len())
+    let removed = false
+    for i in 0..store.sessions.len() {
+        if store.sessions[i].id == session_id {
+            removed = true
+        } else {
+            next.push(store.sessions[i].clone())
+        }
+    }
+    store.sessions = move next
+    removed
+}
+
+/// Deletes all sessions belonging to `user_id`, returning the number removed.
+pub fn MemoryStore.delete_user_sessions(mut store: MemoryStore, user_id: str) -> u64 {
+    let next: Vec<Session> = Vec.with_capacity(store.sessions.len())
+    let removed: u64 = 0u64
+    for i in 0..store.sessions.len() {
+        if store.sessions[i].user_id == user_id {
+            removed += 1u64
+        } else {
+            next.push(store.sessions[i].clone())
+        }
+    }
+    store.sessions = move next
+    removed
+}
+
+/// Inserts or replaces an API token by `id`.
+pub fn MemoryStore.put_token(mut store: MemoryStore, token: ApiToken) {
+    for i in 0..store.tokens.len() {
+        if store.tokens[i].id == token.id {
+            store.tokens[i] = token.clone()
+            return
+        }
+    }
+    store.tokens.push(token.clone())
+}
+
+/// Finds an API token matching `token_hash` using constant-time comparison across entries.
+pub fn MemoryStore.get_token_by_hash(store: MemoryStore, token_hash: str) -> Option<ApiToken> {
+    let found: Option<ApiToken> = .None
+    for i in 0..store.tokens.len() {
+        if ct_eq_str(token_hash, store.tokens[i].token_hash) {
+            found = .Some(store.tokens[i].clone())
+        }
+    }
+    found
+}
+
+/// Marks `token_id` as revoked, returning true if found.
+pub fn MemoryStore.revoke_token(mut store: MemoryStore, token_id: str) -> bool {
+    for i in 0..store.tokens.len() {
+        if store.tokens[i].id == token_id {
+            store.tokens[i].revoked = true
+            return true
+        }
+    }
+    false
+}
+
+/// In-memory `Store` layer backed by a mutex-guarded `MemoryStore` for tests and dev.
+pub layer Store.Memory: Store {
+    let state: std.sync.Mutex<MemoryStore> = std.sync.Mutex.new(MemoryStore.new())
+
+    fn put_session(session: Session) fails { Error } {
+        state.with { mut s => s.put_session(session) }
+    }
+
+    fn get_session_by_hash(token_hash: str) -> Option<Session> fails { Error } {
+        state.with { mut s => s.get_session_by_hash(token_hash) }
+    }
+
+    fn touch_session(session_id: str, expires_at_ms: i64) -> bool fails { Error } {
+        state.with { mut s => s.touch_session(session_id, expires_at_ms) }
+    }
+
+    fn delete_session(session_id: str) -> bool fails { Error } {
+        state.with { mut s => s.delete_session(session_id) }
+    }
+
+    fn delete_user_sessions(user_id: str) -> u64 fails { Error } {
+        state.with { mut s => s.delete_user_sessions(user_id) }
+    }
+
+    fn put_token(token: ApiToken) fails { Error } {
+        state.with { mut s => s.put_token(token) }
+    }
+
+    fn get_token_by_hash(token_hash: str) -> Option<ApiToken> fails { Error } {
+        state.with { mut s => s.get_token_by_hash(token_hash) }
+    }
+
+    fn revoke_token(token_id: str) -> bool fails { Error } {
+        state.with { mut s => s.revoke_token(token_id) }
+    }
+}
+
+priv fn validate_token_record(found: Option<ApiToken>, expected_hash: str, now_ms: i64) -> Principal fails { Error } {
+    let .Some(tok) = found else { fail .InvalidToken }
+    if !ct_eq_str(expected_hash, tok.token_hash) { fail .InvalidToken }
+    if tok.revoked { fail .InvalidToken }
+    if tok.expires_at_ms != 0i64 && now_ms >= tok.expires_at_ms { fail .Expired }
+    tok.to_principal()
+}
+
+priv fn validate_session_record(found: Option<Session>, expected_hash: str, now_ms: i64) -> Principal fails { Error } {
+    let .Some(sess) = found else { fail .InvalidToken }
+    if !ct_eq_str(expected_hash, sess.token_hash) { fail .InvalidToken }
+    if sess.is_expired(now_ms) { fail .Expired }
+    sess.to_principal()
+}
+
+/// Verifies `cred` against a `MemoryStore` at `now_ms`, failing closed on any missing,
+/// malformed, revoked, or expired credential.
+pub fn MemoryStore.authenticate(store: MemoryStore, cred: Credential, now_ms: i64) -> Principal fails { Error } {
+    match cred {
+        .None => fail .Unauthenticated,
+        .MalformedBearer => fail .InvalidToken,
+        .Bearer(raw) => {
+            if raw.is_empty() { fail .InvalidToken }
+            let h = hash_token(raw)
+            validate_token_record(store.get_token_by_hash(h), h, now_ms)?
+        },
+        .Cookie(raw) => {
+            if raw.is_empty() { fail .Unauthenticated }
+            let h = hash_token(raw)
+            validate_session_record(store.get_session_by_hash(h), h, now_ms)?
+        },
+    }
+}
+
+/// Verifies `cred` against the active `Store` service at `now_ms`, failing closed on any
+/// missing, malformed, revoked, or expired credential.
+pub fn authenticate_credential(cred: Credential, now_ms: i64) -> Principal needs { Store } fails { Error } {
+    match cred {
+        .None => fail .Unauthenticated,
+        .MalformedBearer => fail .InvalidToken,
+        .Bearer(raw) => {
+            if raw.is_empty() { fail .InvalidToken }
+            let h = hash_token(raw)
+            validate_token_record(Store.get_token_by_hash(h)?, h, now_ms)?
+        },
+        .Cookie(raw) => {
+            if raw.is_empty() { fail .Unauthenticated }
+            let h = hash_token(raw)
+            validate_session_record(Store.get_session_by_hash(h)?, h, now_ms)?
+        },
+    }
+}

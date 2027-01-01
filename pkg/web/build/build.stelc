@@ -1,0 +1,389 @@
+/// `web.build` — the `stelframe` v4 static site generator (zero Node, zero Vite).
+namespace web.build
+
+/// Runtime tier required by a rendered page.
+@derive(Copy, Eq, Show)
+pub enum Tier {
+    /// 0 B JS, 0 B WASM — pure HTML/CSS and native browser primitives.
+    Static
+    /// Tier 1 declarative `stelc-tap.min.js` (tabs, copy, toggle, doc-attr). 0 B WASM.
+    Tap
+    /// Tier 2 `stelc-boot-prod.min.js` (or configured `runtime_file`) + one or more hydrated WASM islands.
+    Island
+}
+
+pub fn Tier.rank(t: Tier) -> u8 {
+    match t {
+        .Static => 0u8,
+        .Tap => 1u8,
+        .Island => 2u8,
+    }
+}
+
+pub fn Tier.label(t: Tier) -> str {
+    match t {
+        .Static => "0 (static)",
+        .Tap => "1 (tap)",
+        .Island => "2 (island)",
+    }
+}
+
+/// Tier 2 boot runtime bundle selection for a single page or route group.
+@derive(Eq, Show)
+pub enum RuntimeKind {
+    /// Production boot+core bundle (`js/stelc-boot-prod.min.js`).
+    Prod
+    /// Dev boot+core bundle with HMR swap, trap names, and `bw:trace` (`js/stelc-boot.min.js`).
+    Dev
+    /// Pure `web.slots` boot bundle with no VDOM or lazy chunks (`js/stelc-boot-slots-pure.min.js`).
+    SlotsPure
+    /// Custom boot bundle path on disk (or unhashed embedded `web.runtime` filename).
+    Custom(str)
+}
+
+/// Returns the configured bundle path for `k`.
+pub fn RuntimeKind.file_path(k: RuntimeKind) -> str {
+    match k {
+        .Prod => "js/stelc-boot-prod.min.js",
+        .Dev => "js/stelc-boot.min.js",
+        .SlotsPure => "js/stelc-boot-slots-pure.min.js",
+        .Custom(path) => path.clone(),
+    }
+}
+
+/// Per-page registration options for `Site.add_page` and `Site.add_html`.
+@derive(Eq, Show)
+pub struct PageOptions {
+    pub in_sitemap: bool = true
+    /// Optional explicit runtime tier recorded at registration for `Site.add_html`
+    /// (or override for `Site.add_page`). When `.None`, `Site.add_page` uses the tier
+    /// recorded directly by `web.render_page`, and `Site.add_html` scans emitted attributes.
+    pub tier: Option<Tier> = .None
+    /// Optional per-page Tier 2 boot runtime override. Takes precedence over matching
+    /// `Site.route_island` rules and `Site.runtime_file`. Ignored on Tier 0/1 pages.
+    pub runtime: Option<RuntimeKind> = .None
+}
+
+/// Declarative route-group Wasm bundle and Tier 2 runtime binding.
+@derive(Eq, Show)
+pub struct RouteIsland {
+    /// Exact route (e.g. `"/"`, `"/demo"`) or segment-boundary prefix ending in `"/*"` or `"/"`
+    /// (e.g. `"/admin/*"` matches `"/admin"` and `"/admin/users"`, not `"/administrator"`).
+    pub prefix: str
+    /// Public content-hashed URL of the registered `.wasm` asset (including `base_path`).
+    pub wasm_url: str
+    /// Optional Tier 2 boot runtime override for matching island pages. When `.None`, inherits
+    /// `Site.runtime_file`. `PageOptions.runtime` takes precedence.
+    pub runtime: Option<RuntimeKind> = .None
+    /// When `true`, injects `<link rel="preload" as="fetch" crossorigin>` on matching island pages
+    /// that do not already preload `wasm_url`.
+    pub preload: bool = true
+}
+
+pub struct AssetEntry {
+    pub logical: str
+    pub out_rel: str
+    pub url: str
+    pub bytes: Vec<u8>
+    priv is_runtime: bool = false
+}
+
+pub struct PageEntry {
+    pub route: str
+    pub out_rel: str
+    pub html: str
+    pub tier: Tier
+    pub has_tap: bool
+    pub island_count: u64
+    pub in_sitemap: bool
+    pub canonical: str = ""
+    pub runtime: Option<RuntimeKind> = .None
+}
+
+pub struct RawEntry {
+    pub out_rel: str
+    pub bytes: Vec<u8>
+}
+
+pub struct Site {
+    pub out_dir: str
+    pub origin: str
+    pub base_path: str
+    pub public_dir: str
+    /// When `true`, builds into a sibling staging directory and swaps it into `out_dir`,
+    /// removing stale files from prior builds. Refuses empty paths, `.`, `..`, roots, and symlinks.
+    pub clean: bool
+    /// When `true` (default), records emitted relative paths in `<out_dir>/.bw-manifest` and,
+    /// on incremental (`clean = false`) rebuilds, removes files emitted by the previous build that
+    /// are no longer produced (plus their `.gz`/`.br` sidecars and now-empty parent directories)
+    /// without touching unmanaged user files. When no `.bw-manifest` exists yet, prunes older
+    /// `<stem>.<12hex><ext>` siblings of currently registered assets in `assets/` in O(n).
+    /// `.bw-manifest` lives in `out_dir` (exclude it from public static deploys if you have
+    /// unlisted/noindex pages, or set `prune = false`), and assumes one `Site` per `out_dir`.
+    pub prune: bool
+    /// Tier 1 declarative runtime (`stelc-tap.min.js`, falling back to `stelc-tap.js` on disk,
+    /// then the unhashed embedded `web.runtime` bundle; warns on non-default fallback or miss).
+    pub tap_file: str
+    /// Default Tier 2 single-request boot+core bundle (defaults to `js/stelc-boot-prod.min.js`; set
+    /// to `js/stelc-boot.min.js` for HMR swap, trap names, and `bw:trace`), falling back to the
+    /// unhashed embedded `web.runtime` bundle when absent on disk (pre-hashed names are rejected;
+    /// warns on non-default fallback or miss). Referenced sibling `stelc-motion.min.js`,
+    /// `stelc-net.min.js`, and `stelc-host.min.js` are content-hashed and rewritten before hashing.
+    /// Individual pages or route groups can override this via `PageOptions.runtime` or `route_island`.
+    pub runtime_file: str
+    pub emit_sitemap: bool
+    pub emit_robots: bool
+    pub emit_cf_headers: bool
+    pub emit_manifest: bool
+    /// Optional explicit output path for `build-manifest.json` when `emit_manifest` is true.
+    /// Empty (default) writes `<out_dir>/build-manifest.json`.
+    pub manifest_path: str
+    priv assets: Vec<AssetEntry>
+    priv pages: Vec<PageEntry>
+    priv raws: Vec<RawEntry>
+    priv headers: Vec<HeaderRule>
+    priv route_islands: Vec<RouteIsland>
+    priv page_warnings: Vec<str>
+}
+
+pub fn Site.new(out_dir: str) -> Site {
+    Site {
+        out_dir: std.path.trim_dir_in(std.path.host_flavor(), out_dir),
+        origin: "",
+        base_path: "",
+        public_dir: "",
+        clean: false,
+        prune: true,
+        tap_file: "js/stelc-tap.min.js",
+        runtime_file: "js/stelc-boot-prod.min.js",
+        emit_sitemap: true,
+        emit_robots: true,
+        emit_cf_headers: true,
+        emit_manifest: true,
+        manifest_path: "",
+        assets: [],
+        pages: [],
+        raws: [],
+        headers: [],
+        route_islands: [],
+        page_warnings: [],
+    }
+}
+
+/// Creates a `Site` for building into a subfolder of an existing site (e.g. `public/news` served
+/// at `"/news"`), skipping root-only files (`robots.txt`, `_headers`, and `build-manifest.json`).
+pub fn Site.for_subpath(out_dir: str, base_path: str) -> Site {
+    let s = Site.new(out_dir)
+    s.base_path = base_path.clone()
+    s.emit_robots = false
+    s.emit_cf_headers = false
+    s.emit_manifest = false
+    s
+}
+
+/// Prefixes a root-relative path with `site.base_path` (e.g. `"/hex"` + `"/privacy"` -> `"/hex/privacy"`).
+pub fn Site.url(s: Site, path: str) -> str {
+    join_base(s.base_path, path)
+}
+
+/// Full canonical URL (`origin` + `base_path` + `path`).
+pub fn Site.canonical(s: Site, path: str) -> str {
+    let orig = trim_trailing_slash(s.origin)
+    let p = s.url(path)
+    "${orig}${p}"
+}
+
+/// Adds a host-neutral `_headers` rule for `pattern` (for example `"/fonts/*"`).
+/// Validated before touching the filesystem in `Site.build` (rejects CR/LF/control bytes,
+/// non-root-relative patterns, and invalid HTTP header field names).
+pub fn Site.header(mut s: Site, pattern: str, name: str, value: str) {
+    s.headers.push(HeaderRule {
+        pattern: pattern.clone(),
+        name: name.clone(),
+        value: value.clone(),
+    })
+}
+
+/// Registers an in-memory asset with a BLAKE3 content hash (`assets/<stem>.<hash><ext>`)
+/// and returns its public URL (including `base_path`).
+pub fn Site.add_asset_bytes(mut s: Site, logical: str, move bytes: Vec<u8>) -> str {
+    let (url, _hashed) = push_asset(mut s, logical, move bytes, false)
+    url
+}
+
+/// Reads `src_path` from `std.sys.Fs`, hashes it with BLAKE3, and returns its public URL.
+pub fn Site.add_asset(mut s: Site, logical: str, src_path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(src_path)?
+    s.add_asset_bytes(logical, move bytes)
+}
+
+/// Reads each CSS file in order, joins them with `"\n"`, hashes the bundle with BLAKE3,
+/// and returns the single public URL.
+pub fn Site.add_css_bundle(mut s: Site, logical: str, src_paths: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..src_paths.len() {
+        if i > 0u64 { buf.push_byte('\n') }
+        let bytes = std.sys.Fs.read(src_paths[i])?
+        buf.push_bytes(bytes)
+    }
+    s.add_asset_bytes(logical, std.bytes.Bytes.into_vec(move buf))
+}
+
+/// Registers an in-memory `.wasm` bundle for a route or route-group `prefix` (e.g. `"/admin/*"`,
+/// `"/"` for the root route only, or `"/*"` for all routes) and optionally binds it to `runtime`
+/// (`.None` inherits `Site.runtime_file`). Identical `(logical, content hash)` bundles shared
+/// across multiple route groups are emitted once. Returns the public content-hashed `.wasm` URL.
+pub fn Site.route_island_bytes(
+    mut s: Site,
+    prefix: str,
+    logical: str,
+    move bytes: Vec<u8>,
+    runtime: Option<RuntimeKind> = .None,
+    preload: bool = true,
+) -> str {
+    let url = push_asset_dedup(mut s, logical, move bytes)
+    s.route_islands.push(RouteIsland {
+        prefix: prefix.clone(),
+        wasm_url: url.clone(),
+        runtime: runtime.clone(),
+        preload,
+    })
+    url
+}
+
+/// Reads `wasm_path`, registers it as a content-hashed asset for route or route-group `prefix`
+/// (e.g. `"/admin/*"`, `"/widgets"`, `"/"` for root only, or `"/*"` for all routes), and optionally
+/// binds matching Tier 2 pages to `runtime` (`.None` inherits `Site.runtime_file`; overridden by
+/// `PageOptions.runtime`). Identical bundles shared across multiple prefixes are emitted once.
+/// Returns the public content-hashed `.wasm` URL for `v.mount(..., src: url)`.
+pub fn Site.route_island(
+    mut s: Site,
+    prefix: str,
+    wasm_path: str,
+    runtime: Option<RuntimeKind> = .None,
+    preload: bool = true,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(wasm_path)?
+    let logical = asset_leaf_name(wasm_path)
+    s.route_island_bytes(prefix, logical, move bytes, runtime, preload)
+}
+
+priv fn push_page_entry(
+    mut s: Site,
+    route: str,
+    move html: str,
+    has_tap: bool,
+    island_count: u64,
+    o: PageOptions,
+    move canonical: str = "",
+) {
+    let out_rel = route_to_file(route)
+    let (tier, eff_tap, eff_islands) = match o.tier {
+        .Some(.Static) => (Tier.Static, false, 0u64),
+        .Some(.Tap) => (Tier.Tap, true, 0u64),
+        .Some(.Island) => (Tier.Island, has_tap, if island_count > 0u64 { island_count } else { 1u64 }),
+        .None => {
+            let t: Tier = if island_count > 0u64 {
+                .Island
+            } else if has_tap {
+                .Tap
+            } else {
+                .Static
+            }
+            (t, has_tap, island_count)
+        }
+    }
+    s.pages.push(PageEntry {
+        route: route.clone(),
+        out_rel: move out_rel,
+        html: move html,
+        tier,
+        has_tap: eff_tap,
+        island_count: eff_islands,
+        in_sitemap: o.in_sitemap,
+        canonical: move canonical,
+        runtime: o.runtime.clone(),
+    })
+}
+
+/// Adds a pre-rendered HTML document at `route` (e.g. `"/"`, `"/privacy"`, `"/404.html"`).
+/// Pass `tier: .Some(...)` to record the tier explicitly without scanning HTML; otherwise
+/// detects Tier 0/1/2 from emitted `data-bw-tap` / `data-bw-island` attributes.
+pub fn Site.add_html(mut s: Site, route: str, move html: str, o: PageOptions = PageOptions {}) {
+    let (has_tap, island_count) = match o.tier {
+        .Some(.Static) => (false, 0u64),
+        .Some(.Tap) => (true, 0u64),
+        _ => web.scan_runtime_attrs(html),
+    }
+    push_page_entry(mut s, route, move html, has_tap, island_count, o)
+}
+
+/// Renders a full HTML document with `web.render_page(head, body)` and registers it at `route`,
+/// recording the runtime tier directly from SSR (no HTML substring scan).
+/// Pages with `head.noindex` are automatically excluded from `sitemap.xml`, and any
+/// non-fatal `head.validate()` issues are recorded in `Report.warnings`.
+pub fn Site.add_page(
+    mut s: Site,
+    route: str,
+    head: web.Head,
+    o: PageOptions = PageOptions {},
+    body: (mut web.View<()>) -> (),
+) {
+    let issues = head.validate()
+    for i in 0..issues.len() {
+        s.page_warnings.push("${route}: ${issues[i]}")
+    }
+    let in_sm = o.in_sitemap && !head.noindex
+    let canonical = head.canonical.to_owned()
+    let rendered = web.render_page(head, body)
+    let web.RenderedPage { html, has_tap, island_count } = rendered
+    let eff = PageOptions { in_sitemap: in_sm, tier: o.tier, runtime: o.runtime.clone() }
+    push_page_entry(mut s, route, move html, has_tap, island_count, eff, move canonical)
+}
+
+/// Adds a raw UTF-8 file (e.g. `llms.txt`, `site.webmanifest`, `index.md`).
+pub fn Site.add_raw(mut s: Site, out_rel: str, text: str) {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    s.raws.push(RawEntry { out_rel: out_rel.clone(), bytes: std.bytes.Bytes.into_vec(move b) })
+}
+
+/// Copies `src_path` verbatim to `out_rel` under `out_dir` (no content hash), e.g. a prebuilt
+/// `server/server.wasm` or `server/worker.js`.
+pub fn Site.add_raw_file(mut s: Site, out_rel: str, src_path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(src_path)?
+    s.raws.push(RawEntry { out_rel: out_rel.clone(), bytes })
+}
+
+/// Builds the complete static site into `s.out_dir`.
+/// Emits `stelc-tap.<hash>.js` only when a page uses `data-bw-tap`, and each required Tier 2
+/// boot bundle (plus content-hashed `stelc-motion.<hash>.js` / `stelc-net.<hash>.js` /
+/// `stelc-host.<hash>.js` when present and referenced) only when a page mounts a `data-bw-island`.
+pub fn Site.build(mut s: Site) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let out_dir = validate_site(s, flavor)?
+
+    let (rep, external_manifest) = if s.clean {
+        let _ = check_existing_clean_target(out_dir)?
+        ensure_parent(flavor, out_dir)?
+        let (stage_dir, old_dir) = pick_stage_paths(flavor, out_dir)?
+        let built = try {
+            write_site_into(mut s, flavor, stage_dir, out_dir, true)?
+        } catch {
+            e => {
+                remove_tree_quiet(stage_dir)
+                fail e
+            }
+        }
+        swap_staged_dir(stage_dir, old_dir, out_dir)?
+        built
+    } else {
+        write_site_into(mut s, flavor, out_dir, out_dir, false)?
+    }
+
+    if !external_manifest.is_empty() {
+        ensure_parent(flavor, s.manifest_path)?
+        write_file(s.manifest_path, external_manifest)?
+    }
+    rep
+}

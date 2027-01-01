@@ -1,0 +1,433 @@
+/// Tests that `View.html` renders the same DOM shape in island SSR, adoption, and client creation.
+namespace web
+
+priv fn html_draw(s: CState, mut v: View<CMsg>) {
+    v.div { v =>
+        v.html(Html.trusted("<strong>${s.count}</strong> <em>hi</em>"))
+        v.p { v => v.text("after") }
+    }
+}
+
+priv fn html_islands(mut b: Mounts) {
+    b.mount(App.new("raw", html_draw, c_on))
+}
+
+test "View.html is span-wrapped in island SSR and unwrapped in static SSR" {
+    let html = render_html { v =>
+        v.html(Html.trusted("<b>static</b>"))
+        v.mount(App.new("raw", html_draw, c_on))
+        v.html(Html.trusted("<i>static</i>"))
+    }
+    assert html.starts_with("<b>static</b><div ")
+    assert html.contains("><div><span><strong>0</strong> <em>hi</em></span><p>after</p></div></div>")
+    assert html.ends_with("</div><i>static</i>")
+}
+
+/// Opens `name` and returns its handle plus the `HOST_ADOPT` patch.
+priv fn html_adopt(islands: fn(mut Mounts) -> (), name: str) -> (u64, Vec<u8>) {
+    let empty: [u8; 0] = []
+    let scratch: [u8; 16] = [0u8; 16]
+    let h = web.host.dispatch_all(islands, web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
+    let ow = WireOut.new()
+    ow.str(name)
+    ow.u8(0u8)
+    ow.bytes(empty)
+    let _ = call_abi(islands, web.internal.HOST_OPEN, h, 1u32, ow.into_vec())
+    (h, call_abi(islands, web.internal.HOST_ADOPT, h, 1u32, empty))
+}
+
+priv fn html_click(islands: fn(mut Mounts) -> (), h: u64, key: str) -> Vec<u8> {
+    let empty: [u8; 0] = []
+    let ew = WireOut.new()
+    ew.u8(web.internal.IN_DOM)
+    ew.u32(2u32)
+    ew.u8(EV_CLICK)
+    ew.u64(wire_mix(wire_mix(Id.root().child(key).raw(), 0u64), EV_CLICK.to_u64()))
+    ew.bytes(empty)
+    call_abi(islands, web.internal.HOST_EVENT, h, 1u32, ew.into_vec())
+}
+
+test "View.html adopts its SSR span as one element" {
+    // `<div>`, the raw HTML `<span>`, and `<p>` are elements; only "after" is a text node.
+    let (_, adopt) = html_adopt(html_islands, "raw")
+    assert count_op(adopt, web.internal.OP_ADOPT_EL) == 3u32
+    assert count_op(adopt, web.internal.OP_ADOPT_TEXT) == 1u32
+    assert count_op(adopt, web.internal.OP_CREATE_HTML) == 0u32
+}
+
+priv fn style_draw(s: CState, mut v: View<CMsg>) {
+    v.div { v =>
+        v.el("style") { v => v.html(Html.trusted(".a > .b { color: red }${s.count}")) }
+        v.button("inc", "+", .Inc)
+    }
+}
+
+priv fn style_islands(mut b: Mounts) { b.mount(App.new("style", style_draw, c_on)) }
+
+test "View.html inside <style> stays a text node in SSR, adoption, creation, and updates" {
+    let html = render_html { v => v.mount(App.new("style", style_draw, c_on)) }
+    assert html.contains("<style>.a > .b { color: red }0</style>")
+
+    let (h, adopt) = html_adopt(style_islands, "style")
+    assert count_op(adopt, web.internal.OP_ADOPT_EL) == 3u32
+    assert count_op(adopt, web.internal.OP_ADOPT_TEXT) == 2u32
+
+    let click = html_click(style_islands, h, "inc")
+    assert count_op(click, web.internal.OP_SET_TEXT) == 1u32
+    assert count_op(click, web.internal.OP_CREATE_HTML) == 0u32
+
+    let remount: [u8; 1] = [1u8]
+    let created = call_abi(style_islands, web.internal.HOST_COMMIT, h, 1u32, remount)
+    assert count_op(created, web.internal.OP_CREATE_TEXT) == 2u32
+    assert count_op(created, web.internal.OP_CREATE_HTML) == 0u32
+}
+
+priv fn text_only_draw(_s: CState, mut v: View<CMsg>) {
+    v.div { v =>
+        for tag in ["script", "textarea", "title", "option"] {
+            v.el(tag) { v => v.html(Html.trusted("a &amp; b")) }
+        }
+        v.el("TITLE") { v => v.memo(7u64, 1u64) { v => v.html(Html.trusted("memo")) } }
+    }
+}
+
+priv fn text_only_islands(mut b: Mounts) { b.mount(App.new("text", text_only_draw, c_on)) }
+
+test "View.html inside other text-only elements is unwrapped and adopted as text" {
+    let html = render_html { v => v.mount(App.new("text", text_only_draw, c_on)) }
+    assert !html.contains("<span>")
+    assert html.contains("<option>a &amp; b</option><TITLE>memo</TITLE>")
+    let (_, adopt) = html_adopt(text_only_islands, "text")
+    assert count_op(adopt, web.internal.OP_ADOPT_EL) == 6u32
+    assert count_op(adopt, web.internal.OP_ADOPT_TEXT) == 5u32
+}
+
+priv fn inner_init(move n: i64) -> CState { CState { count: n, label: "" } }
+
+priv fn outer_draw(s: CState, mut v: View<CMsg>) {
+    v.div { v =>
+        // The inner props follow the outer state, so the nested markup differs after a click.
+        v.mount(App.from("inner", inner_init, html_draw, c_on).with(s.count))
+        v.button("inc", "+", .Inc)
+        v.p { v => v.text("${s.count}") }
+    }
+}
+
+priv fn outer_islands(mut b: Mounts) { b.mount(App.new("outer", outer_draw, c_on)) }
+
+test "an island mounted inside another island's draw keeps ownership of its content" {
+    // The nested root is not wrapped: the inner island adopts its own children by position.
+    let html = render_html { v => v.mount(App.new("outer", outer_draw, c_on)) }
+    assert html.contains(" data-bw-boot=\"eager\"><div><span><strong>0</strong> <em>hi</em></span><p>after</p></div></div><button")
+
+    // The outer island adopts `<div>`, the nested root, `<button>`, and `<p>`, plus two text nodes.
+    let (h, adopt) = html_adopt(outer_islands, "outer")
+    assert count_op(adopt, web.internal.OP_ADOPT_EL) == 4u32
+    assert count_op(adopt, web.internal.OP_ADOPT_TEXT) == 2u32
+
+    // Outer updates patch the nested root's props but never its live content.
+    for _i in 0..2 {
+        let click = html_click(outer_islands, h, "inc")
+        assert count_op(click, web.internal.OP_SET_ATTR) == 1u32
+        assert count_op(click, web.internal.OP_SET_TEXT) == 1u32
+        assert count_op(click, web.internal.OP_CREATE_HTML) == 0u32
+        assert count_op(click, web.internal.OP_REMOVE) == 0u32
+        assert count_op(click, web.internal.OP_APPEND) == 0u32
+    }
+}
+
+priv fn removed_handles(patch: [u8]) -> Vec<u32> {
+    let removed: Vec<u32> = []
+    let _ = scan_ops(patch, web.internal.OP_REMOVE, mut removed)
+    removed
+}
+
+priv fn toggle_draw(s: CState, mut v: View<CMsg>) {
+    v.section { v =>
+        if s.count == 0i64 { v.mount(App.new("inner", html_draw, c_on)) }
+        v.div { v => v.text("sibling ${s.count}") }
+        v.button("inc", "+", .Inc)
+    }
+}
+
+priv fn plain_draw(s: CState, mut v: View<CMsg>) {
+    v.section { v =>
+        if s.count == 0i64 { v.mount(App.new("inner", html_draw, c_on)) } else { v.div { v => v.text("plain") } }
+        v.button("inc", "+", .Inc)
+    }
+}
+
+priv fn empty_draw(s: CState, mut v: View<CMsg>) {
+    v.section { v =>
+        if s.count == 0i64 { v.mount(App.new("inner", html_draw, c_on)) } else { v.div { _v => } }
+        v.button("inc", "+", .Inc)
+    }
+}
+
+priv fn swap_draw(s: CState, mut v: View<CMsg>) {
+    v.section { v =>
+        if s.count == 0i64 {
+            v.mount(App.new("inner-a", html_draw, c_on))
+        } else {
+            v.mount(App.new("inner-b", c_draw, c_on))
+        }
+        v.button("inc", "+", .Inc)
+    }
+}
+
+priv fn replace_islands(mut b: Mounts) {
+    b.mount(App.new("toggle", toggle_draw, c_on))
+    b.mount(App.new("plain", plain_draw, c_on))
+    b.mount(App.new("empty", empty_draw, c_on))
+    b.mount(App.new("swap", swap_draw, c_on))
+}
+
+test "removing or replacing a nested island removes its own root, never handle 0" {
+    // `<section>` is handle 1 and the nested root is handle 2 in every case.
+    for name in ["toggle", "plain", "empty", "swap"] {
+        let (h, adopt) = html_adopt(replace_islands, name)
+        assert count_op(adopt, web.internal.OP_ADOPT_EL) == (if name == "toggle" { 4u32 } else { 3u32 })
+        let click = html_click(replace_islands, h, "inc")
+        assert removed_handles(click) == [2u32]
+        assert count_op(click, web.internal.OP_CREATE_EL) == (if name == "toggle" { 0u32 } else { 1u32 })
+        assert count_op(click, web.internal.OP_CREATE_HTML) == (if name == "swap" { 1u32 } else { 0u32 })
+    }
+}
+
+priv fn unwrapped_draw(_s: CState, mut v: View<CMsg>) {
+    v.div { v =>
+        v.el("svg") { v =>
+            v.el("g") { v => v.html(Html.trusted("<path d=\"M0 0\"/>")) }
+            v.el("foreignObject") { v => v.html(Html.trusted("<b>x</b>")) }
+        }
+        v.el("table") { v => v.el("tbody") { v => v.html(Html.trusted("<tr><td>1</td></tr>")) } }
+        v.el("select") { v => v.html(Html.trusted("<option>a</option>")) }
+    }
+}
+
+priv fn unwrapped_islands(mut b: Mounts) { b.mount(App.new("bare", unwrapped_draw, c_on)) }
+
+test "View.html is unwrapped where HTML parsers drop or move a <span>" {
+    let html = render_html { v => v.mount(App.new("bare", unwrapped_draw, c_on)) }
+    assert html.contains("<g><path d=\"M0 0\"/></g><foreignObject><span><b>x</b></span></foreignObject>")
+    assert html.contains("<tbody><tr><td>1</td></tr></tbody>")
+    assert html.contains("<select><option>a</option></select>")
+    // Adoption follows the same rule: only the `<foreignObject>` markup expects a `<span>`.
+    let (_, adopt) = html_adopt(unwrapped_islands, "bare")
+    assert count_op(adopt, web.internal.OP_ADOPT_EL) == 8u32
+    assert count_op(adopt, web.internal.OP_ADOPT_TEXT) == 3u32
+}
+
+priv fn patch_read_var(mut r: WireIn) -> u64 {
+    let val: u64 = 0u64
+    let shift: u64 = 0u64
+    for _i in 0..5 {
+        let b = (r.u8() ?? 0u8).to_u64()
+        val = val | ((b & 0x7fu64) << shift)
+        if (b & 0x80u64) == 0u64 { break }
+        shift += 7u64
+    }
+    val
+}
+
+/// Returns the ASCII string payloads of every `OP_ADOPT_TEXT` or `OP_SET_TEXT` in `patch`.
+priv fn patch_text_ops(patch: [u8], want: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    if patch.len() < web.internal.BWOP_HEADER_LEN { return out }
+    let r = WireIn.new(patch)
+    let _magic = r.u32() ?? 0u32
+    let _ver = r.u16() ?? 0u16
+    let _flags = r.u16() ?? 0u16
+    let _epoch = r.u32() ?? 0u32
+    let total = r.u32() ?? 0u32
+    let ops_len = (r.u32() ?? 0u32).to_u64()
+    let str_len = (r.u32() ?? 0u32).to_u64()
+    let sbase = web.internal.BWOP_HEADER_LEN + ops_len
+    let arena = patch[sbase..(sbase + str_len)]
+    for _i in 0..total.to_u64() {
+        let op = r.u8() ?? 255u8
+        if op == web.internal.OP_ADOPT_EL {
+            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
+            skip_sref(mut r); let _ = r.u64() ?? 0u64
+        } else if op == web.internal.OP_ADOPT_TEXT {
+            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
+            let off = patch_read_var(mut r)
+            let len = patch_read_var(mut r)
+            if op == want { out.push(std.text.from_utf8_lossy(arena[off..(off + len)])) }
+        } else if op == web.internal.OP_SET_TEXT {
+            let _ = r.u32() ?? 0u32
+            let off = patch_read_var(mut r)
+            let len = patch_read_var(mut r)
+            if op == want { out.push(std.text.from_utf8_lossy(arena[off..(off + len)])) }
+        } else if op == web.internal.OP_SET_HANDLERS {
+            let _ = r.u32() ?? 0u32
+            let n = (r.u16() ?? 0u16).to_u64()
+            for _j in 0..n { let _ = r.u8() ?? 0u8; let _ = r.u8() ?? 0u8; let _ = r.u64() ?? 0u64 }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn coalesce_hello_draw(_s: CState, mut v: View<CMsg>) {
+    v.p { v =>
+        v.text("hello ")
+        v.text("world")
+    }
+}
+
+priv fn coalesce_update_draw(s: CState, mut v: View<CMsg>) {
+    v.div { v =>
+        v.p { v =>
+            v.text("a")
+            v.text(if s.count == 0i64 { "b" } else { "c" })
+        }
+        v.button("inc", "+", .Inc)
+    }
+}
+
+priv fn coalesce_islands(mut b: Mounts) {
+    b.mount(App.new("hello", coalesce_hello_draw, c_on))
+    b.mount(App.new("upd", coalesce_update_draw, c_on))
+}
+
+test "adjacent View.text calls coalesce into one node for HOST_ADOPT and updates" {
+    let html = render_html { v => v.mount(App.new("hello", coalesce_hello_draw, c_on)) }
+    assert html.contains("><p>hello world</p></div>")
+
+    let (_, adopt) = html_adopt(coalesce_islands, "hello")
+    assert count_op(adopt, web.internal.OP_ADOPT_EL) == 1u32
+    assert count_op(adopt, web.internal.OP_ADOPT_TEXT) == 1u32
+    assert count_op(adopt, web.internal.OP_CREATE_EL) == 0u32
+    assert count_op(adopt, web.internal.OP_CREATE_TEXT) == 0u32
+    assert count_op(adopt, web.internal.OP_CLEAR_ROOT) == 0u32
+    assert patch_text_ops(adopt, web.internal.OP_ADOPT_TEXT) == ["hello world"]
+
+    // Updating ("a", "b") -> ("a", "c") patches the single coalesced text node to "ac".
+    let (h, uadopt) = html_adopt(coalesce_islands, "upd")
+    assert count_op(uadopt, web.internal.OP_ADOPT_EL) == 3u32
+    assert count_op(uadopt, web.internal.OP_ADOPT_TEXT) == 2u32
+    assert count_op(uadopt, web.internal.OP_CREATE_EL) == 0u32
+    assert count_op(uadopt, web.internal.OP_CREATE_TEXT) == 0u32
+    assert patch_text_ops(uadopt, web.internal.OP_ADOPT_TEXT) == ["ab", "+"]
+
+    let click = html_click(coalesce_islands, h, "inc")
+    assert count_op(click, web.internal.OP_SET_TEXT) == 1u32
+    assert count_op(click, web.internal.OP_CREATE_TEXT) == 0u32
+    assert count_op(click, web.internal.OP_CREATE_EL) == 0u32
+    assert count_op(click, web.internal.OP_REMOVE) == 0u32
+    assert patch_text_ops(click, web.internal.OP_SET_TEXT) == ["ac"]
+}
+
+test "View.text coalescing handles empty, interleaved, non-tail, UTF-8, memo, and TextCell" {
+    // Empty text between two calls coalesces; standalone empty text creates 0 nodes.
+    let v1 = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v1.p { v => v.text("a"); v.text(""); v.text("b") }
+    v1.span { v => v.text("") }
+    v1.div { v => v.text(""); v.cls_text("em", "", "x") }
+    let View { core: c1, routed: _ } = v1
+    let p1 = c1.tree.nodes[c1.tree.first_root.to_u64()]
+    assert p1.child_count == 1u32
+    assert Tree.span_str(c1.tree, c1.tree.nodes[p1.first_child.to_u64()].text) == "ab"
+    let sp1 = c1.tree.nodes[p1.next_sib.to_u64()]
+    assert sp1.child_count == 0u32
+    let d1 = c1.tree.nodes[sp1.next_sib.to_u64()]
+    assert d1.child_count == 1u32
+    assert c1.tree.nodes[d1.first_child.to_u64()].kind is .Elem
+    let buf1 = std.bytes.Bytes.new()
+    render_tree_html(c1.tree, mut buf1)
+    let ssr1 = render_html { v =>
+        v.p { v => v.text("a"); v.text(""); v.text("b") }
+        v.span { v => v.text("") }
+        v.div { v => v.text(""); v.cls_text("em", "", "x") }
+    }
+    assert std.bytes.Bytes.into_str_lossy(move buf1) == ssr1
+
+    // Element between text calls keeps 3 separate sibling nodes.
+    let v2 = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v2.p { v => v.text("a"); v.cls_text("em", "", "b"); v.text("c") }
+    let View { core: c2, routed: _ } = v2
+    let p2 = c2.tree.nodes[c2.tree.first_root.to_u64()]
+    assert p2.child_count == 3u32
+    let k0 = c2.tree.nodes[p2.first_child.to_u64()]
+    let k1 = c2.tree.nodes[k0.next_sib.to_u64()]
+    let k2 = c2.tree.nodes[k1.next_sib.to_u64()]
+    assert (k0.kind is .Text) && Tree.span_str(c2.tree, k0.text) == "a"
+    assert (k1.kind is .Elem) && Tree.span_str(c2.tree, k1.text) == "em"
+    assert (k2.kind is .Text) && Tree.span_str(c2.tree, k2.text) == "c"
+
+    // Non-tail arena span (attr interned between two text calls), multi-byte UTF-8, and root-level text.
+    let v3 = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v3.p { v =>
+        v.text("héllo ")
+        v.attr("data-x", "1")
+        v.text("🦀")
+        v.text(" 日本")
+    }
+    v3.text("root-")
+    v3.text("tail")
+    let View { core: c3, routed: _ } = v3
+    assert c3.tree.root_count == 2u32
+    let p3 = c3.tree.nodes[c3.tree.first_root.to_u64()]
+    assert p3.child_count == 1u32
+    assert p3.attr_len == 1u16
+    assert Tree.span_str(c3.tree, c3.tree.attrs[p3.attr_off.to_u64()].val) == "1"
+    assert Tree.span_str(c3.tree, c3.tree.nodes[p3.first_child.to_u64()].text) == "héllo 🦀 日本"
+    let rt = c3.tree.nodes[p3.next_sib.to_u64()]
+    assert (rt.kind is .Text) && Tree.span_str(c3.tree, rt.text) == "root-tail"
+
+    // TextCell-bound text nodes stay distinct (including empty initial) and do not merge neighbors.
+    let cell = TextCell.named("live")
+    let empty_cell = TextCell.named("empty")
+    let v4 = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v4.p { v => v.text("pre:"); v.bind_text(cell, "0"); v.text(":post") }
+    v4.span { v => v.bind_text(empty_cell, "") }
+    let View { core: c4, routed: _ } = v4
+    let p4 = c4.tree.nodes[c4.tree.first_root.to_u64()]
+    assert p4.child_count == 3u32
+    let sp4 = c4.tree.nodes[p4.next_sib.to_u64()]
+    assert sp4.child_count == 1u32
+    assert c4.tree.nodes[sp4.first_child.to_u64()].attr_off == TEXT_BOUND
+
+    // Memo boundary is never crossed when coalescing.
+    let v5 = view_from_core<()>(ViewCore.new_render_with(Store.new(), Tree.new(), MemoStore.new(), true))
+    v5.p { v =>
+        v.text("a")
+        v.memo(9u64, 1u64) { v => v.text("b") }
+        v.text("c")
+    }
+    let View { core: c5, routed: _ } = v5
+    let p5 = c5.tree.nodes[c5.tree.first_root.to_u64()]
+    assert p5.child_count == 3u32
+    let m0 = c5.tree.nodes[p5.first_child.to_u64()]
+    let m1 = c5.tree.nodes[m0.next_sib.to_u64()]
+    let m2 = c5.tree.nodes[m1.next_sib.to_u64()]
+    assert (m0.kind is .Text) && (m1.kind is .Memo) && (m2.kind is .Text)
+}
+
+test "empty View.text does not flush SSR open tag and bound-to-plain text forces SET_TEXT" {
+    let ssr = render_html { v =>
+        v.div { v =>
+            v.text("")
+            v.attr("id", "kept")
+            v.cls_text("span", "", "ok")
+        }
+    }
+    assert ssr == "<div id=\"kept\"><span>ok</span></div>"
+
+    // Bound TextCell("ab") -> plain coalesced text("a") + text("b") must emit OP_SET_TEXT
+    // because Frame.set_text may have overwritten the DOM node while old_t still held "ab".
+    let c1 = ViewCore.new_render(Store.new(), false)
+    let _ = ViewCore.push_bound_text(mut c1, "ab")
+    let c2 = ViewCore.new_render(Store.new(), false)
+    ViewCore.push_text(mut c2, "a")
+    ViewCore.push_text(mut c2, "b")
+    let rec = Reconciler.new()
+    let ops1 = OpBuffer.new()
+    Reconciler.commit_bare(mut rec, move c1.tree, mut ops1)
+    let ops2 = OpBuffer.new()
+    Reconciler.commit_bare(mut rec, move c2.tree, mut ops2)
+    let enc = ops2.encode()
+    assert enc.len() > 24u64
+}

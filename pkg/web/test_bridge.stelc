@@ -1,0 +1,84 @@
+/// Internal inspection helpers exposed under `web.internal` for workspace tests.
+/// Keeps `ViewCore`, `SubCore`, `Store`, `Tree`, `Reconciler`, and `HostCmd` private to `pkg/web`.
+/// No stability promise.
+namespace web
+
+pub struct web.internal.DiffHarness {
+    priv rec: Reconciler
+}
+
+priv fn diff_harness_commit<M>(mut rec: Reconciler, body: (mut View<M>) -> ()) -> Vec<u8> {
+    let v = view_from_core<M>(ViewCore.new_render(Store.new(), false))
+    body(mut v)
+    let View { core, routed: _ } = v
+    let ops = OpBuffer.new()
+    Reconciler.commit(mut rec, core.tree, mut ops)
+    ops.encode()
+}
+
+priv fn route_path_impl<M>(path: str, body: (mut Subs<M>) -> ()) -> Vec<M> {
+    let sub = subs_route<M>(.Route, std.bytes.of_str(path))
+    body(mut sub)
+    subs_finish_route(move sub)
+}
+
+priv fn route_fetch_impl<M>(id: RequestId, move payload: Vec<u8>, body: (mut Subs<M>) -> ()) -> Vec<M> {
+    let sub = subs_route<M>(.Fetch { id }, move payload)
+    body(mut sub)
+    subs_finish_route(move sub)
+}
+
+pub fn web.internal.DiffHarness.new() -> web.internal.DiffHarness {
+    web.internal.DiffHarness { rec: Reconciler.new() }
+}
+
+pub fn web.internal.DiffHarness.commit<M>(
+    mut h: web.internal.DiffHarness,
+    body: (mut View<M>) -> (),
+) -> Vec<u8> {
+    diff_harness_commit<M>(mut h.rec, body)
+}
+
+pub fn web.internal.route_path<M>(path: str, body: (mut Subs<M>) -> ()) -> Vec<M> {
+    route_path_impl<M>(path, body)
+}
+
+pub fn web.internal.route_fetch<M>(id: RequestId, move payload: Vec<u8>, body: (mut Subs<M>) -> ()) -> Vec<M> {
+    route_fetch_impl<M>(id, move payload, body)
+}
+
+pub fn web.internal.cmds_from<M>(next_req: u64) -> Cmds<M> {
+    cmds_with_next_req<M>(next_req)
+}
+
+pub fn web.internal.host_cmd_count<M>(c: Cmds<M>) -> u64 {
+    c.host.len()
+}
+
+pub fn web.internal.navigations<M>(c: Cmds<M>) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for i in 0..c.host.len() {
+        if c.host[i].kind == 4u8 {
+            out.push((c.host[i].url.clone(), c.host[i].flag))
+        }
+    }
+    out
+}
+
+priv fn make_request_id(raw: u64) -> RequestId {
+    RequestId { raw }
+}
+
+pub fn web.internal.request_id(raw: u64) -> RequestId {
+    make_request_id(raw)
+}
+
+pub fn web.internal.fetches<M>(c: Cmds<M>) -> Vec<(RequestId, str)> {
+    let out: Vec<(RequestId, str)> = []
+    for i in 0..c.host.len() {
+        if c.host[i].kind == 1u8 {
+            out.push((make_request_id(c.host[i].id), c.host[i].url.clone()))
+        }
+    }
+    out
+}

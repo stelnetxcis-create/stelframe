@@ -1,0 +1,476 @@
+/// Non-generic `ViewCore` builder/router backing `View<M>`. Keeps `Msg` strictly at the edge.
+namespace web
+
+priv const TREE_WIRE_VERSION: u32 = 2u32
+priv const SNAP_MAGIC: u32 = 0x4e53_5742u32 // "BWSN" LE
+priv const SNAP_VERSION: u32 = 2u32
+priv const FEAT_MOTION: u8 = 1u8
+priv const FEAT_NET: u8 = 2u8
+priv const FEAT_HOST: u8 = 4u8
+
+@derive(Copy, Eq, Show)
+priv enum PassMode {
+    Render
+    Ssr
+    Route
+}
+
+@derive(Copy)
+priv enum RouteTarget {
+    Idle
+    Dom { handler_id: u64, ev_code: u8 }
+}
+
+@derive(Copy)
+priv struct ScopeFrame {
+    pub id: Id
+    pub ordinal: u64
+}
+
+/// Non-generic builder/router backing `View<M>`.
+priv struct ViewCore {
+    pub mode: PassMode
+    pub tree: Tree
+    pub ssr: SsrSink
+    pub open_stack: Vec<u32>
+    pub scope_stack: Vec<ScopeFrame>
+    pub store: Store
+    pub memos: MemoStore
+    pub memo_subs: Vec<Option<MemoSub>>
+    pub memo_enabled: bool
+    pub memo_cache: bool
+    pub route_memo_owner: u64
+    pub aims: Vec<AimReq>
+    pub faults: Vec<Fault>
+    pub target: RouteTarget
+    pub payload: Vec<u8>
+    pub local_dirty: bool
+    pub pending_cmds: Vec<HostCmd>
+    pub has_island: bool
+    pub has_tap: bool
+    pub feat_mask: u8
+    /// Wraps `View.html` in the `<span>` that `OP_CREATE_HTML` creates (island SSR only,
+    /// where `HtmlPlace` allows it).
+    pub html_span: bool
+}
+
+pub fn ViewCore.new_render_with(move store: Store, move tree: Tree, move memos: MemoStore, memo_enabled: bool) -> ViewCore {
+    Store.begin_render(mut store)
+    ViewCore {
+        mode: .Render,
+        tree: move tree,
+        ssr: SsrSink.empty(),
+        open_stack: [],
+        scope_stack: [ScopeFrame { id: Id.root(), ordinal: 0u64 }],
+        store: move store,
+        memos: move memos,
+        memo_subs: [],
+        memo_enabled,
+        memo_cache: true,
+        route_memo_owner: 0u64,
+        aims: [],
+        faults: [],
+        target: .Idle,
+        payload: [],
+        local_dirty: false,
+        pending_cmds: [],
+        has_island: false,
+        has_tap: false,
+        feat_mask: 0u8,
+        html_span: false,
+    }
+}
+
+pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
+    if is_ssr {
+        return ViewCore {
+            mode: .Ssr,
+            tree: Tree.new(),
+            ssr: SsrSink.with_capacity(1024u64),
+            open_stack: [],
+            scope_stack: [ScopeFrame { id: Id.root(), ordinal: 0u64 }],
+            store: move store,
+            memos: MemoStore.new(),
+            memo_subs: [],
+            memo_enabled: false,
+            memo_cache: false,
+            route_memo_owner: 0u64,
+            aims: [],
+            faults: [],
+            target: .Idle,
+            payload: [],
+            local_dirty: false,
+            pending_cmds: [],
+            has_island: false,
+            has_tap: false,
+            feat_mask: 0u8,
+            html_span: false,
+        }
+    }
+    ViewCore.new_render_with(move store, Tree.new(), MemoStore.new(), false)
+}
+
+/// Zero-allocation placeholder used by `View.scope` while moving the live `ViewCore` into a child view.
+pub fn ViewCore.empty() -> ViewCore {
+    ViewCore {
+        mode: .Render,
+        tree: Tree.new(),
+        ssr: SsrSink.empty(),
+        open_stack: [],
+        scope_stack: [],
+        store: Store.new(),
+        memos: MemoStore.new(),
+        memo_subs: [],
+        memo_enabled: false,
+        memo_cache: false,
+        route_memo_owner: 0u64,
+        aims: [],
+        faults: [],
+        target: .Idle,
+        payload: [],
+        local_dirty: false,
+        pending_cmds: [],
+        has_island: false,
+        has_tap: false,
+        feat_mask: 0u8,
+        html_span: false,
+    }
+}
+
+pub fn ViewCore.new_ssr(cap: u64 = 4096u64) -> ViewCore {
+    ViewCore {
+        mode: .Ssr,
+        tree: Tree.new(),
+        ssr: SsrSink.with_capacity(cap),
+        open_stack: [],
+        scope_stack: [ScopeFrame { id: Id.root(), ordinal: 0u64 }],
+        store: Store.new(),
+        memos: MemoStore.new(),
+        memo_subs: [],
+        memo_enabled: false,
+        memo_cache: false,
+        route_memo_owner: 0u64,
+        aims: [],
+        faults: [],
+        target: .Idle,
+        payload: [],
+        local_dirty: false,
+        pending_cmds: [],
+        has_island: false,
+        has_tap: false,
+        feat_mask: 0u8,
+        html_span: false,
+    }
+}
+
+/// Finalizes SSR output into `c.ssr.out` (idempotent). Native targets stream directly through
+/// `SsrSink`; `wasm32` renders the recorded `Tree` via `render_tree_html` so client islands that
+/// never call SSR link neither `SsrSink` nor `render_tree_html`, while `wasm32` SSR still works.
+pub fn ViewCore.flush_ssr(mut c: ViewCore) {
+    if std.os.target() is .Wasm {
+        if c.tree.first_root != NO_NODE {
+            render_tree_html(c.tree, mut c.ssr.out)
+            c.tree.first_root = NO_NODE
+        }
+    } else {
+        SsrSink.flush_open(mut c.ssr)
+    }
+}
+
+pub fn ViewCore.into_ssr_bytes(move c: ViewCore) -> Vec<u8> {
+    ViewCore.flush_ssr(mut c)
+    let ViewCore { ssr, .. } = c
+    let SsrSink { out, .. } = ssr
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn ViewCore.into_ssr_html(move c: ViewCore) -> str {
+    ViewCore.flush_ssr(mut c)
+    let ViewCore { ssr, .. } = c
+    let SsrSink { out, .. } = ssr
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn ViewCore.new_route_with(move store: Store, move memos: MemoStore, move target: RouteTarget, move payload: Vec<u8>) -> ViewCore {
+    let owner: u64 = match target {
+        .Dom { handler_id, .. } => MemoStore.owner_of(memos, handler_id),
+        _ => 0u64,
+    }
+    ViewCore {
+        mode: .Route,
+        tree: Tree.new(),
+        ssr: SsrSink.empty(),
+        open_stack: [],
+        scope_stack: [ScopeFrame { id: Id.root(), ordinal: 0u64 }],
+        store: move store,
+        memos: move memos,
+        memo_subs: [],
+        memo_enabled: false,
+        memo_cache: true,
+        route_memo_owner: owner,
+        aims: [],
+        faults: [],
+        target: move target,
+        payload: move payload,
+        local_dirty: false,
+        pending_cmds: [],
+        has_island: false,
+        has_tap: false,
+        feat_mask: 0u8,
+        html_span: false,
+    }
+}
+
+pub fn ViewCore.new_route(move store: Store, move target: RouteTarget, move payload: Vec<u8>) -> ViewCore {
+    ViewCore.new_route_with(move store, MemoStore.new(), move target, move payload)
+}
+
+pub fn ViewCore.is_route(c: ViewCore) -> bool { c.mode is .Route }
+pub fn ViewCore.is_ssr(c: ViewCore) -> bool { c.mode is .Ssr }
+
+/// Whether to stream directly into `SsrSink`. Constant-folded to `false` on `wasm32` so
+/// freestanding client islands never link `SsrSink` (while `wasm32` SSR records `c.tree` and
+/// flushes it through `render_tree_html` in `ViewCore.flush_ssr`).
+priv fn use_ssr_sink(c: ViewCore) -> bool {
+    if std.os.target() is .Wasm { false } else { c.mode is .Ssr }
+}
+
+pub fn ViewCore.scope_id(c: ViewCore) -> Id {
+    let n = c.scope_stack.len()
+    if n == 0u64 { Id.root() } else { c.scope_stack[n - 1u64].id }
+}
+
+pub fn ViewCore.push_scope(mut c: ViewCore, key: str) -> Id {
+    let id = c.scope_id().child(key)
+    c.scope_stack.push(ScopeFrame { id, ordinal: 0u64 })
+    id
+}
+
+pub fn ViewCore.pop_scope(mut c: ViewCore) {
+    if c.scope_stack.len() > 1u64 {
+        let _ = c.scope_stack.pop() ?? ScopeFrame { id: Id.root(), ordinal: 0u64 }
+    }
+}
+
+pub fn ViewCore.next_handler_id(mut c: ViewCore, ev_code: u8) -> u64 {
+    let top = c.scope_stack.len() - 1u64
+    let ord = c.scope_stack[top].ordinal
+    c.scope_stack[top].ordinal = ord + 1u64
+    let base = c.scope_stack[top].id.raw()
+    wire_mix(wire_mix(base, ord), ev_code.to_u64())
+}
+
+@inline(never)
+pub fn ViewCore.open_el(mut c: ViewCore, tag: str, a: Attrs) -> bool {
+    let has_key = !a.key.is_empty()
+    let key_id: u64 = if has_key { c.push_scope(a.key).raw() } else { 0u64 }
+    if use_ssr_sink(c) {
+        SsrSink.open_el(mut c.ssr, tag, a)
+        return has_key
+    }
+    if c.is_route() { return has_key }
+    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    let tsp = Tree.intern(mut c.tree, tag)
+    let ao = c.tree.attrs.len().to_u32()
+    let ho = c.tree.handlers.len().to_u32()
+    let idx = Tree.push_node(mut c.tree, parent, Node.new(.Elem, tsp, key_id, ao, ho))
+    c.open_stack.push(idx)
+    let iu = idx.to_u64()
+    if !a.id.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "id", a.id) }
+    if !a.class.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "class", a.class) }
+    if !a.role.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "role", a.role) }
+    if !a.label.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "aria-label", a.label) }
+    if !a.title.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "title", a.title) }
+    match a.tab {
+        .Natural => (),
+        .Yes => Tree.push_attr_unchecked(mut c.tree, iu, "tabindex", "0"),
+        .Skip => Tree.push_attr_unchecked(mut c.tree, iu, "tabindex", "-1"),
+    }
+    if a.decorative { Tree.push_attr_unchecked(mut c.tree, iu, "aria-hidden", "true") }
+    if a.hidden { Tree.push_attr_unchecked(mut c.tree, iu, "hidden", "") }
+    if a.inert { Tree.push_attr_unchecked(mut c.tree, iu, "inert", "") }
+    if a.disabled { Tree.push_attr_unchecked(mut c.tree, iu, "disabled", "") }
+    if a.autofocus { Tree.push_attr_unchecked(mut c.tree, iu, "autofocus", "") }
+    match a.dir {
+        .Inherit => (),
+        .Auto => Tree.push_attr_unchecked(mut c.tree, iu, "dir", "auto"),
+        .Ltr => Tree.push_attr_unchecked(mut c.tree, iu, "dir", "ltr"),
+        .Rtl => Tree.push_attr_unchecked(mut c.tree, iu, "dir", "rtl"),
+    }
+    if !a.lang.is_empty() { Tree.push_attr_unchecked(mut c.tree, iu, "lang", a.lang) }
+    has_key
+}
+
+@inline(never)
+pub fn ViewCore.close_el(mut c: ViewCore, had_key: bool) {
+    if use_ssr_sink(c) {
+        SsrSink.close_el(mut c.ssr)
+    } else if !c.is_route() && !c.open_stack.is_empty() {
+        let _ = c.open_stack.pop() ?? 0u32
+    }
+    if had_key { c.pop_scope() }
+}
+
+@inline(never)
+pub fn ViewCore.push_text(mut c: ViewCore, s: str) {
+    if s.is_empty() { return }
+    if use_ssr_sink(c) { SsrSink.push_text(mut c.ssr, s); return }
+    if c.is_route() { return }
+    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    // Coalesce adjacent plain `.Text` siblings (and drop empty `s` above) to match
+    // HTML parsing during SSR hydration, which merges adjacent text and omits empty text.
+    let last = if parent == NO_NODE { c.tree.last_root } else { c.tree.nodes[parent.to_u64()].last_child }
+    if last != NO_NODE {
+        let li = last.to_u64()
+        let ln = c.tree.nodes[li]
+        if (ln.kind is .Text) && ln.attr_off == 0u32 {
+            c.tree.nodes[li].text = Tree.extend_span(mut c.tree, ln.text, s)
+            return
+        }
+    }
+    let sp = Tree.intern(mut c.tree, s)
+    let _ = Tree.push_node(mut c.tree, parent, Node.new(.Text, sp, 0u64, 0u32, 0u32))
+}
+
+/// Pushes a dedicated `.Text` node for a `TextCell` binding (kept even when empty and
+/// never coalesced with adjacent `push_text` calls).
+pub fn ViewCore.push_bound_text(mut c: ViewCore, s: str) -> u32 {
+    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    let sp = Tree.intern(mut c.tree, s)
+    Tree.push_node(mut c.tree, parent, Node.new(.Text, sp, 0u64, TEXT_BOUND, 0u32))
+}
+
+priv fn html_place(c: ViewCore) -> HtmlPlace {
+    if use_ssr_sink(c) { return SsrSink.html_place(c.ssr) }
+    let place: HtmlPlace = .Wrapped
+    let sv = c.tree.strs.view_of()
+    for i in 0..c.open_stack.len() {
+        let sp = c.tree.nodes[c.open_stack[i].to_u64()].text
+        let lo = sp.off.to_u64()
+        place = HtmlPlace.inside_bytes(place, sv[lo..(lo + sp.len.to_u64())])
+    }
+    place
+}
+
+pub fn ViewCore.push_raw_html(mut c: ViewCore, s: str) {
+    if c.is_route() { return }
+    if c.html_span && (html_place(c) is .Wrapped) {
+        let wrapped = std.bytes.of_str("<span>${s}</span>")
+        ViewCore.push_raw_bytes(mut c, wrapped)
+        return
+    }
+    if use_ssr_sink(c) { SsrSink.push_raw_str(mut c.ssr, s); return }
+    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    // `<style>` and `<script>` hold literal text, so the client needs a text node, not a `<span>`.
+    let literal = !c.is_ssr() && parent != NO_NODE
+        && is_literal_text_tag(Tree.span_str(c.tree, c.tree.nodes[parent.to_u64()].text))
+    if literal { ViewCore.push_text(mut c, s); return }
+    let sp = Tree.intern(mut c.tree, s)
+    let _ = Tree.push_node(mut c.tree, parent, Node.new(.RawHtml, sp, 0u64, 0u32, 0u32))
+}
+
+pub fn ViewCore.push_raw_bytes(mut c: ViewCore, html: [u8]) {
+    if use_ssr_sink(c) { SsrSink.push_raw_bytes(mut c.ssr, html); return }
+    if c.is_route() { return }
+    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    let sp = Tree.intern_bytes(mut c.tree, html)
+    let _ = Tree.push_node(mut c.tree, parent, Node.new(.RawHtml, sp, 0u64, 0u32, 0u32))
+}
+
+/// Sets a compile-time-known safe non-URL attribute (skips name/URL validation).
+@inline(never)
+pub fn ViewCore.set_attr_known(mut c: ViewCore, name: str, val: str) {
+    if c.is_route() { return }
+    if use_ssr_sink(c) { SsrSink.set_attr(mut c.ssr, name, val); return }
+    if c.open_stack.is_empty() { return }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    Tree.set_attr(mut c.tree, idx, name, val)
+}
+
+/// Sets a compile-time-known safe non-URL attribute only when the open element does not already have it.
+pub fn ViewCore.set_attr_default(mut c: ViewCore, name: str, val: str) {
+    if c.is_route() { return }
+    if use_ssr_sink(c) {
+        if !SsrSink.has_attr(c.ssr, name) { SsrSink.set_attr(mut c.ssr, name, val) }
+        return
+    }
+    if c.open_stack.is_empty() { return }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    if !Tree.has_attr(c.tree, idx, name) { Tree.set_attr(mut c.tree, idx, name, val) }
+}
+
+/// Sets a compile-time-known URL attribute (such as `href` or `action`), validating only the URL
+/// so callers do not pull in `is_safe_attr_name`, `is_url_attr`, or `sanitize_sandbox`.
+@inline(never)
+pub fn ViewCore.set_url_attr_known(mut c: ViewCore, name: str, val: str) {
+    if c.is_route() { return }
+    if !use_ssr_sink(c) && c.open_stack.is_empty() { return }
+    if !is_safe_url(val) {
+        c.faults.push(Fault { what: "unsafe url in ${name}", path: "", part: "" })
+        return
+    }
+    ViewCore.set_attr_known(mut c, name, val)
+}
+
+@inline(never)
+pub fn ViewCore.set_attr(mut c: ViewCore, name: str, val: str) {
+    if c.is_route() { return }
+    if !use_ssr_sink(c) && c.open_stack.is_empty() { return }
+    if !is_safe_attr_name(name) {
+        c.faults.push(Fault { what: "unsafe attr: ${name}", path: "", part: "" })
+        return
+    }
+    if is_url_attr(name) {
+        ViewCore.set_url_attr_known(mut c, name, val)
+        return
+    }
+    if eq_ci(name, "sandbox") {
+        ViewCore.set_attr_known(mut c, "sandbox", sanitize_sandbox(val))
+        return
+    }
+    ViewCore.set_attr_known(mut c, name, val)
+}
+
+pub fn ViewCore.add_class(mut c: ViewCore, cls: str) {
+    if use_ssr_sink(c) { SsrSink.add_class(mut c.ssr, cls); return }
+    if c.is_route() || c.open_stack.is_empty() || cls.is_empty() { return }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    Tree.add_class(mut c.tree, idx, cls)
+}
+
+pub fn ViewCore.set_str_prop(mut c: ViewCore, name: str, val: str) {
+    if use_ssr_sink(c) { SsrSink.set_str_prop(mut c.ssr, name, val); return }
+    if c.is_route() || c.open_stack.is_empty() { return }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    Tree.set_str_prop(mut c.tree, idx, name, val)
+}
+
+pub fn ViewCore.set_bool_prop(mut c: ViewCore, name: str, val: bool) {
+    if use_ssr_sink(c) { SsrSink.set_bool_prop(mut c.ssr, name, val); return }
+    if c.is_route() || c.open_stack.is_empty() { return }
+    let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+    Tree.set_bool_prop(mut c.tree, idx, name, val)
+}
+
+pub fn ViewCore.register_handler(mut c: ViewCore, ev_code: u8, flags: u8) -> bool {
+    if c.is_ssr() { return false }
+    let hid = c.next_handler_id(ev_code)
+    if c.is_route() {
+        match c.target {
+            .Dom { handler_id, ev_code: target_ev } => handler_id == hid && target_ev == ev_code,
+            _ => false,
+        }
+    } else {
+        if !c.open_stack.is_empty() {
+            let idx = c.open_stack[c.open_stack.len() - 1u64].to_u64()
+            Tree.push_handler(mut c.tree, idx, HandlerSpec { ev_code, flags, id: hid })
+        }
+        false
+    }
+}
+
+pub fn ViewCore.add_binding(mut c: ViewCore, move prop: Prop, num: Num) {
+    if c.is_route() || c.is_ssr() || c.open_stack.is_empty() { return }
+    let idx_u32 = c.open_stack[c.open_stack.len() - 1u64]
+    Tree.add_binding(mut c.tree, idx_u32, move prop, num)
+}

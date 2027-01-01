@@ -1,0 +1,231 @@
+/// HTTP adapter for `pkg/sync` push, pull, and SSE poke endpoints.
+///
+/// Reuses `decode_json_req`, `check_rpc_query`, and `json_response` from `rpc.stelc` so
+/// sync endpoints enforce CSRF, `Content-Type: application/json`, body-size limits,
+/// `Cache-Control: no-store`, and `X-Content-Type-Options: nosniff` by default.
+namespace web.http
+
+/// Request guard options for `decode_sync_push` and `decode_sync_pull`.
+/// Pass `check_csrf: false` for requests authenticated via `Authorization: Bearer`
+/// (or pass `check_csrf: principal.via_cookie`).
+@derive(Eq, Show)
+pub struct SyncHttpOptions {
+    pub max_body_bytes: u64 = 1_048_576u64
+    pub allowed_origin: str = ""
+    pub trust_forwarded_host: bool = false
+    pub check_csrf: bool = true
+    pub require_json: bool = true
+}
+
+@derive(std.Json)
+priv struct SyncSchemaMismatchBody {
+    pub error: str
+    pub expected: u32
+    pub got: u32
+}
+
+@derive(std.Json)
+priv struct SyncGapBody {
+    pub error: str
+    pub expected: u64
+    pub got: u64
+}
+
+priv fn to_rpc_options(o: SyncHttpOptions) -> RpcOptions {
+    RpcOptions {
+        max_body_bytes: o.max_body_bytes,
+        allowed_origin: o.allowed_origin.clone(),
+        trust_forwarded_host: o.trust_forwarded_host,
+        check_csrf: o.check_csrf,
+        require_content_type: o.require_json,
+    }
+}
+
+/// Encodes `val` as a JSON `http.Response` with `Cache-Control: no-store` and
+/// `X-Content-Type-Options: nosniff`.
+pub fn sync_json_response<T: std.Json>(status: u16, val: T) -> http.Response {
+    json_response(status, std.json.encode(val))
+}
+
+/// Builds a `426 Upgrade Required` JSON response carrying `expected` and `got` schema versions,
+/// with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+pub fn sync_schema_mismatch_response(expected: u32, got: u32) -> http.Response {
+    sync_json_response(426u16, SyncSchemaMismatchBody {
+        error: "schema_mismatch",
+        expected,
+        got,
+    })
+}
+
+/// Maps a `sync.ServerError` to its HTTP response (`426` on `SchemaMismatch`, `409` on `Gap`).
+pub fn sync_error_response(err: sync.ServerError) -> http.Response {
+    match err {
+        .SchemaMismatch { expected, got } => sync_schema_mismatch_response(expected, got),
+        .Gap { expected, got } => sync_json_response(409u16, SyncGapBody {
+            error: "gap",
+            expected,
+            got,
+        }),
+    }
+}
+
+/// Validates CSRF (`403`), `Content-Type: application/json` (`415`), `max_body_bytes` (`413`),
+/// UTF-8/JSON decoding (`400`), and `schema == expected_schema` (`426`) for a `POST` sync push.
+pub fn decode_sync_push<Op: std.Json>(
+    req: http.Request,
+    expected_schema: u32,
+    o: SyncHttpOptions = SyncHttpOptions {},
+) -> Result<sync.PushRequest<Op>, http.Response> {
+    let preq = match decode_json_req<sync.PushRequest<Op>>(req, to_rpc_options(o)) {
+        .Ok(v) => move v,
+        .Err(resp) => return .Err(move resp),
+    }
+    if preq.schema != expected_schema {
+        return .Err(sync_schema_mismatch_response(expected_schema, preq.schema))
+    }
+    .Ok(move preq)
+}
+
+/// Decodes a `sync.PullRequest` from `GET` query parameters
+/// (`since`, `client`, `schema`, `snapshot`, `gen`) or from a `POST` JSON body. On `GET`, `schema`
+/// is required (`400` when missing or empty), `snapshot` accepts only absent/empty/`0`/`false`
+/// or `1`/`true` (`400` otherwise), and optional `gen` must be a valid `u64` (`400` otherwise).
+/// Rejects `schema != expected_schema` with `426 Upgrade Required`.
+pub fn decode_sync_pull(
+    req: http.Request,
+    expected_schema: u32,
+    o: SyncHttpOptions = SyncHttpOptions {},
+) -> Result<sync.PullRequest, http.Response> {
+    let rpc_o = to_rpc_options(o)
+    if req.method() is .Post {
+        let preq = match decode_json_req<sync.PullRequest>(req, rpc_o) {
+            .Ok(v) => move v,
+            .Err(resp) => return .Err(move resp),
+        }
+        if preq.schema != expected_schema {
+            return .Err(sync_schema_mismatch_response(expected_schema, preq.schema))
+        }
+        return .Ok(move preq)
+    }
+    if check_rpc_query(req, rpc_o) is .Some(resp) {
+        return .Err(move resp)
+    }
+    let q = std.text.from_utf8(req.query().to_vec()) catch {
+        std.Malformed { .. } => return .Err(rpc_error_response(400u16, "invalid UTF-8")),
+    }
+    let since: u64 = match web.query(q, "since") {
+        .Some(raw) if !raw.is_empty() => std.num.parse_u64(raw) catch {
+            _ => return .Err(rpc_error_response(400u16, "invalid since")),
+        },
+        _ => 0u64,
+    }
+    let schema: u32 = match web.query(q, "schema") {
+        .Some(raw) if !raw.is_empty() => {
+            let n = std.num.parse_u64(raw) catch {
+                _ => return .Err(rpc_error_response(400u16, "invalid schema")),
+            }
+            if n > std.u32.MAX.to_u64() {
+                return .Err(rpc_error_response(400u16, "invalid schema"))
+            }
+            n.to_u32()
+        },
+        _ => return .Err(rpc_error_response(400u16, "missing schema")),
+    }
+    let force_snapshot: bool = match web.query(q, "snapshot") {
+        .None => false,
+        .Some(raw) => match raw {
+            "" | "0" | "false" => false,
+            "1" | "true" => true,
+            _ => return .Err(rpc_error_response(400u16, "invalid snapshot")),
+        },
+    }
+    let gen: u64 = match web.query(q, "gen") {
+        .Some(raw) if !raw.is_empty() => std.num.parse_u64(raw) catch {
+            _ => return .Err(rpc_error_response(400u16, "invalid gen")),
+        },
+        _ => 0u64,
+    }
+    let chex = web.query(q, "client") ?? ""
+    let client = if chex.is_empty() {
+        sync.ClientId.new(0u64, 0u64)
+    } else {
+        sync.ClientId.from_hex(chex) catch {
+            std.Malformed { .. } => return .Err(rpc_error_response(400u16, "invalid client")),
+        }
+    }
+    if schema != expected_schema {
+        return .Err(sync_schema_mismatch_response(expected_schema, schema))
+    }
+    .Ok(sync.PullRequest { client, schema, since, force_snapshot, gen })
+}
+
+/// Publishes a `sync.Poke { seq }` SSE frame (`event: poke`) to `topic` on `http.SseHub`,
+/// returning the number of subscribers that received it.
+pub fn sync_poke(topic: str, seq: u64, id: str = "") -> u64 needs { http.SseHub } {
+    http.SseHub.publish(topic, .{
+        event: "poke",
+        id: id.clone(),
+        data: std.json.encode(sync.Poke { seq }),
+    })
+}
+
+/// Decodes a `POST` sync push, runs `apply`, maps `.Err(sync.ServerError)` via
+/// `sync_error_response`, publishes a `sync_poke` to `topic` when `topic` is non-empty and
+/// `apply` returned a poke, and returns `200` JSON with `done.response`.
+///
+/// `apply` returns `Result<sync.PushOutcome, sync.ServerError>` because Stelc 0.0.29 closure
+/// types only forward an opaque `fails E` row and cannot selectively catch `sync.ServerError`
+/// out of it; any other failure in `E` propagates unchanged.
+/// Rejects non-`POST` requests with `405 Method Not Allowed` and `Allow: POST`.
+pub fn room_push<Op: std.Json + std.Storable>(
+    req: http.Request,
+    schema: u32,
+    topic: str,
+    o: SyncHttpOptions = SyncHttpOptions {},
+    apply: (move sync.PushRequest<Op>) -> Result<sync.PushOutcome, sync.ServerError> fails E,
+) -> http.Response needs { http.SseHub } fails { E } {
+    if !(req.method() is .Post) {
+        return rpc_error_response(405u16, "method not allowed").with_header("Allow", "POST")
+    }
+    let preq = match decode_sync_push<Op>(req, schema, o) {
+        .Ok(v) => move v,
+        .Err(refused) => return move refused,
+    }
+    let done = match apply(move preq)? {
+        .Ok(out) => move out,
+        .Err(err) => return sync_error_response(err),
+    }
+    if !topic.is_empty() {
+        if done.poke is .Some(poke) {
+            let _ = sync_poke(topic, poke.seq)
+        }
+    }
+    sync_json_response(200u16, done.response)
+}
+
+/// Decodes a `GET` or `POST` sync pull, runs `load`, maps `.Err(sync.ServerError)` via
+/// `sync_error_response`, and returns `200` JSON with the `sync.PullResponse`.
+///
+/// `load` returns `Result<sync.PullResponse<S, Event>, sync.ServerError>` so `sync.ServerError`
+/// is mapped to `409`/`426` while any other failure in `E` propagates unchanged.
+/// Rejects methods other than `GET` and `POST` with `405 Method Not Allowed` and
+/// `Allow: GET, POST`.
+pub fn room_pull<S: std.Json, Event: std.Json>(
+    req: http.Request,
+    schema: u32,
+    o: SyncHttpOptions = SyncHttpOptions {},
+    load: (move sync.PullRequest) -> Result<sync.PullResponse<S, Event>, sync.ServerError> fails E,
+) -> http.Response fails { E } {
+    if !(req.method() is .Get || req.method() is .Post) {
+        return rpc_error_response(405u16, "method not allowed").with_header("Allow", "GET, POST")
+    }
+    let preq = match decode_sync_pull(req, schema, o) {
+        .Ok(v) => move v,
+        .Err(refused) => return move refused,
+    }
+    let resp = match load(move preq)? {
+        .Ok(r) => move r,
+        .Err(err) => return sync_error_response(err),
+    }
+    sync_json_response(200u16, resp)
+}

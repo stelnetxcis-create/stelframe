@@ -1,0 +1,481 @@
+/// Unit tests for `web.worker` v2 (`BWW2` codec round-trips and `dispatch` lifecycle).
+namespace web.worker
+
+priv fn sample_put_options() -> R2PutOptions {
+    R2PutOptions {
+        content_type: "application/octet-stream",
+        cache_control: "public, max-age=60",
+        content_disposition: "attachment; filename=\"a.bin\"",
+        custom: [("owner", "svc"), ("rev", "3")],
+        etag_matches: "\"e1\"",
+        etag_does_not_match: "*",
+    }
+}
+
+priv fn sample_meta() -> R2Meta {
+    R2Meta {
+        key: "dir/file.bin",
+        size: 123_456u64,
+        etag: "abc123",
+        http_etag: "\"abc123\"",
+        uploaded_ms: 1_700_000_000_123i64,
+        content_type: "application/octet-stream",
+        custom: [("k", "v")],
+    }
+}
+
+priv fn sample_fetch_event(path: str) -> FetchEvent {
+    FetchEvent {
+        method: "POST",
+        url: "https://example.test${path}?a=1",
+        host: "example.test",
+        path: path.clone(),
+        query: "a=1",
+        headers: [Header.new("Content-Type", "application/json"), Header.new("x-req", "42")],
+        has_body: true,
+        content_length: .Some(12u64),
+        now_ms: 1_700_000_000_000i64,
+        seed: (0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64),
+        cf_json: "{\"country\":\"US\"}",
+        env: [("MODE", "test"), ("EMPTY", "")],
+    }
+}
+
+priv fn assert_step_rt(s: Step) {
+    let raw = encode_step(s)
+    assert raw.len() >= 8u64
+    assert raw[0u64] == 'B' && raw[1u64] == 'W' && raw[2u64] == 'W' && raw[3u64] == '2'
+    let got: Result<Step, web.WireError> = try { decode_step(raw)? }
+    assert got is .Ok(_)
+    if got is .Ok(v) { assert v == s }
+}
+
+priv fn assert_outcome_rt(o: Outcome) {
+    let raw = encode_outcome(o)
+    let got: Result<Outcome, web.WireError> = try { decode_outcome(raw)? }
+    assert got is .Ok(_)
+    if got is .Ok(v) { assert v == o }
+}
+
+test "worker v2 FetchEvent and ScheduledEvent round-trip and header guards" {
+    let fe = sample_fetch_event("/items")
+    assert fe.header("content-type") == .Some("application/json")
+    assert fe.header("missing") == .None
+    assert fe.env_var("MODE") == .Some("test")
+    assert fe.env_var("NOPE") == .None
+    let fe_raw = encode_fetch_event(fe)
+    let fe_dec: Result<FetchEvent, web.WireError> = try { decode_fetch_event(fe_raw)? }
+    assert fe_dec == .Ok(fe)
+
+    // None content_length
+    let fe2 = FetchEvent {
+        method: "GET", url: "https://example.test/", host: "example.test",
+        path: "/", query: "", headers: [], has_body: false, content_length: .None,
+        now_ms: -5i64, seed: (0u64, 1u64), cf_json: "", env: [],
+    }
+    let fe2_dec: Result<FetchEvent, web.WireError> = try { decode_fetch_event(encode_fetch_event(fe2))? }
+    assert fe2_dec == .Ok(fe2)
+
+    // Wrong message kind, bad magic, bad version, and truncated frame fail cleanly.
+    let wrong_kind: Result<ScheduledEvent, web.WireError> = try { decode_scheduled_event(fe_raw)? }
+    assert wrong_kind == .Err(.BadData)
+    let bad_magic = fe_raw.clone()
+    bad_magic[0u64] = 'X'
+    let bm: Result<FetchEvent, web.WireError> = try { decode_fetch_event(bad_magic)? }
+    assert bm == .Err(.BadData)
+    let bad_ver = fe_raw.clone()
+    bad_ver[4u64] = 99u8
+    let bv: Result<FetchEvent, web.WireError> = try { decode_fetch_event(bad_ver)? }
+    assert bv == .Err(.BadData)
+    let short: Result<FetchEvent, web.WireError> = try { decode_fetch_event([0x42u8, 0x57u8])? }
+    assert short == .Err(.UnexpectedEof)
+
+    let se = ScheduledEvent {
+        cron: "*/5 * * * *",
+        scheduled_time_ms: 1_700_000_000_000i64,
+        now_ms: 1_700_000_000_050i64,
+        seed: (7u64, 9u64),
+        env: [("REGION", "global")],
+    }
+    assert se.env_var("REGION") == .Some("global")
+    assert se.env_var("MISSING") == .None
+    let se_dec: Result<ScheduledEvent, web.WireError> = try { decode_scheduled_event(encode_scheduled_event(se))? }
+    assert se_dec == .Ok(se)
+}
+
+test "worker v2 Step effects and every Reply variant round-trip" {
+    let s0 = Step.reply(Reply.text(200u16, "hello").with_header("x-a", "1"))
+        .log(.Info, "info msg")
+        .log(.Warn, "warn msg")
+        .log(.Error, "err msg")
+        .with_effect(.PipelineSend { binding: "EVENTS", records_json: ["{\"n\":1}", "{\"n\":2}"] })
+    assert_step_rt(s0)
+
+    assert_step_rt(Step.reply(Reply.json(201u16, "{\"ok\":true}")))
+    assert_step_rt(Step.reply(Reply.bytes(200u16, "image/png", [0u8, 255u8, 128u8, 1u8])))
+    assert_step_rt(Step.reply(Reply.empty(204u16)))
+    assert_step_rt(Step.reply(Reply.redirect(302u16, "https://example.test/next")))
+    assert_step_rt(Step.reply(Reply.Asset {
+        path_override: "/index.html",
+        headers: [Header.new("x-frame-options", "DENY")],
+        cache_immutable_if_v: true,
+        noindex: true,
+    }.with_header("x-extra", "yes")))
+    assert_step_rt(Step.reply(Reply.Proxy {
+        url: "https://origin.test/api",
+        method: "POST",
+        headers: [Header.new("x-up", "1")],
+        resp_headers: [Header.new("x-down", "2")],
+    }.with_header("x-down-2", "3")))
+    assert_step_rt(Step.reply(Reply.R2Stream(R2StreamOptions {
+        binding: "BUCKET",
+        key: "releases/app.tar.gz",
+        headers: [Header.new("cache-control", "public, max-age=3600")],
+        forward_range: true,
+        forward_conditional: false,
+        cache_key: "https://cache.test/app.tar.gz",
+        max_cache_bytes: 10_485_760u64,
+        not_found_status: 410u16,
+    }).with_header("x-r2", "1")))
+    assert_step_rt(Step.reply(Reply.done()))
+    assert_step_rt(Step.reply(Reply.Done { no_retry: true }.with_header("ignored", "1")))
+}
+
+test "worker v2 every Call variant round-trips" {
+    let calls: Vec<Call> = [
+        .ReadBody { max_bytes: 4096u32 },
+        .ReadFormData { max_bytes: 50_000_000u64 },
+        .EnvGet { names: ["A", "B"] },
+        .Fetch(FetchOptions {
+            method: "PUT",
+            url: "https://up.test/bin",
+            headers: [Header.new("content-type", "application/octet-stream")],
+            body: [0u8, 1u8, 254u8, 255u8],
+            timeout_ms: 2500u32,
+            max_bytes: 65536u32,
+            cache_ttl_s: 120u32,
+        }),
+        .Sleep { ms: 25u32 },
+        .Now,
+        .RandomUuid,
+        .D1Exec {
+            binding: "DB",
+            stmt: D1Stmt {
+                sql: "INSERT INTO t VALUES (?, ?, ?, ?, ?)",
+                params: [.Null, .Int(-9_007_199_254_740_999i64), .Float(3.5), .Text("hi"), .Blob([9u8, 0u8, 8u8])],
+                mode: .Run,
+            },
+        },
+        .D1Batch {
+            binding: "DB",
+            stmts: [
+                D1Stmt { sql: "SELECT 1", params: [], mode: .First },
+                D1Stmt { sql: "SELECT * FROM t WHERE id = ?", params: [.Int(7i64)], mode: .All },
+            ],
+        },
+        .R2Get { binding: "B", key: "k", max_bytes: 1024u32 },
+        .R2Head { binding: "B", key: "k" },
+        .R2Put { binding: "B", key: "k", body: [1u8, 2u8, 3u8], options: sample_put_options() },
+        .R2PutRequest { binding: "B", key: "k", max_bytes: 999_999u64, options: sample_put_options() },
+        .R2PutBlob { binding: "B", key: "k", handle: 7u32, options: sample_put_options() },
+        .R2Copy { binding: "B", src_key: "a", dst_key: "b", options: sample_put_options() },
+        .R2Sha256 { binding: "B", key: "k" },
+        .R2Delete { binding: "B", keys: ["a", "b", "c"] },
+        .R2List { binding: "B", options: R2ListOptions { prefix: "p/", cursor: "c1", limit: 50u32, delimiter: "/" } },
+        .R2MultipartCreate { binding: "B", key: "big", options: sample_put_options() },
+        .R2MultipartUploadPart { binding: "B", key: "big", upload_id: "u1", part_number: 2u32, max_bytes: 5_242_880u64 },
+        .R2MultipartComplete { binding: "B", key: "big", upload_id: "u1", parts: [(1u32, "e1"), (2u32, "e2")] },
+        .R2MultipartAbort { binding: "B", key: "big", upload_id: "u1" },
+        .PipelineSend { binding: "PIPE", records_json: ["{\"ok\":true}"] },
+        .JwtVerifyRs256(JwtVerifyOptions {
+            token: "a.b.c",
+            jwks_url: "https://auth.test/.well-known/jwks.json",
+            issuer: "https://auth.test",
+            audience: "api",
+            skew_s: 30u32,
+            max_lifetime_s: 3600u32,
+            jwks_ttl_ms: 600_000u32,
+            jwks_cooldown_ms: 10_000u32,
+        }),
+        .HmacSha256Sign { key: [1u8, 2u8], data: [3u8, 4u8] },
+        .HmacSha256Verify { key: [1u8, 2u8], data: [3u8, 4u8], sig: [5u8, 6u8] },
+        .Sha256 { data: [10u8, 20u8, 30u8] },
+        .Custom { name: "ping", payload: [0u8, 42u8] },
+    ]
+    for c in move calls {
+        assert_step_rt(Step.call(move c))
+    }
+}
+
+test "worker v2 every Outcome variant round-trips" {
+    let outcomes: Vec<Outcome> = [
+        .Body(.Ok([0u8, 127u8, 255u8])),
+        .Body(.Err(.TooLarge)),
+        .Body(.Err(.AlreadyUsed)),
+        .Body(.Err(.Failed("stream reset"))),
+        .FormData(.Ok(FormDataResult {
+            fields: [("title", "demo")],
+            files: [FormFile { field: "file", name: "a.bin", content_type: "application/octet-stream", size: 99u64, handle: 1u32 }],
+        })),
+        .FormData(.Err(.TooLarge)),
+        .Env([("A", .Some("1")), ("B", .None)]),
+        .Fetch(FetchReply { status: 200u16, headers: [Header.new("x-k", "v")], body: [1u8, 2u8], error: "" }),
+        .Fetch(FetchReply { status: 0u16, headers: [], body: [], error: "timeout" }),
+        .Now(1_700_000_000_000i64),
+        .Text("550e8400-e29b-41d4-a716-446655440000"),
+        .D1(D1Result { ok: true, changes: 2u64, last_row_id: 99i64, rows_json: "[{\"id\":1}]", error: "" }),
+        .D1Batch([
+            D1Result { ok: true, changes: 1u64, last_row_id: 10i64, rows_json: "", error: "" },
+            D1Result { ok: false, changes: 0u64, last_row_id: 0i64, rows_json: "", error: "constraint" },
+        ]),
+        .R2Object(.Ok(.None)),
+        .R2Object(.Ok(.Some((sample_meta(), [7u8, 8u8, 9u8])))),
+        .R2Object(.Err("boom")),
+        .R2Meta(.Ok(.None)),
+        .R2Meta(.Ok(.Some(sample_meta()))),
+        .R2Meta(.Err("denied")),
+        .R2Hash(.Ok(.None)),
+        .R2Hash(.Ok(.Some("deadbeef"))),
+        .R2Hash(.Err("io")),
+        .R2List(.Ok(R2ListResult {
+            objects: [sample_meta()],
+            truncated: true,
+            cursor: "next",
+            delimited_prefixes: ["dir/"],
+        })),
+        .R2List(.Err("list failed")),
+        .Unit(.Ok(())),
+        .Unit(.Err("del failed")),
+        .TextResult(.Ok("upload-1")),
+        .TextResult(.Err("bad")),
+        .BoolResult(.Ok(true)),
+        .BoolResult(.Ok(false)),
+        .BoolResult(.Err("err")),
+        .BytesResult(.Ok([0xdeu8, 0xadu8])),
+        .BytesResult(.Err("crypto err")),
+    ]
+    for o in move outcomes {
+        assert_outcome_rt(o)
+    }
+}
+
+priv struct DemoState {
+    pub phase: u32
+    pub label: str
+}
+
+priv fn demo_fetch(move ev: FetchEvent) -> (DemoState, Step) {
+    if ev.path == "/fast" {
+        return (DemoState { phase: 0u32, label: "fast" }, Step.reply(Reply.text(200u16, "instant")))
+    }
+    if ev.path == "/big" {
+        let big = Vec.with_capacity<u8>(200u64)
+        for i in 0..200u64 { big.push((i & 255u64).to_u8()) }
+        return (DemoState { phase: 0u32, label: "big" }, Step.reply(Reply.bytes(200u16, "application/octet-stream", move big)))
+    }
+    (DemoState { phase: 1u32, label: ev.path }, Step.call(.ReadBody { max_bytes: 64u32 }))
+}
+
+priv fn demo_resume(mut st: DemoState, move outcome: Outcome) -> Step {
+    if st.phase == 1u32 {
+        st.phase = 2u32
+        if outcome is .Body(.Ok(b)) {
+            let txt = std.text.from_utf8_lossy(b)
+            st.label = "${st.label}:${txt}"
+        }
+        return Step.call(.Now)
+    }
+    if st.phase == 2u32 {
+        return Step.reply(Reply.text(200u16, st.label))
+    }
+    if st.phase == 10u32 {
+        return Step.reply(.Done { no_retry: true })
+    }
+    Step.reply(Reply.empty(500u16))
+}
+
+priv fn demo_scheduled(move ev: ScheduledEvent) -> (DemoState, Step) {
+    (DemoState { phase: 10u32, label: ev.cron }, Step.call(.Now))
+}
+
+priv fn make_buf(n: u64) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(n)
+    for _i in 0..n { b.push(0u8) }
+    b
+}
+
+test "worker v2 dispatch multi-step fetch, scheduled, WK_READ overflow, WK_CLOSE, and auto-drop" {
+    let handler = Handler.new<DemoState>(demo_fetch, demo_resume).scheduled(demo_scheduled)
+    let empty: Vec<u8> = []
+    let buf = make_buf(1024u64)
+    let h = dispatch(handler, WK_INIT, 0u64, 0u32, empty, mut buf)
+    assert h != 0u64
+
+    // Immediate Reply drops state automatically (subsequent WK_RESUME returns 0).
+    let fast_in = encode_fetch_event(sample_fetch_event("/fast"))
+    let n_fast = dispatch(handler, WK_FETCH, h, 1u32, fast_in, mut buf)
+    assert n_fast > 0u64 && n_fast <= buf.len()
+    let fast_step: Result<Step, web.WireError> = try { decode_step(buf[0u64..n_fast])? }
+    assert fast_step == .Ok(Step.reply(Reply.text(200u16, "instant")))
+    let now_in = encode_outcome(.Now(123i64))
+    assert dispatch(handler, WK_RESUME, h, 1u32, now_in, mut buf) == 0u64
+
+    // Multi-step fetch with two concurrent request IDs.
+    let n1 = dispatch(handler, WK_FETCH, h, 10u32, encode_fetch_event(sample_fetch_event("/a")), mut buf)
+    assert n1 > 0u64
+    let s1: Result<Step, web.WireError> = try { decode_step(buf[0u64..n1])? }
+    assert s1 == .Ok(Step.call(.ReadBody { max_bytes: 64u32 }))
+
+    let n2 = dispatch(handler, WK_FETCH, h, 11u32, encode_fetch_event(sample_fetch_event("/b")), mut buf)
+    assert n2 > 0u64
+
+    // Close req 11 early; resuming it must return 0.
+    assert dispatch(handler, WK_CLOSE, h, 11u32, empty, mut buf) == 0u64
+    assert dispatch(handler, WK_RESUME, h, 11u32, now_in, mut buf) == 0u64
+
+    // Resume req 10 twice to completion; state auto-drops on Reply.
+    let body_in = encode_outcome(.Body(.Ok(['o', 'k'])))
+    let nr1 = dispatch(handler, WK_RESUME, h, 10u32, body_in, mut buf)
+    let sr1: Result<Step, web.WireError> = try { decode_step(buf[0u64..nr1])? }
+    assert sr1 == .Ok(Step.call(.Now))
+
+    let nr2 = dispatch(handler, WK_RESUME, h, 10u32, now_in, mut buf)
+    let sr2: Result<Step, web.WireError> = try { decode_step(buf[0u64..nr2])? }
+    assert sr2 == .Ok(Step.reply(Reply.text(200u16, "/a:ok")))
+    assert dispatch(handler, WK_RESUME, h, 10u32, now_in, mut buf) == 0u64
+
+    // WK_READ overflow: small buffer leaves last_out intact until a large enough buffer reads it.
+    let tiny = make_buf(16u64)
+    let need = dispatch(handler, WK_FETCH, h, 20u32, encode_fetch_event(sample_fetch_event("/big")), mut tiny)
+    assert need > 200u64
+    // Still too small -> keeps last_out.
+    assert dispatch(handler, WK_READ, h, 20u32, empty, mut tiny) == need
+    let big_buf = make_buf(need)
+    assert dispatch(handler, WK_READ, h, 20u32, empty, mut big_buf) == need
+    let big_step: Result<Step, web.WireError> = try { decode_step(big_buf[0u64..need])? }
+    assert big_step is .Ok(_)
+    // Cleared after successful WK_READ.
+    assert dispatch(handler, WK_READ, h, 20u32, empty, mut big_buf) == 0u64
+
+    // WK_CLOSE clears pending last_out.
+    let need2 = dispatch(handler, WK_FETCH, h, 21u32, encode_fetch_event(sample_fetch_event("/big")), mut tiny)
+    assert need2 > 200u64
+    assert dispatch(handler, WK_CLOSE, h, 21u32, empty, mut tiny) == 0u64
+    assert dispatch(handler, WK_READ, h, 21u32, empty, mut big_buf) == 0u64
+
+    // Scheduled multi-step.
+    let se_in = encode_scheduled_event(ScheduledEvent {
+        cron: "0 * * * *", scheduled_time_ms: 1000i64, now_ms: 1005i64, seed: (1u64, 2u64), env: [],
+    })
+    let ns1 = dispatch(handler, WK_SCHEDULED, h, 30u32, se_in, mut buf)
+    let ss1: Result<Step, web.WireError> = try { decode_step(buf[0u64..ns1])? }
+    assert ss1 == .Ok(Step.call(.Now))
+    let ns2 = dispatch(handler, WK_RESUME, h, 30u32, now_in, mut buf)
+    let ss2: Result<Step, web.WireError> = try { decode_step(buf[0u64..ns2])? }
+    assert ss2 == .Ok(Step.reply(.Done { no_retry: true }))
+    assert dispatch(handler, WK_RESUME, h, 30u32, now_in, mut buf) == 0u64
+
+    // Handler without on_scheduled returns 0 on WK_SCHEDULED.
+    let fetch_only = Handler.new<DemoState>(demo_fetch, demo_resume)
+    assert dispatch(fetch_only, WK_SCHEDULED, h, 31u32, se_in, mut buf) == 0u64
+
+    let _ = std.hot.try_box_drop<WorkerTable<DemoState>>(h)
+}
+
+test "Show redacts worker secrets, env bindings, JWTs, HMAC keys/sigs, and header values" {
+    let hdr_secret = "SENTINEL_HDR_TOKEN_9f3a"
+    let env_secret = "SENTINEL_ENV_SECRET_7c2b"
+    let jwt_secret = "SENTINEL_JWT_TOKEN_4e1d"
+
+    let hdr = Header.new("Authorization", hdr_secret)
+    let hdr_s = "${hdr}"
+    assert hdr_s.contains("Authorization")
+    assert hdr_s.contains("<redacted>")
+    assert !hdr_s.contains(hdr_secret)
+
+    let fe = FetchEvent {
+        method: "GET",
+        url: "https://example.com/x",
+        host: "example.com",
+        path: "/x",
+        query: "",
+        headers: [Header.new("Cookie", hdr_secret)],
+        has_body: false,
+        content_length: .None,
+        now_ms: 1i64,
+        seed: (1u64, 2u64),
+        cf_json: "{}",
+        env: [("API_KEY", env_secret.clone())],
+    }
+    let fe_s = "${fe}"
+    assert fe_s.contains("API_KEY") && fe_s.contains("Cookie") && fe_s.contains("<redacted>")
+    assert !fe_s.contains(env_secret) && !fe_s.contains(hdr_secret)
+
+    let se = ScheduledEvent {
+        cron: "0 * * * *",
+        scheduled_time_ms: 10i64,
+        now_ms: 11i64,
+        seed: (3u64, 4u64),
+        env: [("CRON_SECRET", env_secret.clone())],
+    }
+    let se_s = "${se}"
+    assert se_s.contains("CRON_SECRET") && se_s.contains("<redacted>")
+    assert !se_s.contains(env_secret)
+
+    let jwt = JwtVerifyOptions {
+        token: jwt_secret.clone(),
+        jwks_url: "https://example.com/jwks",
+        issuer: "iss",
+        audience: "aud",
+    }
+    let jwt_s = "${jwt}"
+    assert jwt_s.contains("https://example.com/jwks") && jwt_s.contains("<redacted>")
+    assert !jwt_s.contains(jwt_secret)
+
+    let jwt_call = Call.JwtVerifyRs256(jwt)
+    let jwt_call_s = std.text.show(jwt_call)
+    assert jwt_call_s.contains("<redacted>") && !jwt_call_s.contains(jwt_secret)
+
+    let sign = Call.HmacSha256Sign { key: [211u8, 222u8, 233u8], data: [1u8, 2u8] }
+    let sign_s = "${sign}"
+    assert sign_s.contains("<redacted>")
+    assert !sign_s.contains("211") && !sign_s.contains("222") && !sign_s.contains("233")
+
+    let verify = Call.HmacSha256Verify { key: [211u8, 222u8], data: [1u8], sig: [233u8, 244u8] }
+    let verify_s = "${verify}"
+    assert verify_s.contains("<redacted>")
+    assert !verify_s.contains("211") && !verify_s.contains("222")
+    assert !verify_s.contains("233") && !verify_s.contains("244")
+
+    let fetch_call = Call.Fetch(FetchOptions {
+        url: "https://example.com/api",
+        headers: [Header.new("X-Api-Key", hdr_secret)],
+    })
+    let fetch_call_s = "${fetch_call}"
+    assert fetch_call_s.contains("X-Api-Key") && !fetch_call_s.contains(hdr_secret)
+
+    let env_out = Outcome.Env([("DB_PASS", .Some(env_secret.clone())), ("ABSENT", .None)])
+    let env_out_s = "${env_out}"
+    assert env_out_s.contains("DB_PASS") && env_out_s.contains("ABSENT")
+    assert env_out_s.contains("<redacted>") && !env_out_s.contains(env_secret)
+
+    let fetch_out = Outcome.Fetch(FetchReply {
+        status: 200u16,
+        headers: [Header.new("Set-Cookie", hdr_secret)],
+        body: [],
+        error: "",
+    })
+    let fetch_out_s = "${fetch_out}"
+    assert fetch_out_s.contains("Set-Cookie") && !fetch_out_s.contains(hdr_secret)
+
+    let reply = Reply.empty(200u16).with_header("Set-Cookie", hdr_secret)
+    let reply_s = "${reply}"
+    assert reply_s.contains("Set-Cookie") && !reply_s.contains(hdr_secret)
+
+    let bytes_ok = Outcome.BytesResult(.Ok([211u8, 222u8, 233u8, 244u8]))
+    let bytes_ok_s = "${bytes_ok}"
+    assert bytes_ok_s.contains("<redacted>")
+    assert !bytes_ok_s.contains("211") && !bytes_ok_s.contains("244")
+    let bytes_err = Outcome.BytesResult(.Err("hmac failed"))
+    assert "${bytes_err}".contains("hmac failed")
+}

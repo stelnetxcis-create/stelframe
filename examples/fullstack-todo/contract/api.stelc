@@ -1,0 +1,10 @@
+/// Shared endpoint constants for `pkg/sync` (`/sync/todos`) and `web.Query` (`/api/meta`).
+namespace todo
+
+pub const SYNC_PATH: str = "/sync/todos"
+pub const SYNC_LIVE_PATH: str = "/sync/todos/live"
+pub const API_META_PATH: str = "/api/meta"
+
+pub fn req_meta() -> web.Request {
+    web.Request.get(API_META_PATH)
+}

@@ -1,0 +1,14 @@
+/// Portable `sql.Db` persistence for `web.auth` sessions and API tokens.
+Package {
+    name: "web.auth.sql"
+    src: "."
+    caps: [.Clock]
+    test_caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "web.auth" }
+        Dep { name: "sql", source: .Stelc, caps: [.Clock] }
+    ]
+    test_deps: [
+        Dep { name: "sql.sqlite", source: .Stelc, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

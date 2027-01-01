@@ -1,0 +1,552 @@
+/// Tests for `std.Storable` invariants, tokens/stylesheet, `InlineEdit`, and `Sortable`.
+namespace web.ui
+
+priv fn assert_storable<T: std.Storable>() {}
+priv fn assert_wire<T: web.Wire>() {}
+
+priv fn key_ev(k: str) -> web.KeyEvent {
+    web.KeyEvent { key: k.clone() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hit_test_vertical_zero_alloc(rects: [Sortable.Rect], group: u64, y: f32, from: Option<u64>) -> u64 {
+    Sortable.hit_test_vertical(rects, group, y, from)
+}
+
+priv fn has_balanced_braces(s: str) -> bool {
+    let depth: i64 = 0i64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '{' {
+            depth += 1i64
+        } else if b == '}' {
+            depth -= 1i64
+            if depth < 0i64 { return false }
+        }
+    }
+    depth == 0i64
+}
+
+@derive(Eq, Show)
+priv struct Row {
+    pub id: u64
+    pub name: str
+}
+
+test "all web.ui state types are Storable and Wire" {
+    assert_storable<Tone>()
+    assert_storable<EdgeBehavior>()
+    assert_storable<InlineEdit.BlurAction>()
+    assert_storable<InlineEdit<u64>>()
+    assert_storable<InlineEdit<str>>()
+    assert_storable<Sortable.Rect>()
+    assert_storable<Sortable.Mode>()
+    assert_storable<Sortable>()
+    assert_storable<Dialog.Role>()
+    assert_storable<Dialog.Modality>()
+    assert_storable<Dialog>()
+    assert_storable<Popover.Side>()
+    assert_storable<Popover.Align>()
+    assert_storable<Popover.Mode>()
+    assert_storable<Popover.PopupKind>()
+    assert_storable<Popover.TriggerMode>()
+    assert_storable<Popover>()
+    assert_storable<Combobox.Item>()
+    assert_storable<Combobox.FilterMode>()
+    assert_storable<Combobox>()
+    assert_storable<SegmentedRole>()
+    assert_storable<SegmentedItem>()
+    assert_storable<Toast>()
+    assert_storable<ToastQueue>()
+
+    assert_wire<Tone>()
+    assert_wire<EdgeBehavior>()
+    assert_wire<InlineEdit.BlurAction>()
+    assert_wire<InlineEdit<u64>>()
+    assert_wire<InlineEdit<str>>()
+    assert_wire<Sortable.Rect>()
+    assert_wire<Sortable.Mode>()
+    assert_wire<Sortable>()
+    assert_wire<Dialog.Role>()
+    assert_wire<Dialog.Modality>()
+    assert_wire<Dialog>()
+    assert_wire<Popover.Side>()
+    assert_wire<Popover.Align>()
+    assert_wire<Popover.Mode>()
+    assert_wire<Popover.PopupKind>()
+    assert_wire<Popover.TriggerMode>()
+    assert_wire<Popover>()
+    assert_wire<Combobox.Item>()
+    assert_wire<Combobox.FilterMode>()
+    assert_wire<Combobox>()
+    assert_wire<SegmentedRole>()
+    assert_wire<SegmentedItem>()
+    assert_wire<Toast>()
+    assert_wire<ToastQueue>()
+
+    // rule-copy-within-cache-line: every @derive(Copy) type stays <= 64 bytes.
+    assert std.mem.size_of<Tone>() <= 64u64
+    assert std.mem.size_of<EdgeBehavior>() <= 64u64
+    assert std.mem.size_of<Direction>() <= 64u64
+    assert std.mem.size_of<CommitSource>() <= 64u64
+    assert std.mem.size_of<InlineEdit.BlurAction>() <= 64u64
+    assert std.mem.size_of<Dialog.Role>() <= 64u64
+    assert std.mem.size_of<Dialog.Modality>() <= 64u64
+    assert std.mem.size_of<ShellSlots>() <= 64u64
+    assert std.mem.size_of<Dialog>() <= 64u64
+    assert std.mem.size_of<Popover.Side>() <= 64u64
+    assert std.mem.size_of<Popover.Align>() <= 64u64
+    assert std.mem.size_of<Popover.Mode>() <= 64u64
+    assert std.mem.size_of<Popover.PopupKind>() <= 64u64
+    assert std.mem.size_of<Popover.TriggerMode>() <= 64u64
+    assert std.mem.size_of<Popover>() <= 64u64
+    assert std.mem.size_of<Popover.Options>() <= 64u64
+    assert std.mem.size_of<Popover.Event>() <= 64u64
+    assert std.mem.size_of<Combobox.FilterMode>() <= 64u64
+    assert std.mem.size_of<SegmentedRole>() <= 64u64
+    assert std.mem.size_of<SegmentedOptions>() <= 64u64
+    assert std.mem.size_of<Toast.Options>() <= 64u64
+    assert std.mem.size_of<ToastQueue.Options>() <= 64u64
+    assert std.mem.size_of<Sortable.Rect>() <= 64u64
+    assert std.mem.size_of<Sortable.Mode>() <= 64u64
+    assert std.mem.size_of<Sortable.Outcome>() <= 64u64
+}
+
+test "tokens and stylesheet are layered, non-empty, and brace-balanced" {
+    assert Tone.default() == Tone.Neutral
+    assert Tone.Neutral.as_str() == "neutral"
+    assert Tone.Accent.as_str() == "accent"
+    assert Tone.Success.as_str() == "success"
+    assert Tone.Warning.as_str() == "warning"
+    assert Tone.Danger.as_str() == "danger"
+
+    let id = web.Id.root().child("panel")
+    assert dom_id(id) == "bw-${id.raw()}"
+
+    let css = stylesheet()
+    assert !css.is_empty()
+    assert css.starts_with("@layer bw-ui.tokens, bw-ui.base;")
+    assert css.contains("@layer bw-ui.tokens {")
+    assert css.contains("@layer bw-ui.base {")
+    assert css.contains(":root[data-theme=\"light\"]")
+    assert css.contains("oklch(")
+    assert css.contains(":focus-visible")
+    assert css.contains("prefers-reduced-motion: reduce")
+    assert css.contains(".bw-inline-edit")
+    assert css.contains(".bw-sortable__handle")
+    assert css.contains(".bw-dialog")
+    assert css.contains(".bw-sortable__handle[aria-pressed=\"true\"]")
+    assert !css.contains("aria-grabbed")
+    assert css.contains(".bw-popover")
+    assert css.contains("margin: auto;")
+    assert css.contains("@supports (position-area: bottom)")
+    assert css.contains("anchor-name: --bw-popover-anchor;")
+    assert css.contains("position-anchor: --bw-popover-anchor;")
+    assert css.contains("position-try-fallbacks: flip-block, flip-inline;")
+    assert css.contains(".bw-combobox")
+    assert css.contains(".bw-segmented")
+    assert css.contains(".bw-toast")
+    assert css.contains(".bw-toast-region__lane")
+    assert !css.contains("<style")
+    assert has_balanced_braces(css)
+    assert has_balanced_braces(tokens_css())
+    assert has_balanced_braces(base_css())
+}
+
+test "InlineEdit Enter commit, trim, no double-commit on blur, and accept" {
+    let s = InlineEdit.new<u64>()
+    let c = web.Cmds.new<()>()
+    let trig = web.Id.root().child("t")
+    let inp = web.Id.root().child("i")
+
+    // Key 0 must work (no 0 sentinel).
+    let o0 = s.step(.Start { key: 0u64, value: "Old", trigger: trig, input: inp }, mut c)
+    assert o0 == .None
+    assert s.is_active()
+    assert s.is_editing(0u64)
+    assert !s.is_editing(1u64)
+    assert s.trigger_id() == .Some(trig)
+    assert s.input_id() == .Some(inp)
+    assert c.host_count() == 1u64
+
+    let _ = s.step(.Change("  New title  "), mut c)
+    assert s.draft == "  New title  "
+
+    // IME composition Enter is ignored.
+    assert s.step(.Key(web.KeyEvent { key: "Enter", composing: true }), mut c) == .None
+
+    // Enter commits trimmed value and latches pending commit.
+    let o1 = s.step(.Key(key_ev("Enter")), mut c)
+    assert o1 == .Some(.Commit { key: 0u64, value: "New title", rev: 1u64 })
+
+    // Immediate blur before accept must NOT double-commit.
+    assert s.step(.Blur, mut c) == .None
+    // Second Enter before accept must NOT double-commit.
+    assert s.step(.Key(key_ev("Enter")), mut c) == .None
+
+    let before_accept = c.host_count()
+    assert s.accept(0u64, 1u64, mut c)
+    assert !s.is_active()
+    assert s.draft == ""
+    assert c.host_count() == before_accept + 1u64
+
+    // Late blur after accept is a no-op.
+    assert s.step(.Blur, mut c) == .None
+}
+
+test "InlineEdit blur commit does not steal focus and stale key accept/reject is a no-op" {
+    let s = InlineEdit.new<u64>()
+    let c = web.Cmds.new<()>()
+    let trig = web.Id.root().child("t")
+    let inp = web.Id.root().child("i")
+
+    // Blur -> accept emits 0 focus commands.
+    let _ = s.step(.Start { key: 1u64, value: "One", trigger: trig, input: inp }, mut c)
+    let _ = s.step(.Change("One!"), mut c)
+    assert s.step(.Blur, mut c) == .Some(.Commit { key: 1u64, value: "One!", rev: 1u64 })
+    let before_blur_accept = c.host_count()
+    assert s.accept(1u64, 1u64, mut c)
+    assert !s.is_active()
+    assert c.host_count() == before_blur_accept
+
+    // Enter -> accept emits 1 focus command.
+    let _ = s.step(.Start { key: 1u64, value: "One!", trigger: trig, input: inp }, mut c)
+    let _ = s.step(.Change("One!!"), mut c)
+    assert s.step(.Key(key_ev("Enter")), mut c) == .Some(.Commit { key: 1u64, value: "One!!", rev: 2u64 })
+    let before_enter_accept = c.host_count()
+    assert s.accept(1u64, 2u64, mut c)
+    assert c.host_count() == before_enter_accept + 1u64
+
+    // Late K1 accept/reject must not clobber active K2 edit.
+    let _ = s.step(.Start { key: 2u64, value: "Two", trigger: trig, input: inp }, mut c)
+    let before_stale = c.host_count()
+    assert !s.accept(1u64, 2u64, mut c)
+    assert !s.reject(1u64, 2u64, "Stale error")
+    assert s.is_editing(2u64)
+    assert s.draft == "Two"
+    assert !s.has_error()
+    assert c.host_count() == before_stale
+
+    // Same-row stale commit cannot discard a newer draft or supersede a newer commit.
+    let .Some(.Commit { rev: r_a, .. }) = s.commit() else { std.test.fail_msg("expected commit"); return }
+    s.set_draft("Newer draft")
+    assert !s.accept(2u64, r_a, mut c)
+    assert !s.reject(2u64, r_a, "Stale same-row")
+    assert s.draft == "Newer draft"
+    let .Some(.Commit { rev: r_b, .. }) = s.commit() else { std.test.fail_msg("expected commit"); return }
+    assert r_b > r_a
+    assert !s.accept(2u64, r_a, mut c)
+    assert s.is_editing(2u64)
+    assert s.accept(2u64, r_b, mut c)
+    assert !s.is_active()
+}
+
+test "InlineEdit Escape cancels and suppresses follow-up blur" {
+    let s = InlineEdit.new<str>()
+    let c = web.Cmds.new<()>()
+    let trig = web.Id.root().child("trig")
+    let inp = web.Id.root().child("inp")
+
+    let _ = s.step(.Start { key: "card-1", value: "Alpha", trigger: trig, input: inp }, mut c)
+    let _ = s.step(.Change("Changed"), mut c)
+    let out = s.step(.Key(key_ev("Escape")), mut c)
+    assert out == .Some(.Cancel { key: "card-1" })
+    assert !s.is_active()
+    assert s.draft == ""
+    // Follow-up blur must not commit.
+    assert s.step(.Blur, mut c) == .None
+    // Cancelling while idle is a no-op.
+    assert s.cancel(mut c) == .None
+}
+
+test "InlineEdit empty validation, reject, allow_empty, no-trim, and on_blur" {
+    let s = InlineEdit.new<u64>()
+    let c = web.Cmds.new<()>()
+    s.start(7u64, "   ")
+
+    // Default rejects empty after trim and stays open with error.
+    assert s.step(.Key(key_ev("Enter")), mut c, InlineEdit.Options { empty_error: "Required" }) == .None
+    assert s.is_editing(7u64)
+    assert s.has_error()
+    assert s.error == .Some("Required")
+
+    // Typing clears the error.
+    let _ = s.step(.Change("  dup  "), mut c)
+    assert !s.has_error()
+
+    // on_blur: .Keep ignores blur.
+    assert s.step(.Blur, mut c, InlineEdit.Options { on_blur: .Keep }) == .None
+    assert s.is_editing(7u64)
+
+    // on_blur: .Commit with trim: false keeps whitespace.
+    let out = s.step(.Blur, mut c, InlineEdit.Options { trim: false, on_blur: .Commit })
+    assert out == .Some(.Commit { key: 7u64, value: "  dup  ", rev: 1u64 })
+
+    // Caller rejects: stays open, shows error, and allows re-commit after editing.
+    assert s.reject(7u64, 1u64, "Already taken")
+    assert s.is_editing(7u64)
+    assert s.error == .Some("Already taken")
+    let _ = s.step(.Change(""), mut c)
+    assert !s.has_error()
+    assert s.step(.Key(key_ev("Enter")), mut c, InlineEdit.Options { allow_empty: true }) == .Some(.Commit { key: 7u64, value: "", rev: 2u64 })
+    assert s.accept(7u64, 2u64, mut c)
+    assert !s.is_active()
+}
+
+test "InlineEdit SSR renders trigger, active input, data-bw-keys, and linked error" {
+    let s = InlineEdit.new<u64>()
+    let idle_html = web.render_view<InlineEdit.Event<u64>>() { v =>
+        s.draw(mut v, "title", 3u64, "Buy milk", InlineEdit.Options { label: "Task title" }) { move ev => ev }
+    }
+    assert idle_html.contains("data-state=\"idle\"")
+    assert idle_html.contains("bw-inline-edit__trigger")
+    assert idle_html.contains(">Buy milk</button>")
+    assert !idle_html.contains("aria-label=\"Task title\"")
+
+    s.start(3u64, "Buy")
+    let .Some(.Commit { rev: r3, .. }) = s.commit() else { std.test.fail_msg("expected commit"); return }
+    assert s.reject(3u64, r3, "Too short")
+    let err_id = dom_id(web.Id.root().child("title").child("error"))
+    let edit_html = web.render_view<InlineEdit.Event<u64>>() { v =>
+        s.draw(mut v, "title", 3u64, "Buy milk", InlineEdit.Options { label: "Task title", placeholder: "Name" }) { move ev => ev }
+    }
+    assert edit_html.contains("data-state=\"editing\"")
+    assert edit_html.contains("data-invalid=\"true\"")
+    assert edit_html.contains("aria-label=\"Task title\"")
+    assert edit_html.contains("data-bw-keys")
+    assert edit_html.contains("aria-invalid=\"true\"")
+    assert edit_html.contains("aria-describedby=\"${err_id}\"")
+    assert edit_html.contains("id=\"${err_id}\"")
+    assert edit_html.contains("role=\"alert\"")
+    assert edit_html.contains("Too short")
+}
+
+test "Sortable keyboard grab, move, Home/End, drop, Escape, and Alt+Arrow" {
+    let s = Sortable.new()
+    let c = web.Cmds.new<()>()
+    let h = web.Id.root().child("h1")
+
+    // Alt+Arrow immediate reorder, bounds, and handle focus restoration.
+    assert s.step(.Key { key: 10u64, group: 0u64, index: 0u64, count: 3u64, label: "A", handle: h, event: web.KeyEvent { key: "ArrowUp", alt: true } }, mut c) == .None
+    let before_alt = c.host_count()
+    assert s.step(.Key { key: 10u64, group: 0u64, index: 0u64, count: 3u64, label: "A", handle: h, event: web.KeyEvent { key: "ArrowDown", alt: true } }, mut c)
+        == .Some(.Reorder { key: 10u64, from: 0u64, to: 1u64 })
+    assert c.host_count() == before_alt + 2u64 // prevent_default + focus(handle)
+    assert s.announce.contains("position 2 of 3")
+    let before_alt_up = c.host_count()
+    assert s.step(.Key { key: 10u64, group: 0u64, index: 1u64, count: 3u64, label: "A", handle: h, event: web.KeyEvent { key: "ArrowUp", alt: true } }, mut c)
+        == .Some(.Reorder { key: 10u64, from: 1u64, to: 0u64 })
+    assert c.host_count() == before_alt_up + 2u64
+    assert s.step(.Key { key: 10u64, group: 0u64, index: 2u64, count: 3u64, label: "A", handle: h, event: web.KeyEvent { key: "ArrowDown", alt: true } }, mut c) == .None
+
+    // Ctrl+Alt+Arrow and Ctrl+Space are ignored.
+    let before_mod = c.host_count()
+    assert s.step(.Key { key: 10u64, group: 0u64, index: 0u64, count: 3u64, label: "A", handle: h, event: web.KeyEvent { key: "ArrowDown", alt: true, ctrl: true } }, mut c) == .None
+    assert s.step(.Key { key: 10u64, group: 0u64, index: 0u64, count: 3u64, label: "A", handle: h, event: web.KeyEvent { key: " ", meta: true } }, mut c) == .None
+    assert c.host_count() == before_mod
+    assert !s.is_dragging()
+
+    // IME composing ignored.
+    assert s.step(.Key { key: 10u64, group: 0u64, index: 1u64, count: 3u64, label: "A", handle: h, event: web.KeyEvent { key: " ", composing: true } }, mut c) == .None
+    assert !s.is_dragging()
+
+    // Grab with Space, move with arrows/End/Home, drop with Enter.
+    assert s.step(.Key { key: 10u64, group: 0u64, index: 0u64, count: 4u64, label: "A", handle: h, event: key_ev(" ") }, mut c) == .None
+    assert s.is_dragging()
+    assert s.is_dragging_key(10u64)
+    assert !s.is_drop_target(0u64, 0u64)
+    assert s.announce.contains("Grabbed A at position 1 of 4")
+
+    // Modified arrow while grabbed is ignored.
+    let before_grab_mod = c.host_count()
+    let _ = s.step(.Key { key: 10u64, group: 0u64, index: 0u64, count: 4u64, label: "A", handle: h, event: web.KeyEvent { key: "ArrowDown", ctrl: true } }, mut c)
+    assert s.over_index() == .Some(0u64)
+    assert c.host_count() == before_grab_mod
+
+    let _ = s.step(.Key { key: 10u64, group: 0u64, index: 0u64, count: 4u64, label: "A", handle: h, event: key_ev("ArrowUp") }, mut c)
+    assert s.over_index() == .Some(0u64)
+    let _ = s.step(.Key { key: 10u64, group: 0u64, index: 0u64, count: 4u64, label: "A", handle: h, event: key_ev("End") }, mut c)
+    assert s.over_index() == .Some(3u64)
+    assert s.is_drop_target(0u64, 3u64)
+    let _ = s.step(.Key { key: 10u64, group: 0u64, index: 0u64, count: 4u64, label: "A", handle: h, event: key_ev("ArrowUp") }, mut c)
+    assert s.over_index() == .Some(2u64)
+
+    let dropped = s.step(.Key { key: 10u64, group: 0u64, index: 0u64, count: 4u64, label: "A", handle: h, event: key_ev("Enter") }, mut c)
+    assert dropped == .Some(.Reorder { key: 10u64, from: 0u64, to: 2u64 })
+    assert !s.is_dragging()
+    assert s.announce.contains("Dropped A at position 3 of 4")
+    // Follow-up blur after drop is a no-op (already Idle).
+    assert s.step(.Blur { key: 10u64 }, mut c) == .None
+
+    // Grab and cancel with Escape.
+    let _ = s.step(.Key { key: 10u64, group: 0u64, index: 1u64, count: 4u64, label: "A", handle: h, event: key_ev("Enter") }, mut c)
+    let _ = s.step(.Key { key: 10u64, group: 0u64, index: 1u64, count: 4u64, label: "A", handle: h, event: key_ev("Home") }, mut c)
+    assert s.over_index() == .Some(0u64)
+    let cancelled = s.step(.Key { key: 10u64, group: 0u64, index: 1u64, count: 4u64, label: "A", handle: h, event: key_ev("Escape") }, mut c)
+    assert cancelled == .Some(.Cancel { key: 10u64 })
+    assert !s.is_dragging()
+    assert s.announce.contains("cancelled")
+
+    // Default label phrasing and blur cancellation while grabbed.
+    let _ = s.step(.Key { key: 10u64, group: 0u64, index: 1u64, count: 4u64, label: "Reorder item", handle: h, event: key_ev(" ") }, mut c)
+    assert s.announce.contains("Grabbed item at position 2 of 4")
+    assert !s.announce.contains("Reorder item")
+    assert s.step(.Blur { key: 99u64 }, mut c) == .None
+    assert s.is_dragging()
+    assert s.step(.Blur { key: 10u64 }, mut c) == .Some(.Cancel { key: 10u64 })
+    assert !s.is_dragging()
+
+    // Drop at same index returns None.
+    let _ = s.step(.Key { key: 10u64, group: 0u64, index: 1u64, count: 4u64, label: "A", handle: h, event: key_ev(" ") }, mut c)
+    assert s.step(.Key { key: 10u64, group: 0u64, index: 1u64, count: 4u64, label: "A", handle: h, event: key_ev(" ") }, mut c) == .None
+}
+
+test "Sortable pointer drag, touch capture release, outside release, and direct buttons" {
+    let s = Sortable.new()
+    let c = web.Cmds.new<()>()
+    let h = web.Id.root().child("h")
+    let up = web.Id.root().child("up")
+    let down = web.Id.root().child("down")
+
+    // Secondary button ignored.
+    let right = web.PointerEvent { button: 2u8, pointer_id: 5i32 }
+    assert s.step(.PointerDown { key: 1u64, group: 0u64, index: 0u64, label: "Card", handle: h, event: right }, mut c) == .None
+    assert !s.is_dragging()
+    assert c.host_count() == 0u64
+
+    // Primary drag within group releases implicit pointer capture.
+    let left = web.PointerEvent { button: 0u8, buttons: 1u16, pointer_id: 5i32, kind: .Touch, x: 10.0, y: 20.0 }
+    let _ = s.step(.PointerDown { key: 1u64, group: 0u64, index: 0u64, label: "Card", handle: h, event: left }, mut c)
+    assert s.is_dragging_key(1u64)
+    assert c.host_count() == 1u64 // release_pointer_capture
+    // Blur does not cancel a pointer drag.
+    assert s.step(.Blur { key: 1u64 }, mut c) == .None
+    // Unrelated pointer_id (including 0) ignored on PointerEnter and PointerUp.
+    let _ = s.step(.PointerEnter { group: 0u64, index: 2u64, count: 3u64, pointer_id: 0i32, buttons: 1u16 }, mut c)
+    assert s.over_index() == .Some(0u64)
+    let _ = s.step(.PointerEnter { group: 0u64, index: 2u64, count: 3u64, pointer_id: 5i32, buttons: 1u16 }, mut c)
+    assert s.step(.PointerUp { pointer_id: 99i32 }, mut c) == .None
+    assert s.step(.PointerUp { pointer_id: 0i32 }, mut c) == .None
+    assert s.is_dragging()
+    assert s.step(.PointerUp { pointer_id: 5i32 }, mut c) == .Some(.Reorder { key: 1u64, from: 0u64, to: 2u64 })
+
+    // pointer_id == 0 matches when the active drag actually started with pointer_id == 0.
+    let zero_ptr = web.PointerEvent { button: 0u8, buttons: 1u16, pointer_id: 0i32 }
+    let _ = s.step(.PointerDown { key: 1u64, group: 0u64, index: 0u64, label: "Card", handle: h, event: zero_ptr }, mut c)
+    let _ = s.step(.PointerEnter { group: 0u64, index: 1u64, count: 3u64, pointer_id: 0i32, buttons: 1u16 }, mut c)
+    assert s.step(.PointerUp { pointer_id: 0i32 }, mut c) == .Some(.Reorder { key: 1u64, from: 0u64, to: 1u64 })
+
+    // Pointer released outside the list (buttons == 0 on re-enter) cancels cleanly.
+    let _ = s.step(.PointerDown { key: 1u64, group: 0u64, index: 0u64, label: "Card", handle: h, event: left }, mut c)
+    assert s.step(.PointerEnter { group: 0u64, index: 1u64, count: 3u64, pointer_id: 5i32, buttons: 0u16 }, mut c)
+        == .Some(.Cancel { key: 1u64 })
+    assert !s.is_dragging()
+
+    // Cross-group drag (allows appending at index == count).
+    let _ = s.step(.PointerDown { key: 1u64, group: 1u64, index: 0u64, label: "Card", handle: h, event: left }, mut c)
+    let _ = s.step(.PointerEnter { group: 2u64, index: 9u64, count: 2u64, pointer_id: 5i32, buttons: 1u16 }, mut c)
+    assert s.is_drop_target(2u64, 2u64)
+    assert s.step(.PointerUp { pointer_id: 5i32 }, mut c)
+        == .Some(.Move { key: 1u64, from_group: 1u64, from: 0u64, to_group: 2u64, to: 2u64 })
+
+    // Pointer ownership: second pointer cannot hijack, unrelated cancel is ignored.
+    let _ = s.step(.PointerDown { key: 2u64, group: 0u64, index: 1u64, label: "Card 2", handle: h, event: left }, mut c)
+    let other = web.PointerEvent { pointer_id: 99i32, button: 0u8, buttons: 1u16, x: 0.0, y: 0.0 }
+    let _ = s.step(.PointerDown { key: 3u64, group: 0u64, index: 2u64, label: "Card 3", handle: h, event: other }, mut c)
+    assert s.active_key() == .Some(2u64)
+    assert s.step(.PointerCancel { pointer_id: 99i32 }, mut c) == .None
+    assert s.is_dragging()
+    assert s.step(.PointerCancel { pointer_id: 5i32 }, mut c) == .Some(.Cancel { key: 2u64 })
+    assert !s.is_dragging()
+
+    // Explicit MoveUp / MoveDown / MoveTo and focus restoration.
+    let before_btn = c.host_count()
+    assert s.step(.MoveUp { key: 2u64, index: 0u64, count: 3u64, label: "B", focus: down }, mut c) == .None
+    assert c.host_count() == before_btn
+    assert s.step(.MoveUp { key: 2u64, index: 2u64, count: 3u64, label: "B", focus: up }, mut c)
+        == .Some(.Reorder { key: 2u64, from: 2u64, to: 1u64 })
+    assert c.host_count() == before_btn + 1u64
+    assert s.step(.MoveDown { key: 2u64, index: 1u64, count: 3u64, label: "B", focus: up }, mut c)
+        == .Some(.Reorder { key: 2u64, from: 1u64, to: 2u64 })
+    assert c.host_count() == before_btn + 2u64
+    assert s.step(.MoveTo { key: 2u64, from: 0u64, to: 99u64, count: 3u64, label: "B" }, mut c)
+        == .Some(.Reorder { key: 2u64, from: 0u64, to: 2u64 })
+}
+
+test "Sortable reorder, reorder_by_key, move_between, hit_test_vertical, and SSR" {
+    let rows: Vec<Row> = [
+        Row { id: 10u64, name: "A" },
+        Row { id: 20u64, name: "B" },
+        Row { id: 30u64, name: "C" },
+    ]
+    assert !reorder(mut rows, 0u64, 0u64)
+    assert !reorder(mut rows, 0u64, 5u64)
+    assert !reorder(mut rows, 5u64, 0u64)
+    assert reorder(mut rows, 0u64, 2u64)
+    assert rows[0].id == 20u64 && rows[1].id == 30u64 && rows[2].id == 10u64
+
+    assert reorder_by_key(mut rows, 10u64, 0u64) { r => r.id }
+    assert rows[0].id == 10u64 && rows[1].id == 20u64 && rows[2].id == 30u64
+    assert !reorder_by_key(mut rows, 999u64, 0u64) { r => r.id }
+
+    let other: Vec<Row> = [Row { id: 40u64, name: "D" }]
+    assert move_between(mut rows, mut other, 1u64, 9u64)
+    assert rows.len() == 2u64 && other.len() == 2u64 && other[1].id == 20u64
+    assert !move_between(mut rows, mut other, 99u64, 0u64)
+
+    let rects: Vec<Sortable.Rect> = [
+        Sortable.Rect { key: 1u64, group: 0u64, y: 0.0, height: 40.0 },
+        Sortable.Rect { key: 9u64, group: 1u64, y: 0.0, height: 40.0 },
+        Sortable.Rect { key: 2u64, group: 0u64, y: 40.0, height: 40.0 },
+    ]
+    assert hit_test_vertical_zero_alloc(rects, 0u64, 10.0, .None) == 0u64
+    assert Sortable.hit_test_vertical(rects, 0u64, 30.0) == 1u64
+    assert Sortable.hit_test_vertical(rects, 0u64, 70.0) == 2u64
+
+    // Same-group downward move: [A, B, C] dragging A (0) between midpoints of B (60) and C (100)
+    // yields index 1 -> [B, A, C], not [B, C, A].
+    let abc_rects: Vec<Sortable.Rect> = [
+        Sortable.Rect { key: 1u64, group: 0u64, y: 0.0, height: 40.0 },
+        Sortable.Rect { key: 2u64, group: 0u64, y: 40.0, height: 40.0 },
+        Sortable.Rect { key: 3u64, group: 0u64, y: 80.0, height: 40.0 },
+    ]
+    assert Sortable.hit_test_vertical(abc_rects, 0u64, 10.0, .Some(0u64)) == 0u64
+    assert Sortable.hit_test_vertical(abc_rects, 0u64, 40.0, .Some(0u64)) == 0u64
+    let to_mid = hit_test_vertical_zero_alloc(abc_rects, 0u64, 80.0, .Some(0u64))
+    assert to_mid == 1u64
+    let abc: Vec<str> = ["A", "B", "C"]
+    assert reorder(mut abc, 0u64, to_mid)
+    assert abc[0] == "B" && abc[1] == "A" && abc[2] == "C"
+    assert Sortable.hit_test_vertical(abc_rects, 0u64, 110.0, .Some(0u64)) == 2u64
+    // Same-group upward move: dragging C (2) between midpoints of A (20) and B (60) -> 1.
+    assert Sortable.hit_test_vertical(abc_rects, 0u64, 40.0, .Some(2u64)) == 1u64
+    // Empty group with `from` stays 0.
+    assert Sortable.hit_test_vertical(abc_rects, 9u64, 50.0, .Some(0u64)) == 0u64
+
+    let s = Sortable.new()
+    let c = web.Cmds.new<()>()
+    let _ = s.step(.Key { key: 10u64, group: 0u64, index: 0u64, count: 2u64, label: "A", handle: web.Id.none(), event: key_ev(" ") }, mut c)
+    let _ = s.step(.Key { key: 10u64, group: 0u64, index: 0u64, count: 2u64, label: "A", handle: web.Id.none(), event: key_ev("ArrowDown") }, mut c)
+    let html = web.render_view<Sortable.Event>() { v =>
+        v.ul { v =>
+            v.li(key: "r0") { v =>
+                s.row_attrs(mut v, 10u64, 0u64, 0u64, 2u64) { move ev => ev }
+                s.draw_handle(mut v, "ctl", 10u64, 0u64, 2u64, Sortable.Options { label: "Reorder A", item_label: "A", show_buttons: true }) { move ev => ev }
+            }
+            v.li(key: "r1") { v =>
+                s.row_attrs(mut v, 30u64, 0u64, 1u64, 2u64) { move ev => ev }
+            }
+        }
+        s.draw_live(mut v)
+    }
+    assert html.contains("data-dragging=\"true\"")
+    assert html.contains("data-drop-target=\"true\"")
+    assert html.contains("aria-pressed=\"true\"")
+    assert !html.contains("aria-grabbed")
+    assert html.contains("aria-roledescription=\"sortable\"")
+    assert html.contains("data-bw-keys")
+    assert html.contains("aria-label=\"Move up\"")
+    assert html.contains("aria-label=\"Move down\"")
+    assert html.contains("aria-live=\"assertive\"")
+    assert html.contains("A, position 2 of 2.")
+}

@@ -1,0 +1,13 @@
+/// Pure, capability-free authentication primitives for `stelframe`: principals, guards,
+/// opaque session and API tokens, `Store` service + `MemoryStore`, Argon2id PHC password
+/// hashing over `crypto.Crypto`, and OAuth 2.0 PKCE (S256) helpers.
+Package {
+    name: "web.auth"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "crypto", source: .Stelc }
+    ]
+}

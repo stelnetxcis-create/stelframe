@@ -1,0 +1,303 @@
+/// Unit tests for pure in-order streaming SSR framing (`page_head`, `page_tail`, `render_chunk`,
+/// and `PageStream`).
+namespace web
+
+priv fn concat3(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.push_bytes(c)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn drain_all_str(mut s: PageStream) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ = s.drain_into(mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "page_head + render_chunk + page_tail matches page_bytes for static Head" {
+    let h = Head {
+        title: "Static & <Safe>",
+        description: "Plain document",
+        canonical: "https://example.com/docs",
+        color_scheme: "dark",
+        theme_color: "#111111",
+        styles: ["/assets/base.css", "/assets/docs.css"],
+        noindex: true,
+        body_style: "margin:0",
+    }
+    let expected = page_bytes(h) { mut v =>
+        v.tag("header") { mut v => v.cls_text("h1", "title", "Docs & Guides") }
+        v.tag("main") { mut v => v.cls_text("p", "", "Hello <world>.") }
+    }
+    let actual = concat3(
+        page_head(h),
+        render_chunk { mut v =>
+            v.tag("header") { mut v => v.cls_text("h1", "title", "Docs & Guides") }
+            v.tag("main") { mut v => v.cls_text("p", "", "Hello <world>.") }
+        },
+        page_tail(h),
+    )
+    assert actual == expected
+}
+
+test "page_head + render_chunk + page_tail matches page_bytes for tap Head" {
+    let h = Head {
+        title: "Tap Page",
+        lang: "ar",
+        dir: .Rtl,
+        manifest: "/site.webmanifest",
+        icon: "/favicon.ico",
+        icons: Icons { svg: "/icon.svg", png32: "/icon-32.png", apple: "/apple.png" },
+        styles: ["/assets/app.css"],
+        include_tap: true,
+        more: [Head.Tag.script("/assets/stelc-tap.min.js", true)],
+    }
+    let expected = page_bytes(h) { mut v =>
+        v.el("button", Attrs {}) { mut v =>
+            v.attr("data-bw-tap", "toggle:#menu")
+            v.text("Menu")
+        }
+    }
+    let actual = concat3(
+        page_head(h),
+        render_chunk { mut v =>
+            v.el("button", Attrs {}) { mut v =>
+                v.attr("data-bw-tap", "toggle:#menu")
+                v.text("Menu")
+            }
+        },
+        page_tail(h),
+    )
+    assert actual == expected
+}
+
+test "page_head + render_chunk + page_tail matches page_bytes for island Head" {
+    let h = Head {
+        title: "Island Page",
+        description: "Hydrated view",
+        canonical: "https://example.com/app",
+        lang: "ja",
+        dir: .Auto,
+        viewport: "width=device-width, initial-scale=1, viewport-fit=cover",
+        manifest: "/app.webmanifest",
+        styles: ["/assets/app.css"],
+        preload: "/assets/app.wasm",
+        preload_fonts: ["/fonts/sans.woff2"],
+        social: Social {
+            card: .LargeImage,
+            site: "@example",
+            site_name: "Example",
+            image: "https://example.com/og.png",
+            image_width: 1200u32,
+            image_height: 630u32,
+            image_alt: "Preview",
+        },
+        hold: .Some(PaintHold { class: "loading", timeout_ms: 800u32 }),
+        more: [
+            Head.Tag.link("preconnect", "https://cdn.example.com"),
+            Head.Tag.script("/assets/stelc-boot-prod.min.js", true),
+        ],
+    }
+    let expected = page_bytes(h) { mut v =>
+        v.el("div", Attrs {}) { mut v =>
+            v.attr("data-bw-island", "counter")
+            v.attr("data-bw-src", "/assets/app.wasm")
+            v.cls_text("span", "count", "0 — 日本語")
+        }
+    }
+    let actual = concat3(
+        page_head(h),
+        render_chunk { mut v =>
+            v.el("div", Attrs {}) { mut v =>
+                v.attr("data-bw-island", "counter")
+                v.attr("data-bw-src", "/assets/app.wasm")
+                v.cls_text("span", "count", "0 — 日本語")
+            }
+        },
+        page_tail(h),
+    )
+    assert actual == expected
+}
+
+test "page_head + empty and multi-chunk render_chunk matches page_bytes" {
+    let h = Head { title: "Chunks" }
+    let empty_expected = page_bytes(h) { _v => () }
+    let empty_actual = concat3(page_head(h), render_chunk { _v => () }, page_tail(h))
+    assert empty_actual == empty_expected
+
+    let multi_expected = page_bytes(h) { mut v =>
+        v.cls_text("h1", "", "One")
+        v.cls_text("p", "", "Two")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(page_head(h))
+    out.push_bytes(render_chunk { mut v => v.cls_text("h1", "", "One") })
+    out.push_bytes(render_chunk { _v => () })
+    out.push_bytes(render_chunk { mut v => v.cls_text("p", "", "Two") })
+    out.push_bytes(page_tail(h))
+    assert std.bytes.Bytes.into_vec(move out) == multi_expected
+}
+
+test "PageStream opens and closes shell wrappers in LIFO order and is idempotent" {
+    let h = Head { title: "Shell" }
+    let s = PageStream.new(h)
+    assert !s.is_closed()
+    assert !s.is_done()
+    assert s.open_depth() == 0u64
+
+    s.chunk { mut v => v.cls_text("header", "", "Top") }
+    s.open_tag("div", [("id", "root"), ("class", "layout")])
+    s.open_tag("main", [("class", "content")])
+    s.open_tag("section")
+    assert s.open_depth() == 3u64
+
+    s.chunk { mut v => v.cls_text("p", "", "First") }
+    s.close_tag()
+    assert s.open_depth() == 2u64
+
+    s.open_tag("aside")
+    assert s.open_depth() == 3u64
+    s.chunk { mut v => v.cls_text("p", "", "Side") }
+
+    // Leave aside, main, div open: finish must close them in LIFO order.
+    s.finish()
+    assert s.is_closed()
+    assert s.open_depth() == 0u64
+
+    // Calls after finish are no-ops.
+    s.open_tag("footer")
+    s.close_tag()
+    s.chunk { mut v => v.cls_text("p", "", "Ignored") }
+    s.fail { mut v => v.cls_text("p", "", "Also ignored") }
+    s.finish()
+
+    let html = drain_all_str(mut s)
+    assert s.is_done()
+    assert s.pending_len() == 0u64
+    let expected = page(h) { mut v =>
+        v.cls_text("header", "", "Top")
+        v.el("div", Attrs { class: "layout", id: "root" }) { mut v =>
+            v.cls("main", "content") { mut v =>
+                v.tag("section") { mut v => v.cls_text("p", "", "First") }
+                v.tag("aside") { mut v => v.cls_text("p", "", "Side") }
+            }
+        }
+    }
+    assert html == expected
+}
+
+test "PageStream.open_tag rejects unsafe, void, raw-text, and root tags and filters attrs" {
+    let h = Head { title: "Guard" }
+    let s = PageStream.new(h)
+    let _ = drain_all_str(mut s)
+
+    for bad in [
+        "", "123", "div><script>", "div class=x", "script", "SCRIPT",
+        "style", "textarea", "title", "br", "BR", "img", "IMG", "input",
+        "html", "head", "body", "iframe", "template", "noscript",
+        "noembed", "noframes", "xmp", "plaintext",
+    ] {
+        s.open_tag(bad)
+    }
+    assert s.open_depth() == 0u64
+    assert s.pending_len() == 0u64
+
+    // Extra close_tag when stack is empty is a no-op.
+    s.close_tag()
+    assert s.pending_len() == 0u64
+
+    s.open_tag("a", [
+        ("class", "a\"b<c>&d"),
+        ("onclick", "alert(1)"),
+        ("ONMOUSEOVER", "x"),
+        ("srcdoc", "<p>x</p>"),
+        ("href", "javascript:alert(1)"),
+        ("data-ok", "yes"),
+        ("sandbox", "allow-scripts allow-same-origin"),
+    ])
+    s.open_tag("a", [
+        ("href", "https://example.com/\nfoo"),
+        ("cite", "/docs?a=1&b=2"),
+    ])
+    assert s.open_depth() == 2u64
+    s.finish()
+
+    let tail = drain_all_str(mut s)
+    assert tail == "<a class=\"a&quot;b&lt;c&gt;&amp;d\" data-ok=\"yes\" sandbox=\"allow-scripts\"><a cite=\"/docs?a=1&amp;b=2\"></a></a></body></html>"
+}
+
+test "PageStream.fail emits escaped fallback and closes open tags cleanly" {
+    let h = Head { title: "Fail" }
+    let s = PageStream.new(h)
+    s.open_tag("main")
+    s.open_tag("section", [("class", "feed")])
+    let _ = drain_all_str(mut s)
+
+    s.fail { mut v =>
+        v.cls_text("p", "err", "Failed: <script>alert(1)</script>")
+    }
+    assert s.is_closed()
+    assert s.open_depth() == 0u64
+
+    // Second fail / finish does nothing.
+    s.fail { mut v => v.cls_text("p", "", "dup") }
+    s.finish()
+
+    let tail = drain_all_str(mut s)
+    assert tail == "<p class=\"err\">Failed: &lt;script&gt;alert(1)&lt;/script&gt;</p></section></main></body></html>"
+    assert s.is_done()
+}
+
+test "PageStream.drain_into slices and compacts large buffers without losing bytes" {
+    let h = Head { title: "Compact" }
+    let big_b = std.bytes.Bytes.with_capacity(6000u64)
+    for i in 0..6000u64 {
+        big_b.push_byte('a' + (i % 26u64).to_u8())
+    }
+    let big = std.bytes.Bytes.into_str_lossy(move big_b)
+
+    let s = PageStream.new(h)
+    s.chunk { mut v => v.cls_text("p", "", big) }
+
+    let collected = std.bytes.Bytes.new()
+    // Drain 5000 bytes (leaving > 0 remaining and pos >= 4096 so next append compacts).
+    let n1 = s.drain_into(mut collected, 5000u64)
+    assert n1 == 5000u64
+    assert s.pending_len() > 0u64
+
+    // Append while partially drained to trigger compaction.
+    s.chunk { mut v => v.cls_text("p", "", "after-compact") }
+    s.finish()
+
+    while !s.is_done() {
+        let step = s.drain_into(mut collected, 7u64)
+        assert step > 0u64 && step <= 7u64
+    }
+    assert s.drain_into(mut collected, 7u64) == 0u64
+
+    let expected = page_bytes(h) { mut v =>
+        v.cls_text("p", "", big)
+        v.cls_text("p", "", "after-compact")
+    }
+    assert std.bytes.Bytes.into_vec(move collected) == expected
+}
+
+priv fn assert_page_stream_storable<T: std.Storable>() {}
+
+test "PageStream is Storable, deduplicates open_tag attrs last-wins, and rejects select" {
+    assert_page_stream_storable<PageStream>()
+    let s = PageStream.new(Head { title: "T" })
+    s.open_tag("select", [("value", "a")])
+    assert s.open_depth() == 0u64
+    s.open_tag("div", [("class", "first"), ("id", "x"), ("CLASS", "second")])
+    assert s.open_depth() == 1u64
+    s.finish()
+    let out = std.bytes.Bytes.new()
+    let _ = s.drain_into(mut out, 0u64)
+    let html = std.bytes.Bytes.into_str_lossy(move out)
+    assert !html.contains("<select")
+    assert !html.contains("first")
+    assert html.contains("<div id=\"x\" CLASS=\"second\"></div>")
+}

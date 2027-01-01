@@ -1,0 +1,168 @@
+/// Regression tests for `Vec<T>` wire decoding bounds on zero-byte and truncated payloads.
+namespace web
+
+@derive(Copy, Eq, Show)
+priv struct EmptyWire {}
+
+impl Wire for EmptyWire {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "EmptyWire") }
+    fn put(_x: Self, mut _out: WireOut) {}
+    fn take(mut _src: WireIn) -> Self fails { WireError } { EmptyWire {} }
+}
+
+priv fn craft_vec_count<T: Wire>(count: u32) -> Vec<u8> {
+    let out = WireOut.new()
+    out.u64(Wire.schema<Vec<T>>())
+    out.u32(count)
+    out.into_vec()
+}
+
+test "Vec.take allows small zero-byte element vectors and rejects huge counts" {
+    let ok_raw = craft_vec_count<EmptyWire>(3u32)
+    let ok_res: Result<Vec<EmptyWire>, WireError> = try { decode<Vec<EmptyWire>>(ok_raw)? }
+    match ok_res {
+        .Ok(v) => assert v.len() == 3u64,
+        .Err(_) => assert false,
+    }
+
+    let unit_raw = craft_vec_count<()>(3u32)
+    let unit_res: Result<Vec<()>, WireError> = try { decode<Vec<()>>(unit_raw)? }
+    match unit_res {
+        .Ok(v) => assert v.len() == 3u64,
+        .Err(_) => assert false,
+    }
+
+    let edge_raw = craft_vec_count<EmptyWire>(4096u32)
+    let edge_res: Result<Vec<EmptyWire>, WireError> = try { decode<Vec<EmptyWire>>(edge_raw)? }
+    match edge_res {
+        .Ok(v) => assert v.len() == 4096u64,
+        .Err(_) => assert false,
+    }
+
+    let over_raw = craft_vec_count<EmptyWire>(4097u32)
+    let over_res: Result<Vec<EmptyWire>, WireError> = try { decode<Vec<EmptyWire>>(over_raw)? }
+    assert over_res == .Err(.BadData)
+
+    let huge_raw = craft_vec_count<EmptyWire>(100_000u32)
+    let huge_res: Result<Vec<EmptyWire>, WireError> = try { decode<Vec<EmptyWire>>(huge_raw)? }
+    assert huge_res == .Err(.BadData)
+}
+
+test "Vec.take rejects crafted max-u32 count on non-empty element type without OOM" {
+    let raw = craft_vec_count<u32>(0xffff_ffffu32)
+    let res: Result<Vec<u32>, WireError> = try { decode<Vec<u32>>(raw)? }
+    assert res == .Err(.UnexpectedEof)
+}
+
+test "Vec.take caps total zero-byte items across nested Vec<Vec<()>>" {
+    let ok_out = WireOut.new()
+    ok_out.u64(Wire.schema<Vec<Vec<()>>>())
+    ok_out.u32(2u32)
+    ok_out.u32(2000u32)
+    ok_out.u32(2000u32)
+    let ok_res: Result<Vec<Vec<()>>, WireError> = try { decode<Vec<Vec<()>>>(ok_out.into_vec())? }
+    match ok_res {
+        .Ok(v) => {
+            assert v.len() == 2u64
+            assert v[0u64].len() == 2000u64
+            assert v[1u64].len() == 2000u64
+        },
+        .Err(_) => assert false,
+    }
+
+    let over_out = WireOut.new()
+    over_out.u64(Wire.schema<Vec<Vec<()>>>())
+    over_out.u32(2u32)
+    over_out.u32(3000u32)
+    over_out.u32(3000u32)
+    let over_res: Result<Vec<Vec<()>>, WireError> = try { decode<Vec<Vec<()>>>(over_out.into_vec())? }
+    assert over_res == .Err(.BadData)
+}
+
+test "OrderedMap.take rejects huge zero-byte entry counts" {
+    let out = WireOut.new()
+    out.u64(Wire.schema<std.OrderedMap<(), ()>>())
+    out.u32(100_000u32)
+    let res: Result<std.OrderedMap<(), ()>, WireError> = try { decode<std.OrderedMap<(), ()>>(out.into_vec())? }
+    assert res is .Err(.BadData)
+}
+
+test "BTreeMap and BTreeSet round-trip deterministically and enforce decode bounds" {
+    let m1 = std.BTreeMap.new<str, u32>()
+    m1.insert("beta", 2u32)
+    m1.insert("alpha", 1u32)
+    m1.insert("gamma", 3u32)
+    let m2 = std.BTreeMap.new<str, u32>()
+    m2.insert("gamma", 3u32)
+    m2.insert("alpha", 1u32)
+    m2.insert("beta", 2u32)
+    let raw_m1 = encode<std.BTreeMap<str, u32>>(m1)
+    let raw_m2 = encode<std.BTreeMap<str, u32>>(m2)
+    assert raw_m1 == raw_m2
+    let dec_m = decode<std.BTreeMap<str, u32>>(raw_m1)?
+    assert dec_m == m1
+    assert Wire.schema<std.BTreeMap<str, u32>>() != Wire.schema<std.OrderedMap<str, u32>>()
+
+    let s1 = std.BTreeSet.new<str>()
+    let _ = s1.insert("z")
+    let _ = s1.insert("a")
+    let _ = s1.insert("m")
+    let s2 = std.BTreeSet.new<str>()
+    let _ = s2.insert("m")
+    let _ = s2.insert("z")
+    let _ = s2.insert("a")
+    let raw_s1 = encode<std.BTreeSet<str>>(s1)
+    assert raw_s1 == encode<std.BTreeSet<str>>(s2)
+    let dec_s = decode<std.BTreeSet<str>>(raw_s1)?
+    assert dec_s == s1
+    assert Wire.schema<std.BTreeSet<str>>() != Wire.schema<Vec<str>>()
+
+    // Zero-byte item cap (4096 allowed, 4097 and huge rejected).
+    let map_edge = WireOut.new()
+    map_edge.u64(Wire.schema<std.BTreeMap<(), ()>>())
+    map_edge.u32(4096u32)
+    let map_edge_res = decode<std.BTreeMap<(), ()>>(map_edge.into_vec())?
+    assert map_edge_res.len() == 1u64
+
+    let map_over = WireOut.new()
+    map_over.u64(Wire.schema<std.BTreeMap<(), ()>>())
+    map_over.u32(4097u32)
+    let map_over_res: Result<std.BTreeMap<(), ()>, WireError> = try { decode<std.BTreeMap<(), ()>>(map_over.into_vec())? }
+    assert map_over_res is .Err(.BadData)
+
+    let set_over = WireOut.new()
+    set_over.u64(Wire.schema<std.BTreeSet<()>>())
+    set_over.u32(4097u32)
+    let set_over_res: Result<std.BTreeSet<()>, WireError> = try { decode<std.BTreeSet<()>>(set_over.into_vec())? }
+    assert set_over_res is .Err(.BadData)
+
+    // Crafted max-u32 count on non-empty types fails immediately without OOM.
+    let map_eof = WireOut.new()
+    map_eof.u64(Wire.schema<std.BTreeMap<u32, u32>>())
+    map_eof.u32(0xffff_ffffu32)
+    let map_eof_res: Result<std.BTreeMap<u32, u32>, WireError> = try { decode<std.BTreeMap<u32, u32>>(map_eof.into_vec())? }
+    assert map_eof_res is .Err(.UnexpectedEof)
+
+    let set_eof = WireOut.new()
+    set_eof.u64(Wire.schema<std.BTreeSet<u32>>())
+    set_eof.u32(0xffff_ffffu32)
+    let set_eof_res: Result<std.BTreeSet<u32>, WireError> = try { decode<std.BTreeSet<u32>>(set_eof.into_vec())? }
+    assert set_eof_res is .Err(.UnexpectedEof)
+}
+
+test "Vec.take allows more than 4096 non-zero-byte elements" {
+    let src = Vec.with_capacity<u8>(5000u64)
+    for i in 0..5000u64 {
+        src.push((i & 255u64).to_u8())
+    }
+    let raw = encode<Vec<u8>>(src)
+    let res: Result<Vec<u8>, WireError> = try { decode<Vec<u8>>(raw)? }
+    match res {
+        .Ok(v) => {
+            assert v.len() == 5000u64
+            assert v[0u64] == 0u8
+            assert v[4999u64] == (4999u64 & 255u64).to_u8()
+        },
+        .Err(_) => assert false,
+    }
+}

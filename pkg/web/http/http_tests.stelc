@@ -1,0 +1,187 @@
+/// Unit tests for `web.http`.
+namespace web.http
+
+test "sse_subscribe returns 503 when SseHub refuses the subscription" {
+    let conn = http.ConnId { slot: 1u32, gen: 1u32 }
+    provide { http.SseHub.None } {
+        let out = sse_subscribe(conn, "todos")
+        match out {
+            .Reply(resp) => assert resp.status == 503u16,
+            _ => assert false,
+        }
+    }
+}
+
+test "sse_subscribe returns Outcome.Sse when SseHub accepts" {
+    let conn = http.ConnId { slot: 1u32, gen: 1u32 }
+    provide { std.sys.Host, http.SseHub.Memory(http.SseHubConfig {}) } {
+        let out = sse_subscribe(conn, "todos")
+        assert out is .Sse { .. }
+    }
+}
+
+test "accepts_encoding respects tokens and q=0" {
+    assert accepts_encoding("gzip, deflate, br", "br")
+    assert accepts_encoding("gzip, deflate, br", "gzip")
+    assert !accepts_encoding("gzip, br;q=0", "br")
+    assert !accepts_encoding("gzip, br; q=0.000", "br")
+    assert accepts_encoding("br;q=0.8, gzip;q=1.0", "br")
+    assert !accepts_encoding("x-gzip", "gzip")
+    assert !accepts_encoding("", "br")
+}
+
+test "csp_for allows self-hosted fonts across all tiers" {
+    let s = csp_for(.Static)
+    let t = csp_for(.Tap)
+    let i = csp_for(.Island)
+    assert s.contains("default-src 'none'") && s.contains("font-src 'self'")
+    assert t.contains("default-src 'none'") && t.contains("font-src 'self'")
+    assert i.contains("default-src 'none'") && i.contains("font-src 'self'")
+    assert !s.contains("'wasm-unsafe-eval'")
+    assert !t.contains("'wasm-unsafe-eval'")
+    assert i.contains("'wasm-unsafe-eval'")
+}
+
+test "precompress_file removes stale siblings when shrunk or incompressible" {
+    provide { std.sys.MemFs } {
+        assert !precompress_file("missing.css")
+
+        // Small file with no existing siblings succeeds cleanly.
+        std.sys.write_text("tiny.css", "body{}")?
+        assert precompress_file("tiny.css")
+        assert !std.sys.Fs.exists("tiny.css.gz")?
+        assert !std.sys.Fs.exists("tiny.css.br")?
+
+        // Compressible asset > 256 bytes produces both .gz and .br.
+        let big = Vec.with_capacity<u8>(512u64)
+        for _k in 0..512u64 { big.push('a') }
+        std.sys.Fs.write("app.css", big)?
+        assert precompress_file("app.css")
+        assert std.sys.Fs.exists("app.css.gz")?
+        assert std.sys.Fs.exists("app.css.br")?
+
+        // Shrinking to exactly 256 bytes removes both stale siblings.
+        let exact = Vec.with_capacity<u8>(256u64)
+        for _k in 0..256u64 { exact.push('a') }
+        std.sys.Fs.write("app.css", exact)?
+        assert precompress_file("app.css")
+        assert !std.sys.Fs.exists("app.css.gz")?
+        assert !std.sys.Fs.exists("app.css.br")?
+
+        // Updating to > 256 incompressible bytes removes stale .gz and .br.
+        std.sys.write_text("app.bin.gz", "stale-gz")?
+        std.sys.write_text("app.bin.br", "stale-br")?
+        let noisy = Vec.with_capacity<u8>(320u64)
+        let st: u64 = 0x9e37_79b9_7f4a_7c15u64
+        for _k in 0..320u64 {
+            st = st ^ (st << 13u64)
+            st = st ^ (st >> 7u64)
+            st = st ^ (st << 17u64)
+            noisy.push((st & 255u64).to_u8())
+        }
+        assert std.compress.gzip.compress_level(noisy, 9u8).len() >= noisy.len()
+        assert brotli.compress(noisy).len() >= noisy.len()
+        std.sys.Fs.write("app.bin", noisy)?
+        assert precompress_file("app.bin")
+        assert !std.sys.Fs.exists("app.bin.gz")?
+        assert !std.sys.Fs.exists("app.bin.br")?
+    }
+}
+
+test "check_csrf supports single and CSV origins and fails closed on empty entries" {
+    let .Some(r_app) = parse_req(
+        "POST / HTTP/1.1\r\nHost: app.example\r\nOrigin: https://app.example\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(r_local) = parse_req(
+        "POST / HTTP/1.1\r\nHost: localhost:3000\r\nOrigin: http://localhost:3000\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(r_evil) = parse_req(
+        "POST / HTTP/1.1\r\nHost: app.example\r\nOrigin: https://evil.example\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(r_prefix) = parse_req(
+        "POST / HTTP/1.1\r\nHost: app.example\r\nOrigin: https://app.example.evil.test\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(r_path) = parse_req(
+        "POST / HTTP/1.1\r\nHost: app.example\r\nOrigin: https://app.example/extra\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(r_scheme) = parse_req(
+        "POST / HTTP/1.1\r\nHost: app.example\r\nOrigin: http://app.example\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(r_port) = parse_req(
+        "POST / HTTP/1.1\r\nHost: app.example\r\nOrigin: https://app.example:8443\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(r_cross) = parse_req(
+        "POST / HTTP/1.1\r\nHost: app.example\r\nSec-Fetch-Site: cross-site\r\nOrigin: https://app.example\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(r_same) = parse_req(
+        "POST / HTTP/1.1\r\nHost: app.example\r\nSec-Fetch-Site: same-origin\r\nOrigin: https://app.example\r\n\r\n",
+    ) else { assert false; return }
+
+    // Single origin (including web.check_csrf trailing-slash normalization on config).
+    assert check_csrf(r_app, "https://app.example")
+    assert check_csrf(r_app, "https://app.example/")
+    assert !check_csrf(r_evil, "https://app.example")
+    assert !check_csrf(r_prefix, "https://app.example")
+    assert !check_csrf(r_path, "https://app.example")
+    assert !check_csrf(r_scheme, "https://app.example")
+    assert !check_csrf(r_port, "https://app.example")
+    assert !check_csrf(r_cross, "https://app.example")
+
+    // Comma-separated origins with spaces and empty slots.
+    let csv = " https://app.example , , http://localhost:3000 "
+    assert check_csrf(r_app, csv)
+    assert check_csrf(r_local, csv)
+    assert !check_csrf(r_evil, csv)
+    assert !check_csrf(r_prefix, csv)
+    assert !check_csrf(r_path, csv)
+    assert !check_csrf(r_cross, csv)
+
+    // Non-empty allowed_origin with no valid entry fails closed.
+    assert !check_csrf(r_app, ",")
+    assert !check_csrf(r_app, " , , ")
+    assert !check_csrf(r_app, "   ")
+    assert !check_csrf(r_same, ",")
+    assert !check_csrf(r_same, "/")
+}
+
+test "check_csrf with empty allowed_origin checks Host and ignores X-Forwarded-Host" {
+    let .Some(r_https) = parse_req(
+        "POST / HTTP/1.1\r\nHost: app.example\r\nOrigin: https://app.example\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(r_http) = parse_req(
+        "POST / HTTP/1.1\r\nHost: localhost:3000\r\nOrigin: http://localhost:3000\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(r_spoof) = parse_req(
+        "POST / HTTP/1.1\r\nHost: app.example\r\nX-Forwarded-Host: evil.example\r\nOrigin: https://evil.example\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(r_spoof_sfs) = parse_req(
+        "POST / HTTP/1.1\r\nHost: app.example\r\nX-Forwarded-Host: evil.example\r\nSec-Fetch-Site: same-origin\r\nOrigin: https://evil.example\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(r_mismatch) = parse_req(
+        "POST / HTTP/1.1\r\nHost: app.example\r\nOrigin: https://other.example\r\n\r\n",
+    ) else { assert false; return }
+
+    assert check_csrf(r_https)
+    assert check_csrf(r_https, "")
+    assert check_csrf(r_http, "")
+    assert !check_csrf(r_spoof, "")
+    assert !check_csrf(r_spoof_sfs, "")
+    assert !check_csrf(r_mismatch, "")
+}
+
+test "check_csrf honors X-Forwarded-Host only when trust_forwarded_host is true" {
+    let .Some(r_proxied) = parse_req(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1:4001\r\nX-Forwarded-Host: app.example\r\nOrigin: https://app.example\r\n\r\n",
+    ) else { assert false; return }
+    let .Some(r_proxied_evil) = parse_req(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1:4001\r\nX-Forwarded-Host: app.example\r\nOrigin: https://evil.example\r\n\r\n",
+    ) else { assert false; return }
+
+    assert !check_csrf(r_proxied)
+    assert !check_csrf(r_proxied, "", false)
+    assert check_csrf(r_proxied, "", true)
+    assert !check_csrf(r_proxied_evil, "", true)
+    assert !check_mutation_csrf(r_proxied, .None)
+    assert check_mutation_csrf(r_proxied, .None, CsrfOptions { trust_forwarded_host: true })
+    assert !check_mutation_csrf(r_proxied_evil, .None, CsrfOptions { trust_forwarded_host: true })
+}

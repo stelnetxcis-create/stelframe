@@ -1,0 +1,454 @@
+/// Build reports, byte accounting (raw + gzip), host-neutral `_headers`, sitemaps, and manifests.
+namespace web.build
+
+/// Raw and gzip-compressed byte counts for an emitted asset category.
+@derive(Copy, Eq, Show, Default)
+pub struct ByteSize {
+    pub raw: u64 = 0u64
+    pub gzip: u64 = 0u64
+}
+
+/// Measures raw and gzip-compressed byte counts for `bytes` (zero for empty input).
+pub fn ByteSize.of(bytes: [u8]) -> ByteSize {
+    if bytes.is_empty() { return ByteSize { raw: 0u64, gzip: 0u64 } }
+    let gz = std.compress.gzip.compress(bytes)
+    ByteSize { raw: bytes.len(), gzip: gz.len() }
+}
+
+/// Adds `other` into `a`.
+pub fn ByteSize.add(mut a: ByteSize, other: ByteSize) {
+    a.raw += other.raw
+    a.gzip += other.gzip
+}
+
+/// A single host-neutral `_headers` rule (`pattern` -> `name: value`).
+@derive(Eq, Show)
+pub struct HeaderRule {
+    pub pattern: str
+    pub name: str
+    pub value: str
+}
+
+/// Per-page build summary and honest byte counts.
+pub struct PageReport {
+    pub route: str
+    pub out_rel: str
+    pub tier: Tier
+    pub html_bytes: u64
+    /// Total eager raw JS referenced by this page (`runtime_js.raw + user_js.raw`).
+    pub js_bytes: u64
+    /// Eager framework runtime JS injected on this page (`stelc-tap` and/or `stelc-boot`).
+    pub runtime_js: ByteSize
+    /// Lazy framework runtime JS chunks reachable from this page (`stelc-motion`, `stelc-net`, `stelc-host`).
+    pub lazy_js: ByteSize
+    /// User-supplied JS/MJS files referenced by this page.
+    pub user_js: ByteSize
+    /// WebAssembly (`.wasm`) files referenced by this page.
+    pub wasm: ByteSize
+    pub island_count: u64
+}
+
+/// Full-site build summary returned by `Site.build`.
+pub struct Report {
+    pub out_dir: str
+    pub pages: Vec<PageReport>
+    pub assets_written: u64
+    pub public_files_copied: u64
+    pub runtime_emitted: bool
+    pub runtime_url: str
+    pub runtime_bytes: u64
+    pub tap_emitted: bool
+    pub tap_url: str
+    pub tap_bytes: u64
+    pub boot_emitted: bool
+    pub boot_url: str
+    pub boot_bytes: u64
+    /// Eager framework runtime JS emitted (`stelc-tap` + `stelc-boot`).
+    pub runtime_js: ByteSize
+    /// Lazy framework runtime JS chunks emitted (`stelc-motion` + `stelc-net` + `stelc-host`).
+    pub lazy_js: ByteSize
+    /// User-supplied JS/MJS files emitted (from `add_asset*`, `add_raw*`, and `public_dir`).
+    pub user_js: ByteSize
+    /// WebAssembly (`.wasm`) files emitted (from `add_asset*`, `add_raw*`, and `public_dir`).
+    pub wasm: ByteSize
+    pub warnings: Vec<str>
+}
+
+@derive(Copy, Eq)
+priv enum TrackedKind {
+    UserJs
+    Wasm
+}
+
+priv struct TrackedFile {
+    pub url: str
+    pub rel_url: str
+    pub kind: TrackedKind
+    pub size: ByteSize
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if web.to_lower_ascii(s.byte(off + i)) != web.to_lower_ascii(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn classify_tracked(path: str) -> Option<TrackedKind> {
+    if ends_with_ci(path, ".js") || ends_with_ci(path, ".mjs") { return .Some(.UserJs) }
+    if ends_with_ci(path, ".wasm") { return .Some(.Wasm) }
+    .None
+}
+
+priv fn page_references(html: str, tf: TrackedFile) -> bool {
+    if !tf.url.is_empty() && html.contains(tf.url) { return true }
+    !tf.rel_url.is_empty() && tf.rel_url != tf.url && html.contains(tf.rel_url)
+}
+
+priv fn push_size_pair(mut out: std.bytes.Bytes, s: ByteSize) {
+    out.push_u64(s.raw)
+    out.push_byte('B')
+    if s.raw > 0u64 {
+        out.push_str(" (")
+        out.push_u64(s.gzip)
+        out.push_str("B gz)")
+    }
+}
+
+priv fn push_size_json(mut out: std.bytes.Bytes, s: ByteSize) {
+    out.push_str("{\"raw\":")
+    out.push_u64(s.raw)
+    out.push_str(",\"gzip\":")
+    out.push_u64(s.gzip)
+    out.push_byte('}')
+}
+
+pub fn Report.format_table(r: Report) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("stelframe build -> ")
+    out.push_str(r.out_dir)
+    out.push_str("\n")
+    for i in 0..r.pages.len() {
+        let p = r.pages[i]
+        out.push_str("  ")
+        out.push_str(pad_right(p.route, 18u64))
+        out.push_str(" tier=")
+        out.push_str(pad_right(p.tier.label(), 11u64))
+        out.push_str(" html=")
+        out.push_u64(p.html_bytes)
+        out.push_str("B  js=")
+        out.push_u64(p.js_bytes)
+        out.push_str("B")
+        if p.user_js.raw > 0u64 {
+            out.push_str(" (user=")
+            out.push_u64(p.user_js.raw)
+            out.push_str("B)")
+        }
+        if p.lazy_js.raw > 0u64 {
+            out.push_str("  lazy=")
+            out.push_u64(p.lazy_js.raw)
+            out.push_str("B")
+        }
+        if p.wasm.raw > 0u64 {
+            out.push_str("  wasm=")
+            out.push_u64(p.wasm.raw)
+            out.push_str("B")
+        }
+        out.push_str("  islands=")
+        out.push_u64(p.island_count)
+        out.push_str("  -> ")
+        out.push_str(p.out_rel)
+        out.push_byte('\n')
+    }
+    out.push_str("  assets=")
+    out.push_u64(r.assets_written)
+    out.push_str("  public=")
+    out.push_u64(r.public_files_copied)
+    if !r.runtime_emitted {
+        out.push_str("  runtime=none (0B)\n")
+    } else {
+        if r.tap_emitted {
+            out.push_str("  tap=")
+            out.push_str(r.tap_url)
+            out.push_str(" (")
+            out.push_u64(r.tap_bytes)
+            out.push_str("B)")
+        }
+        if r.boot_emitted {
+            out.push_str("  boot=")
+            out.push_str(r.boot_url)
+            out.push_str(" (")
+            out.push_u64(r.boot_bytes)
+            out.push_str("B)")
+        }
+        out.push_byte('\n')
+    }
+    out.push_str("  bytes: runtime_js=")
+    push_size_pair(mut out, r.runtime_js)
+    out.push_str("  lazy_js=")
+    push_size_pair(mut out, r.lazy_js)
+    out.push_str("  user_js=")
+    push_size_pair(mut out, r.user_js)
+    out.push_str("  wasm=")
+    push_size_pair(mut out, r.wasm)
+    out.push_byte('\n')
+    for i in 0..r.warnings.len() {
+        out.push_str("  warn: ")
+        out.push_str(r.warnings[i])
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn has_header_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn is_http_token_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&'
+        || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.'
+        || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+/// Validates a `_headers` rule, rejecting CR/LF/NUL/control-byte injection,
+/// non-root-relative patterns, and invalid RFC 9110 header field names.
+pub fn is_safe_header_rule(pattern: str, name: str, value: str) -> bool {
+    if pattern.is_empty() || pattern.byte(0u64) != '/' { return false }
+    if pattern.byte(pattern.len() - 1u64) == ' ' { return false }
+    if has_header_control(pattern) { return false }
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        if !is_http_token_char(name.byte(i)) { return false }
+    }
+    if value.trim().is_empty() || has_header_control(value) { return false }
+    true
+}
+
+priv struct HeaderBlock {
+    pub pattern: str
+    pub pairs: Vec<(str, str)>
+}
+
+priv fn add_header_to_blocks(mut blocks: Vec<HeaderBlock>, pattern: str, name: str, value: str) {
+    for i in 0..blocks.len() {
+        if blocks[i].pattern == pattern {
+            for j in 0..blocks[i].pairs.len() {
+                if web.eq_ci(blocks[i].pairs[j].0, name) {
+                    blocks[i].pairs[j] = (name.clone(), value.clone())
+                    return
+                }
+            }
+            blocks[i].pairs.push((name.clone(), value.clone()))
+            return
+        }
+    }
+    blocks.push(HeaderBlock {
+        pattern: pattern.clone(),
+        pairs: [(name.clone(), value.clone())],
+    })
+}
+
+/// Renders a host-neutral `_headers` file (supported by Cloudflare Pages/Workers, Netlify, etc.).
+/// When `include_defaults` is true, starts with the standard security, immutable `/assets/*`,
+/// and `/*.wasm` rules; custom `rules` are grouped by pattern and override matching header names
+/// case-insensitively.
+pub fn render_headers(include_defaults: bool, rules: [HeaderRule]) -> str {
+    if include_defaults && rules.is_empty() {
+        return cloudflare_headers()
+    }
+    let blocks: Vec<HeaderBlock> = []
+    if include_defaults {
+        add_header_to_blocks(mut blocks, "/*", "X-Content-Type-Options", "nosniff")
+        add_header_to_blocks(mut blocks, "/*", "Referrer-Policy", "strict-origin-when-cross-origin")
+        add_header_to_blocks(mut blocks, "/*", "X-Frame-Options", "DENY")
+        add_header_to_blocks(mut blocks, "/assets/*", "Cache-Control", "public, max-age=31536000, immutable")
+        // Only `/*.wasm` to avoid duplicate comma-joined Content-Type on Cloudflare; single-segment hosts can override via `Site.header`.
+        add_header_to_blocks(mut blocks, "/*.wasm", "Content-Type", "application/wasm")
+    }
+    for i in 0..rules.len() {
+        let r = rules[i]
+        if is_safe_header_rule(r.pattern, r.name, r.value) {
+            add_header_to_blocks(mut blocks, r.pattern, r.name, r.value)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..blocks.len() {
+        if i > 0u64 { out.push_byte('\n') }
+        out.push_str(blocks[i].pattern)
+        out.push_byte('\n')
+        for j in 0..blocks[i].pairs.len() {
+            let (k, v) = blocks[i].pairs[j]
+            out.push_str("  ")
+            out.push_str(k)
+            out.push_str(": ")
+            out.push_str(v)
+            out.push_byte('\n')
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn has_ascii_ctrl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+/// Resolves the `<loc>` URL for a sitemap entry.
+/// Honors an explicit same-origin `Head.canonical` (absolute matching `s.origin` or
+/// root-relative), skips cross-origin canonicals so the sitemap never lists another
+/// origin or a non-canonical mirror, and falls back to `s.canonical(p.route)` when
+/// unset or unsafe (since `web.Head` omits unsafe canonical URLs).
+priv fn resolve_sitemap_loc(s: Site, p: PageEntry) -> Option<str> {
+    if p.canonical.is_empty() || has_ascii_ctrl(p.canonical) {
+        return .Some(s.canonical(p.route))
+    }
+    let c = p.canonical.trim()
+    if c.is_empty() || !web.is_safe_url(c)
+        || web.starts_with_ci(c, "mailto:") || web.starts_with_ci(c, "tel:")
+    {
+        return .Some(s.canonical(p.route))
+    }
+    let orig = trim_trailing_slash(s.origin.trim())
+    if c.byte(0u64) == '/' {
+        if c.len() >= 2u64 && (c.byte(1u64) == '/' || c.byte(1u64) == '\\') {
+            return .None
+        }
+        return .Some("${orig}${c}")
+    }
+    if web.starts_with_ci(c, "https:") || web.starts_with_ci(c, "http:") {
+        if !orig.is_empty() && web.starts_with_ci(c, orig) {
+            if c.len() == orig.len() {
+                return .Some(orig)
+            }
+            let sep = c.byte(orig.len())
+            if sep == '/' || sep == '?' || sep == '#' {
+                let rest = c[orig.len()..c.len()]
+                return .Some("${orig}${rest}")
+            }
+        }
+        return .None
+    }
+    .Some(s.canonical(p.route))
+}
+
+priv fn render_sitemap(s: Site) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n")
+    let seen: Vec<str> = []
+    for i in 0..s.pages.len() {
+        let p = s.pages[i]
+        if !p.in_sitemap || p.out_rel == "404.html" { continue }
+        let .Some(loc) = resolve_sitemap_loc(s, p) else { continue }
+        let dup = for j in 0..seen.len() {
+            if seen[j] == loc { break true }
+        } else { false }
+        if dup { continue }
+        out.push_str("  <url><loc>")
+        web.push_escaped(mut out, loc)
+        out.push_str("</loc></url>\n")
+        seen.push(move loc)
+    }
+    out.push_str("</urlset>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn render_robots(s: Site) -> str {
+    if s.emit_sitemap && !s.origin.is_empty() {
+        let sm = s.canonical("/sitemap.xml")
+        "User-agent: *\nAllow: /\nSitemap: ${sm}\n"
+    } else {
+        "User-agent: *\nAllow: /\n"
+    }
+}
+
+priv fn render_manifest(
+    s: Site,
+    reports: Vec<PageReport>,
+    runtime_url: str,
+    tap_url: str,
+    boot_url: str,
+    runtime_js: ByteSize,
+    lazy_js: ByteSize,
+    user_js: ByteSize,
+    wasm: ByteSize,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"base_path\": ")
+    std.json.push_str(mut out, s.base_path)
+    out.push_str(",\n  \"runtime\": ")
+    std.json.push_str(mut out, runtime_url)
+    out.push_str(",\n  \"tap_runtime\": ")
+    std.json.push_str(mut out, tap_url)
+    out.push_str(",\n  \"boot_runtime\": ")
+    std.json.push_str(mut out, boot_url)
+    out.push_str(",\n  \"bytes\": {\"runtime_js\":")
+    push_size_json(mut out, runtime_js)
+    out.push_str(",\"lazy_js\":")
+    push_size_json(mut out, lazy_js)
+    out.push_str(",\"user_js\":")
+    push_size_json(mut out, user_js)
+    out.push_str(",\"wasm\":")
+    push_size_json(mut out, wasm)
+    out.push_str("},\n  \"assets\": {\n")
+    for i in 0..s.assets.len() {
+        let a = s.assets[i]
+        out.push_str("    ")
+        std.json.push_str(mut out, a.logical)
+        out.push_str(": ")
+        std.json.push_str(mut out, a.url)
+        if i + 1u64 < s.assets.len() { out.push_byte(',') }
+        out.push_byte('\n')
+    }
+    out.push_str("  },\n  \"pages\": [\n")
+    for i in 0..reports.len() {
+        let p = reports[i]
+        out.push_str("    {\"route\":")
+        std.json.push_str(mut out, p.route)
+        out.push_str(",\"file\":")
+        std.json.push_str(mut out, p.out_rel)
+        out.push_str(",\"tier\":")
+        out.push_u64(p.tier.rank().to_u64())
+        out.push_str(",\"html_bytes\":")
+        out.push_u64(p.html_bytes)
+        out.push_str(",\"js_bytes\":")
+        out.push_u64(p.js_bytes)
+        out.push_str(",\"runtime_js_bytes\":")
+        out.push_u64(p.runtime_js.raw)
+        out.push_str(",\"lazy_js_bytes\":")
+        out.push_u64(p.lazy_js.raw)
+        out.push_str(",\"user_js_bytes\":")
+        out.push_u64(p.user_js.raw)
+        out.push_str(",\"wasm_bytes\":")
+        out.push_u64(p.wasm.raw)
+        out.push_str(",\"islands\":")
+        out.push_u64(p.island_count)
+        out.push_byte('}')
+        if i + 1u64 < reports.len() { out.push_byte(',') }
+        out.push_byte('\n')
+    }
+    out.push_str("  ]\n}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(if s.len() > width { s.len() } else { width })
+    out.push_str(s)
+    let i = s.len()
+    while i < width { out.push_byte(' '); i += 1u64 }
+    std.text.from_utf8_lossy(out.view_of())
+}

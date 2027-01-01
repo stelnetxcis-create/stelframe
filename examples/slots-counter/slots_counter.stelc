@@ -1,0 +1,55 @@
+/// Minimal VDOM-free `wasm32-unknown-unknown` counter island built on `web.slots`.
+/// Uses `Template.trusted_static` and `Instance.set_text_i64` so neither `Template.Builder`
+/// (UTF-8 validation / URL safety) nor `std.text.push_i64` (SWAR / digit tables) is linked.
+namespace slots_counter
+
+priv const COUNTER_HTML: str = "<div class=\"counter\"><button class=\"counter__btn\" aria-label=\"Decrement\">-</button><span class=\"counter__val\">0</span><button class=\"counter__btn\" aria-label=\"Increment\">+</button></div>"
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Dec
+    Inc
+}
+
+@derive(Copy)
+pub struct State {
+    pub count: i64
+    priv inst: web.slots.Instance
+}
+
+priv fn dec_slot() -> web.slots.ElementSlot { web.slots.ElementSlot.from_offset(1u32) }
+priv fn val_slot() -> web.slots.TextSlot { web.slots.TextSlot.from_offset(2u32) }
+priv fn inc_slot() -> web.slots.ElementSlot { web.slots.ElementSlot.from_offset(3u32) }
+
+pub fn init(_props: [u8]) -> State {
+    State { count: 0i64, inst: web.slots.Instance.from_raw(0u32, 0u32) }
+}
+
+pub fn mount(mut s: State, mut arena: web.slots.Arena<Msg>) {
+    let paths: Vec<Vec<u32>> = [[0u32], [1u32, 0u32], [2u32]]
+    let tpl = web.slots.Template.trusted_static(1u32, COUNTER_HTML, move paths)
+    let no_ts: [web.slots.TextSlot; 0] = []
+    let no_tv: [str; 0] = []
+    let binds: [web.slots.Binding; 2] = [
+        arena.binding(dec_slot(), web.EV_CLICK, .Dec),
+        arena.binding(inc_slot(), web.EV_CLICK, .Inc),
+    ]
+    let inst = tpl.spawn(web.ROOT_ID, no_ts, no_tv, binds, mut arena)
+    if s.count != 0i64 {
+        inst.set_text_i64(val_slot(), s.count, mut arena.ops)
+    }
+    s.inst = inst
+}
+
+pub fn on_event(mut s: State, move msg: Msg, _ev: u8, _payload: [u8], mut arena: web.slots.Arena<Msg>) {
+    match msg {
+        .Dec => s.count -= 1i64,
+        .Inc => s.count += 1i64,
+    }
+    s.inst.set_text_i64(val_slot(), s.count, mut arena.ops)
+}
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.slots.dispatch<State, Msg>(init, mount, on_event, op, h, arg, input, mut out)
+}

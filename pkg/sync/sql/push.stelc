@@ -1,0 +1,68 @@
+/// One-call transactional push helpers built on `begin_push` and `PushTx`.
+namespace sync.sql
+
+/// Server decision for one unseen operation when `Op` is also the emitted event.
+@derive(Eq, Show)
+pub enum Verdict {
+    Accept
+    Refuse(str)
+}
+
+/// Applies `req` atomically inside one `sql.tx_write` when `Op` is also the emitted event.
+///
+/// Skips already-seen operations (`log.is_seen`), calls `decide` once per unseen operation,
+/// records accepted ops (emitting `[op.clone()]`) and refused ops, and finalizes via
+/// `PushTx.finish`. If `decide` fails, the entire transaction rolls back. Returning
+/// `.Refuse` still commits any domain writes `decide` already made in `tx`, so validate
+/// before writing (or use a savepoint for tentative changes).
+pub fn apply_push<Op: std.Json + std.Clone + std.Storable>(
+    room_id: str,
+    user: sync.UserId,
+    req: sync.PushRequest<Op>,
+    schema: u32,
+    o: StoreOptions = StoreOptions {},
+    decide: (mut sql.Tx, Op) -> Verdict fails E,
+) -> sync.PushOutcome needs { sql.Db } fails { sql.Error, sync.ServerError, BatchTooLarge, E } {
+    sql.tx_write { mut tx =>
+        let log = begin_push(tx, room_id, user, req, schema, o)?
+        for i in 0..req.ops.len() {
+            let oid = req.ops[i].id
+            if log.is_seen(oid) { continue }
+            match decide(mut tx, req.ops[i].op)? {
+                .Accept => log.record_accepted(tx, oid, [req.ops[i].op.clone()])?,
+                .Refuse(why) => log.record_rejected(tx, oid, why)?,
+            }
+        }
+        log.finish(tx)?
+    }?
+}
+
+/// Applies `req` atomically inside one `sql.tx_write` when emitted `Event` values differ from
+/// `Op` (or when one op emits zero or multiple events).
+///
+/// Skips already-seen operations (`log.is_seen`), calls `decide` once per unseen operation,
+/// records `.Ok(events)` as accepted and `.Err(reason)` as rejected, and finalizes via
+/// `PushTx.finish`. If `decide` fails, the entire transaction rolls back. Returning
+/// `.Err(reason)` still commits any domain writes `decide` already made in `tx`, so
+/// validate before writing (or use a savepoint for tentative changes).
+pub fn apply_push_events<Op: std.Storable, Event: std.Json>(
+    room_id: str,
+    user: sync.UserId,
+    req: sync.PushRequest<Op>,
+    schema: u32,
+    o: StoreOptions = StoreOptions {},
+    decide: (mut sql.Tx, Op) -> Result<Vec<Event>, str> fails E,
+) -> sync.PushOutcome needs { sql.Db } fails { sql.Error, sync.ServerError, BatchTooLarge, E } {
+    sql.tx_write { mut tx =>
+        let log = begin_push(tx, room_id, user, req, schema, o)?
+        for i in 0..req.ops.len() {
+            let oid = req.ops[i].id
+            if log.is_seen(oid) { continue }
+            match decide(mut tx, req.ops[i].op)? {
+                .Ok(events) => log.record_accepted(tx, oid, events)?,
+                .Err(why) => log.record_rejected(tx, oid, why)?,
+            }
+        }
+        log.finish(tx)?
+    }?
+}

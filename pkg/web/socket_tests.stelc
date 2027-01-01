@@ -1,0 +1,194 @@
+/// Unit tests for `pkg/web/socket.stelc` (`Subs.socket`, `SocketEvent`, and `Cmds.socket_*`).
+namespace web
+
+@derive(Eq, Show)
+priv enum WsTestMsg {
+    Root(SocketEvent)
+    Child(SocketEvent)
+}
+
+priv fn route_ws(key: str, payload: [u8]) -> Vec<WsTestMsg> {
+    let buf = Vec.with_capacity<u8>(payload.len())
+    for i in 0..payload.len() { buf.push(payload[i]) }
+    let sub = subs_route<WsTestMsg>(.Host { kind: HK_SOCKET, key: key.clone() }, move buf)
+    sub.socket("chat", "/ws") { move ev => .Root(move ev) }
+    sub.scope("panel", { move ev => .Child(move ev) }) { cs =>
+        cs.socket("chat", "/ws/panel") { move ev => move ev }
+    }
+    subs_finish_route(move sub)
+}
+
+test "Subs.socket encodes spec, sets wants_host, and strips unsafe URLs" {
+    let s = subs_collect<WsTestMsg>(false)
+    assert !s.core.wants_host
+    s.socket(
+        "chat",
+        " /ws/room?id=1 ",
+        protocols: ["v1.json", "v2.bin"],
+        reconnect: true,
+        reconnect_min_ms: 250u32,
+        reconnect_max_ms: 4_000u32,
+        max_queue: 16u32,
+    ) { move ev => .Root(move ev) }
+    assert s.core.wants_host
+    assert s.core.host_decls.len() == 1u64
+
+    let d = s.core.host_decls[0u64]
+    assert d.kind == HK_SOCKET
+    assert d.key == scoped_key("", "chat")
+
+    let r = WireIn.new(d.spec)
+    assert r.str()? == "chat"
+    assert r.str()? == "/ws/room?id=1"
+    assert r.u32()? == 2u32
+    assert r.str()? == "v1.json"
+    assert r.str()? == "v2.bin"
+    assert r.bool()?
+    assert r.u32()? == 250u32
+    assert r.u32()? == 4_000u32
+    assert r.u32()? == 16u32
+    assert r.remaining() == 0u64
+
+    // SSR sets wants_host for data-bw-feat="host" preloading without emitting decls.
+    let ssr = subs_collect<WsTestMsg>(true)
+    ssr.socket("chat", "wss://example.com/ws") { move ev => .Root(move ev) }
+    assert ssr.core.wants_host
+    assert ssr.core.host_decls.is_empty()
+
+    // URL safety validation.
+    assert is_safe_ws_url("/ws")
+    assert is_safe_ws_url("/")
+    assert is_safe_ws_url("ws://localhost:8080/ws")
+    assert is_safe_ws_url("WSS://example.com/stream")
+    assert !is_safe_ws_url("")
+    assert !is_safe_ws_url("   ")
+    assert !is_safe_ws_url("//evil.test/ws")
+    assert !is_safe_ws_url("/\\evil.test/ws")
+    assert !is_safe_ws_url("javascript:alert(1)")
+    assert !is_safe_ws_url("data:text/plain,hi")
+    assert !is_safe_ws_url("http://example.com/ws")
+    assert !is_safe_ws_url("https://example.com/ws")
+    assert !is_safe_ws_url("ws://")
+    assert !is_safe_ws_url("wss://")
+    assert !is_safe_ws_url("relative/ws")
+    assert !is_safe_ws_url("/ws\r\n")
+
+    let bad = subs_collect<WsTestMsg>(false)
+    bad.socket("b", "javascript:alert(1)") { move ev => .Root(move ev) }
+    let br = WireIn.new(bad.core.host_decls[0u64].spec)
+    assert br.str()? == "b"
+    assert br.str()? == ""
+}
+
+test "Subs.socket respects Subs.scope and diffs spec changes" {
+    let st = Store.new()
+    let s1 = subs_collect<WsTestMsg>(false)
+    s1.socket("chat", "/ws") { move ev => .Root(move ev) }
+    s1.scope("panel", { move ev => .Child(move ev) }) { cs =>
+        cs.socket("chat", "/ws/panel") { move ev => move ev }
+    }
+    assert s1.core.host_decls.len() == 2u64
+    assert s1.core.host_decls[0u64].key != s1.core.host_decls[1u64].key
+
+    let o1 = OpBuffer.new()
+    emit_host_subs(mut st, s1.core.host_decls, mut o1)
+    let h1 = collect_host_ops(o1.encode())
+    assert h1.len() == 2u64
+    assert h1[0u64].0 == HC_SUB_SET && h1[1u64].0 == HC_SUB_SET
+
+    // Changing URL for the same key emits HC_SUB_DEL then HC_SUB_SET.
+    let s2 = subs_collect<WsTestMsg>(false)
+    s2.socket("chat", "/ws?v=2") { move ev => .Root(move ev) }
+    s2.scope("panel", { move ev => .Child(move ev) }) { cs =>
+        cs.socket("chat", "/ws/panel") { move ev => move ev }
+    }
+    let o2 = OpBuffer.new()
+    emit_host_subs(mut st, s2.core.host_decls, mut o2)
+    let h2 = collect_host_ops(o2.encode())
+    assert h2.len() == 2u64
+    assert h2[0u64].0 == HC_SUB_DEL && h2[1u64].0 == HC_SUB_SET
+
+    // Routing isolates root vs scoped child.
+    let tw = WireOut.new(); tw.u8(1u8); tw.str("hi")
+    let pl = tw.into_vec()
+    let root_msgs = route_ws(scoped_key("", "chat"), pl)
+    assert root_msgs == [.Root(.Text("hi"))]
+    let child_key = scoped_key(scoped_key("", "panel"), "chat")
+    let child_msgs = route_ws(child_key, pl)
+    assert child_msgs == [.Child(.Text("hi"))]
+}
+
+test "SocketEvent decodes all 5 variants strictly and rejects malformed payloads" {
+    let rk = scoped_key("", "chat")
+
+    let w_open = WireOut.new(); w_open.u8(0u8); w_open.str("v1.json")
+    assert route_ws(rk, w_open.into_vec()) == [.Root(.Open { protocol: "v1.json" })]
+
+    let w_text = WireOut.new(); w_text.u8(1u8); w_text.str("hello")
+    assert route_ws(rk, w_text.into_vec()) == [.Root(.Text("hello"))]
+
+    let w_bin = WireOut.new(); w_bin.u8(2u8); w_bin.bytes([1u8, 2u8, 255u8])
+    assert route_ws(rk, w_bin.into_vec()) == [.Root(.Binary([1u8, 2u8, 255u8]))]
+
+    let w_err = WireOut.new(); w_err.u8(3u8); w_err.str("socket error")
+    assert route_ws(rk, w_err.into_vec()) == [.Root(.Error("socket error"))]
+
+    let w_close = WireOut.new(); w_close.u8(4u8); w_close.u16(1006u16); w_close.str("drop"); w_close.bool(false)
+    assert route_ws(rk, w_close.into_vec()) == [.Root(.Closed { code: 1006u16, reason: "drop", clean: false })]
+
+    // Empty, unknown tag, and truncated payloads are dropped without dispatching.
+    let empty: [u8; 0] = []
+    assert route_ws(rk, empty).is_empty()
+    assert route_ws(rk, [9u8]).is_empty()
+    assert route_ws(rk, [0u8]).is_empty()
+    assert route_ws(rk, [0u8, 3u8, 0u8, 0u8, 0u8, 'a']).is_empty()
+    assert route_ws(rk, [1u8, 2u8, 0u8, 0u8, 0u8, 'x']).is_empty()
+    assert route_ws(rk, [2u8, 4u8, 0u8, 0u8, 0u8, 1u8, 2u8]).is_empty()
+    assert route_ws(rk, [3u8, 1u8, 0u8]).is_empty()
+    assert route_ws(rk, [4u8, 0xe8u8]).is_empty()
+    assert route_ws(rk, [4u8, 0xe8u8, 3u8, 0u8, 0u8, 0u8, 0u8]).is_empty()
+
+    // Non-boolean clean byte, invalid UTF-8, and trailing garbage are rejected.
+    assert route_ws(rk, [4u8, 0xe8u8, 3u8, 0u8, 0u8, 0u8, 0u8, 2u8]).is_empty()
+    assert route_ws(rk, [1u8, 1u8, 0u8, 0u8, 0u8, 0xffu8]).is_empty()
+    let w_trail = WireOut.new(); w_trail.u8(1u8); w_trail.str("ok"); w_trail.u8(0u8)
+    assert route_ws(rk, w_trail.into_vec()).is_empty()
+}
+
+test "Cmds.socket_send, socket_send_bytes, and socket_close encode OP_CMD_HOST" {
+    let c = Cmds.new<WsTestMsg>()
+    c.socket_send("chat", "ping")
+    c.socket_send_bytes("chat", [0xdeu8, 0xadu8, 0xbeu8, 0xefu8])
+    c.socket_close("chat")
+    c.socket_close("chat", 4001u16, "bye")
+
+    assert c.host.len() == 4u64
+
+    assert c.host[0u64].kind == HOST_CMD_EXT && c.host[0u64].id == HC_WS_SEND.to_u64()
+    let r0 = WireIn.new(c.host[0u64].body)
+    assert r0.str()? == "chat"
+    assert r0.u8()? == 0u8
+    assert r0.str()? == "ping"
+    assert r0.remaining() == 0u64
+
+    assert c.host[1u64].kind == HOST_CMD_EXT && c.host[1u64].id == HC_WS_SEND.to_u64()
+    let r1 = WireIn.new(c.host[1u64].body)
+    assert r1.str()? == "chat"
+    assert r1.u8()? == 1u8
+    assert r1.bytes()? == [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+    assert r1.remaining() == 0u64
+
+    assert c.host[2u64].kind == HOST_CMD_EXT && c.host[2u64].id == HC_WS_CLOSE.to_u64()
+    let r2 = WireIn.new(c.host[2u64].body)
+    assert r2.str()? == "chat"
+    assert r2.u16()? == 1000u16
+    assert r2.str()? == ""
+    assert r2.remaining() == 0u64
+
+    assert c.host[3u64].kind == HOST_CMD_EXT && c.host[3u64].id == HC_WS_CLOSE.to_u64()
+    let r3 = WireIn.new(c.host[3u64].body)
+    assert r3.str()? == "chat"
+    assert r3.u16()? == 4001u16
+    assert r3.str()? == "bye"
+    assert r3.remaining() == 0u64
+}

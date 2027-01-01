@@ -1,0 +1,161 @@
+/// Tests for `Cmds.load`, `Cmds.reload`, URL safety, `Cmds.scope` forwarding,
+/// `TestApp` recording, and BWOP v4 `OP_CMD_LOAD` / `OP_CMD_RELOAD` emission.
+namespace web
+
+@derive(Copy, Eq, Show, Default, Wire)
+priv struct NavState {
+    pub count: u32 = 0u32
+}
+
+@derive(Copy, Eq, Show)
+priv enum NavChildMsg {
+    Ping,
+}
+
+@derive(Eq, Show)
+priv enum NavMsg {
+    Load(str),
+    Reload,
+    Scoped(str),
+    Child(NavChildMsg),
+}
+
+priv fn nav_draw(_s: NavState, mut v: View<NavMsg>) {
+    v.div { _v => () }
+}
+
+priv fn nav_on(mut s: NavState, move m: NavMsg, mut c: Cmds<NavMsg>) {
+    match move m {
+        .Load(url) => c.load(url),
+        .Reload => c.reload(),
+        .Scoped(url) => {
+            c.scope({ move cm => NavMsg.Child(move cm) }) { cc =>
+                cc.load(url)
+                cc.load("javascript:alert(1)")
+                cc.reload()
+                cc.send(.Ping)
+            }
+        },
+        .Child(.Ping) => { s.count += 1u32 },
+    }
+}
+
+priv fn nav_app() -> App<NavState, NavMsg> {
+    App.new("nav", nav_draw, nav_on)
+}
+
+priv fn nav_mount(mut _s: NavState, _env: Env, mut c: Cmds<NavMsg>) {
+    c.load("  /after-save?ok=1#top ")
+    c.load("javascript:alert(1)")
+    c.load("//evil.example/x")
+    c.reload()
+}
+
+test "is_safe_load_url allows http(s) and relative URLs, rejects unsafe schemes and controls" {
+    let ok: [str; 10] = [
+        "/",
+        "/items/42?tab=diff#l10",
+        "  /trimmed  ",
+        "./next",
+        "../up",
+        "?page=2",
+        "#section",
+        "items/42",
+        "https://example.com/a?b=1#c",
+        "HTTP://127.0.0.1:8080/ok",
+    ]
+    for i in 0..ok.len() {
+        assert is_safe_load_url(ok[i])
+    }
+
+    let bad: [str; 18] = [
+        "",
+        "   ",
+        "javascript:alert(1)",
+        "JaVaScRiPt:alert(1)",
+        "  javascript:alert(1)",
+        "java\tscript:alert(1)",
+        "java\nscript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "DATA:text/plain,hi",
+        "vbscript:msgbox(1)",
+        "blob:https://example.com/1",
+        "file:///etc/passwd",
+        "mailto:a@example.com",
+        "tel:+15550100",
+        "http ://example.com",
+        "//evil.example/x",
+        "/\\evil.example/x",
+        "\\\\evil.example/x",
+    ]
+    for i in 0..bad.len() {
+        assert !is_safe_load_url(bad[i])
+    }
+
+    // Raw ASCII control bytes (NUL, CR, LF, DEL) are rejected even on relative paths.
+    let with_nul = std.text.from_utf8_lossy([0u8, '/'])
+    let with_cr = std.text.from_utf8_lossy(['/', 'a', 13u8, 10u8])
+    let with_del = std.text.from_utf8_lossy(['/', 'a', 127u8])
+    let lead_tab = std.text.from_utf8_lossy([9u8, '/', 'a'])
+    let lead_bs = std.text.from_utf8_lossy(['\\', 'a'])
+    assert !is_safe_load_url(with_nul)
+    assert !is_safe_load_url(with_cr)
+    assert !is_safe_load_url(with_del)
+    assert !is_safe_load_url(lead_tab)
+    assert !is_safe_load_url(lead_bs)
+}
+
+test "TestApp and Cmds.scope record Cmds.load and Cmds.reload and drop unsafe URLs" {
+    let t = TestApp.new(nav_app(), ())?
+    assert t.loads().is_empty()
+    assert t.reloads() == 0u64
+
+    t.send(.Load("  /repos/1 "))
+    t.send(.Load("javascript:alert(1)"))
+    t.send(.Load("data:text/html,x"))
+    t.send(.Load("vbscript:x"))
+    t.send(.Load("//evil.example"))
+    t.send(.Load("https://example.com/done"))
+    t.send(.Reload)
+    t.send(.Scoped("./child"))
+
+    assert t.loads() == ["/repos/1", "https://example.com/done", "./child"]
+    assert t.reloads() == 2u64
+    assert t.state().count == 1u32
+    assert t.navigations().is_empty()
+}
+
+test "web.host.dispatch emits OP_CMD_LOAD (40) and OP_CMD_RELOAD (41) in BWOP v4" {
+    assert web.internal.OP_CMD_LOAD == 40u8
+    assert web.internal.OP_CMD_RELOAD == 41u8
+
+    let app = nav_app().on_mount(nav_mount)
+    let empty: [u8; 0] = []
+    let buf: [u8; 4096] = [0u8; 4096]
+    let h = web.host.dispatch(app, web.internal.HOST_INIT, 0u64, 0u32, empty, mut buf)
+    let ow = WireOut.new()
+    ow.str("nav"); ow.u8(0u8); ow.bytes(empty)
+    assert web.host.dispatch(app, web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut buf) == 1u64
+
+    let cn = web.host.dispatch(app, web.internal.HOST_COMMIT, h, 1u32, empty, mut buf)
+    let patch = buf[0u64..cn].to_vec()
+    let r = WireIn.new(patch)
+    let _magic = r.u32()?; let _ver = r.u16()?; let _flags = r.u16()?
+    let _epoch = r.u32()?; let _count = r.u32()?
+    let body_len = r.u32()?.to_u64()
+    let str_len = r.u32()?.to_u64()
+    let body_end = web.internal.BWOP_HEADER_LEN + body_len
+    let strs = std.text.from_utf8_lossy(patch[body_end..(body_end + str_len)])
+
+    // Trailing ops: OP_CMD_LOAD (1B) + sref(off: 1B, len: 1B) + OP_CMD_RELOAD (1B) = 4 bytes.
+    // The two unsafe Cmds.load calls must not be emitted.
+    let expected = "/after-save?ok=1#top"
+    assert patch[body_end - 4u64] == web.internal.OP_CMD_LOAD
+    let off = patch[body_end - 3u64].to_u64()
+    let len = patch[body_end - 2u64].to_u64()
+    assert len == expected.len()
+    assert strs[off..(off + len)] == expected
+    assert patch[body_end - 1u64] == web.internal.OP_CMD_RELOAD
+    assert !strs.contains("javascript:")
+    assert !strs.contains("evil.example")
+}

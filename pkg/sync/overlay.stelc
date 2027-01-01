@@ -1,0 +1,472 @@
+/// Pure optimistic state overlay (`Overlay<S, Op>`) and the single-method [[Apply]] trait.
+namespace sync
+
+/// Total, pure state transition for an operation (optimistic prediction) or server event
+/// (authoritative fold).
+///
+/// Implementations MUST be total (missing rows are safe no-ops; never trap) and `Create`-style
+/// operations should be insert-only (never overwrite an existing row). When `Event == Op`, a
+/// caller writes only one `impl sync.Apply<S> for MyOp`.
+pub trait Apply<S> {
+    fn apply(item: Self, mut state: S)
+}
+
+/// One uncommitted operation stored in an [[Overlay]].
+@derive(Copy, Eq, std.Show)
+pub struct Pending<Op> {
+    pub id: OpId,
+    pub op: Op,
+    /// Used by standalone Rung 2 [[Overlay.confirm]] to record out-of-order acknowledgements
+    /// without folding them into `base` ahead of earlier unacknowledged operations.
+    pub acked: bool,
+}
+
+/// Pure optimistic overlay: `base` plus an ordered queue of `pending` operations and an eagerly
+/// maintained `cached` fold.
+///
+/// Invariant: `cached` is `.None` iff `pending` is empty. When `pending` is empty, [[Overlay.get]]
+/// returns a direct `view S` of `base` with zero clones and zero allocations; when non-empty,
+/// [[Overlay.get]] returns a direct `view S` of `cached` in O(1).
+@derive(Eq, std.Show)
+pub struct Overlay<S, Op> {
+    priv base: S,
+    priv pending: Vec<Pending<Op>>,
+    priv cached: Option<S>,
+    priv next_id: u64,
+    priv needs_refresh: bool,
+}
+
+/// Creates a new empty [[Overlay]] wrapping `base` with `OpId`s starting at `1`.
+pub fn Overlay.new<S, Op>(move base: S) -> Overlay<S, Op> {
+    Overlay {
+        base,
+        pending: [],
+        cached: .None,
+        next_id: 1u64,
+        needs_refresh: false,
+    }
+}
+
+/// Returns the optimistic state as an O(1) borrowed view (0 clones when `pending` is empty and
+/// 0 clones on repeated calls in `draw()`).
+@inline
+pub fn Overlay.get<S, Op>(o: Overlay<S, Op>) -> view S from { o } {
+    if o.cached is .Some(c) {
+        c
+    } else {
+        o.base
+    }
+}
+
+/// Returns the confirmed `base` state as a borrowed view.
+@inline
+pub fn Overlay.base<S, Op>(o: Overlay<S, Op>) -> view S from { o } {
+    o.base
+}
+
+/// Returns `true` when there are no pending operations.
+@inline
+pub fn Overlay.is_empty<S, Op>(o: Overlay<S, Op>) -> bool {
+    o.pending.is_empty()
+}
+
+/// Returns the number of pending operations.
+@inline
+pub fn Overlay.len<S, Op>(o: Overlay<S, Op>) -> u64 {
+    o.pending.len()
+}
+
+/// Returns `true` when an optimistic `cached` copy is currently materialized.
+@inline
+pub fn Overlay.has_cached<S, Op>(o: Overlay<S, Op>) -> bool {
+    o.cached.is_some()
+}
+
+/// Returns `true` when standalone Rung 2 out-of-order confirmations or rejections suggest
+/// refreshing authoritative `base` from the server.
+@inline
+pub fn Overlay.needs_refresh<S, Op>(o: Overlay<S, Op>) -> bool {
+    o.needs_refresh
+}
+
+/// Clears the [[Overlay.needs_refresh]] flag.
+@inline
+pub fn Overlay.clear_refresh<S, Op>(mut o: Overlay<S, Op>) {
+    o.needs_refresh = false
+}
+
+/// Borrows the ordered slice of pending operations.
+@inline
+pub fn Overlay.pending_view<S, Op>(o: Overlay<S, Op>) -> [Pending<Op>] from { o } {
+    o.pending.view_of()
+}
+
+/// Returns the next [[OpId]] that [[Overlay.push]] will assign.
+@inline
+pub fn Overlay.next_op_id<S, Op>(o: Overlay<S, Op>) -> OpId {
+    OpId { raw: o.next_id }
+}
+
+/// Recomputes `o.cached` from `o.base` and `o.pending` (`.None` when `o.pending` is empty).
+priv fn refold<S: std.Clone, Op: Apply<S>>(mut o: Overlay<S, Op>) {
+    if o.pending.is_empty() {
+        o.cached = .None
+        return
+    }
+    let next: S = o.base.clone()
+    for i in 0u64..o.pending.len() {
+        Apply.apply(o.pending[i].op, mut next)
+    }
+    o.cached = .Some(move next)
+}
+
+/// Removes the first `count` elements from `v`, preserving the order of the rest.
+priv fn drop_prefix<T: std.Storable>(mut v: Vec<T>, count: u64) {
+    if count == 0u64 {
+        return
+    }
+    if count >= v.len() {
+        v.clear()
+        return
+    }
+    let old: Vec<T> = std.mem.replace(mut v, [])
+    let keep: Vec<T> = Vec.with_capacity(old.len() - count)
+    let rev: Vec<T> = old
+    rev.reverse()
+    let idx: u64 = 0u64
+    while rev.len() > 0u64 {
+        let item: T = try { rev.pop()? } catch { std.NotFound {} => break }
+        if idx >= count {
+            keep.push(move item)
+        }
+        idx += 1u64
+    }
+    v = move keep
+}
+
+/// Appends a new optimistic operation, assigns a monotonic [[OpId]], and incrementally updates
+/// the cached view (cloning `base` only on the `0 -> 1` transition).
+pub fn Overlay.push<S: std.Clone + std.Storable, Op: Apply<S>>(mut o: Overlay<S, Op>, move op: Op) -> OpId {
+    let id: OpId = OpId { raw: o.next_id }
+    o.next_id += 1u64
+    let prev_cached: Option<S> = std.mem.replace(mut o.cached, .None)
+    let next: S = match prev_cached {
+        .Some(c) => c,
+        .None => o.base.clone(),
+    }
+    Apply.apply(op, mut next)
+    o.cached = .Some(move next)
+    o.pending.push(Pending { id, op: move op, acked: false })
+    id
+}
+
+/// Folds the contiguous `acked` prefix of `o.pending` into `o.base` and removes it.
+///
+/// Because `fold(fold(base, prefix), rest) == fold(base, prefix ++ rest)`, an existing `cached`
+/// stays valid whenever `rest` is non-empty; when `rest` is empty, `cached` is dropped to `.None`.
+priv fn drain_acked_prefix<S, Op: Apply<S> + std.Storable>(mut o: Overlay<S, Op>) -> u64 {
+    let count: u64 = 0u64
+    while count < o.pending.len() && o.pending[count].acked {
+        Apply.apply(o.pending[count].op, mut o.base)
+        count += 1u64
+    }
+    if count > 0u64 {
+        drop_prefix(mut o.pending, count)
+        if o.pending.is_empty() {
+            o.cached = .None
+        }
+    }
+    count
+}
+
+/// Prefix-only confirmation for standalone REST / Rung 2 usage.
+///
+/// Marks `id` as acknowledged. If an earlier unacknowledged operation is still pending, `id` is
+/// NOT folded into `base` ahead of it, and `needs_refresh` is set to `true`. Only the contiguous
+/// acknowledged prefix starting at index `0` folds into `base`.
+///
+/// Returns `true` if `id` was found in `pending`.
+pub fn Overlay.confirm<S, Op: Apply<S> + std.Storable>(mut o: Overlay<S, Op>, id: OpId) -> bool {
+    let found: Option<u64> = .None
+    for i in 0u64..o.pending.len() {
+        if o.pending[i].id == id {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else {
+        return false
+    }
+    o.pending[idx].acked = true
+    if idx > 0u64 {
+        o.needs_refresh = true
+    }
+    let _ = drain_acked_prefix(mut o)
+    true
+}
+
+/// Removes `id` for standalone REST / Rung 2 failure handling.
+///
+/// If a later pending operation was already marked `acked`, sets `needs_refresh = true` and folds
+/// any newly-contiguous `acked` prefix into `base`, then re-folds `cached`.
+pub fn Overlay.reject<S: std.Clone, Op: Apply<S> + std.Storable>(mut o: Overlay<S, Op>, id: OpId) -> Option<Op> {
+    let removed: Option<Op> = remove_pending_by_id(mut o.pending, id)
+    if removed.is_none() {
+        return .None
+    }
+    let any_acked: bool = for i in 0u64..o.pending.len() {
+        if o.pending[i].acked {
+            break true
+        }
+    } else { false }
+    if any_acked {
+        o.needs_refresh = true
+        let _ = drain_acked_prefix(mut o)
+    }
+    refold(mut o)
+    removed
+}
+
+priv fn remove_pending_by_id<Op: std.Storable>(mut pending: Vec<Pending<Op>>, id: OpId) -> Option<Op> {
+    let has: bool = for i in 0u64..pending.len() {
+        if pending[i].id == id {
+            break true
+        }
+    } else { false }
+    if !has {
+        return .None
+    }
+    let old: Vec<Pending<Op>> = std.mem.replace(mut pending, [])
+    let keep: Vec<Pending<Op>> = Vec.with_capacity(old.len() - 1u64)
+    let rev: Vec<Pending<Op>> = old
+    rev.reverse()
+    let found: Option<Op> = .None
+    while rev.len() > 0u64 {
+        let item: Pending<Op> = try { rev.pop()? } catch { std.NotFound {} => break }
+        if found.is_none() && item.id == id {
+            let Pending { op, .. } = move item
+            found = .Some(move op)
+        } else {
+            keep.push(move item)
+        }
+    }
+    pending = move keep
+    found
+}
+
+/// Removes the pending operation with `id` without mutating `base`, and re-folds `cached`.
+///
+/// Used by [[Room]] when an explicit server rejection arrives.
+pub fn Overlay.drop_id<S: std.Clone, Op: Apply<S> + std.Storable>(mut o: Overlay<S, Op>, id: OpId) -> Option<Op> {
+    let removed: Option<Op> = remove_pending_by_id(mut o.pending, id)
+    if removed.is_some() {
+        refold(mut o)
+    }
+    removed
+}
+
+/// Removes all pending operations with `id.raw <= through` without mutating `base`, and re-folds
+/// `cached`. Returns the number of removed operations.
+pub fn Overlay.drop_through<S: std.Clone, Op: Apply<S> + std.Storable>(mut o: Overlay<S, Op>, through: u64) -> u64 {
+    let count: u64 = 0u64
+    while count < o.pending.len() && o.pending[count].id.raw <= through {
+        count += 1u64
+    }
+    if count > 0u64 {
+        drop_prefix(mut o.pending, count)
+        refold(mut o)
+    }
+    count
+}
+
+/// Replaces `base`, clears `needs_refresh`, and re-folds `cached` over remaining pending ops.
+pub fn Overlay.replace_base<S: std.Clone, Op: Apply<S>>(mut o: Overlay<S, Op>, move new_base: S) {
+    o.base = move new_base
+    o.needs_refresh = false
+    refold(mut o)
+}
+
+/// Replaces `base`, drops all pending ops with `id.raw <= through`, clears `needs_refresh`, and
+/// re-folds `cached` in a single pass.
+pub fn Overlay.settle_snapshot<S: std.Clone, Op: Apply<S> + std.Storable>(
+    mut o: Overlay<S, Op>,
+    move new_base: S,
+    through: u64,
+) -> u64 {
+    o.base = move new_base
+    o.needs_refresh = false
+    let count: u64 = 0u64
+    while count < o.pending.len() && o.pending[count].id.raw <= through {
+        count += 1u64
+    }
+    if count > 0u64 {
+        drop_prefix(mut o.pending, count)
+    }
+    refold(mut o)
+    count
+}
+
+/// Applies `events` in order to `base` and re-folds `cached` once.
+pub fn Overlay.apply_to_base<S: std.Clone, Op: Apply<S>, E: Apply<S>>(
+    mut o: Overlay<S, Op>,
+    events: [E],
+) {
+    if events.len() == 0u64 {
+        return
+    }
+    for i in 0u64..events.len() {
+        Apply.apply(events[i], mut o.base)
+    }
+    refold(mut o)
+}
+
+/// Applies stamped events with `after_seq < ev.seq <= up_to_seq` to `base`, drops all pending ops
+/// with `id.raw <= through`, and re-folds `cached` at most once.
+pub fn Overlay.settle_changes<S: std.Clone, Op: Apply<S> + std.Storable, E: Apply<S>>(
+    mut o: Overlay<S, Op>,
+    events: [StampedEvent<E>],
+    after_seq: u64,
+    up_to_seq: u64,
+    through: u64,
+) -> u64 {
+    let changed: bool = false
+    for i in 0u64..events.len() {
+        let seq: u64 = events[i].seq
+        if seq > after_seq && seq <= up_to_seq {
+            Apply.apply(events[i].event, mut o.base)
+            changed = true
+        }
+    }
+    let count: u64 = 0u64
+    while count < o.pending.len() && o.pending[count].id.raw <= through {
+        count += 1u64
+    }
+    if count > 0u64 {
+        drop_prefix(mut o.pending, count)
+        changed = true
+    }
+    if changed {
+        refold(mut o)
+    }
+    count
+}
+
+/// Clones up to `cap` pending operations with `id.raw > after_id` into an owned push batch.
+pub fn Overlay.collect_after<S, Op: std.Clone + std.Storable>(
+    o: Overlay<S, Op>,
+    after_id: u64,
+    cap: u64,
+) -> Vec<PushOp<Op>> from {} {
+    Overlay.collect_range(o, after_id, std.u64.MAX, cap)
+}
+
+/// Clones up to `cap` pending operations with `after_id < id.raw <= max_id` into an owned push batch.
+pub fn Overlay.collect_range<S, Op: std.Clone + std.Storable>(
+    o: Overlay<S, Op>,
+    after_id: u64,
+    max_id: u64,
+    cap: u64,
+) -> Vec<PushOp<Op>> from {} {
+    let out: Vec<PushOp<Op>> = []
+    for i in 0u64..o.pending.len() {
+        let raw: u64 = o.pending[i].id.raw
+        if raw > max_id {
+            break
+        }
+        if raw > after_id {
+            if o.pending.get_cloned(i) is .Some(p) {
+                let Pending { id, op, .. } = move p
+                out.push(PushOp { id: id.raw, op: move op })
+                if out.len() >= cap {
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Drops the head pending op (if any) and re-numbers all remaining pending ops starting from `1`
+/// (used by [[Room.discard_head]] alongside a fresh [[ClientId]] so no sequence gap is sent).
+pub fn Overlay.discard_head_and_renumber<S: std.Clone, Op: Apply<S> + std.Storable>(
+    mut o: Overlay<S, Op>,
+    drop_after_through: u64,
+) -> Option<Pending<Op>> {
+    // First remove any already-pushed-and-accepted ops? No: caller keeps only ops with
+    // `id.raw > drop_after_through` and discards the first such op; already-accepted ops
+    // (`id.raw <= drop_after_through`) are dropped because the caller immediately pulls them.
+    let old: Vec<Pending<Op>> = std.mem.replace(mut o.pending, [])
+    let rev: Vec<Pending<Op>> = old
+    rev.reverse()
+    let keep: Vec<Pending<Op>> = []
+    let discarded: Option<Pending<Op>> = .None
+    let next: u64 = 1u64
+    while rev.len() > 0u64 {
+        let item: Pending<Op> = try { rev.pop()? } catch { std.NotFound {} => break }
+        if item.id.raw <= drop_after_through {
+            continue
+        }
+        if discarded.is_none() {
+            discarded = .Some(move item)
+        } else {
+            let Pending { op, .. } = move item
+            keep.push(Pending { id: OpId { raw: next }, op: move op, acked: false })
+            next += 1u64
+        }
+    }
+    o.pending = move keep
+    o.next_id = next
+    refold(mut o)
+    discarded
+}
+
+/// Renumbers all remaining pending operations sequentially starting at `start_id` (clearing
+/// `acked`) and sets `next_id` to `start_id + pending.len()` (or `start_id` when empty).
+///
+/// Used by [[Room]] after adopting a snapshot from a new server lineage (`gen` change) so
+/// surviving pending operations and subsequent submissions stay contiguous after `through`.
+pub fn Overlay.renumber_from<S, Op>(mut o: Overlay<S, Op>, start_id: u64) {
+    let next: u64 = start_id
+    for i in 0u64..o.pending.len() {
+        o.pending[i].id = OpId { raw: next }
+        o.pending[i].acked = false
+        next += 1u64
+    }
+    o.next_id = next
+}
+
+/// Ensures `next_id` stays strictly greater than `through` (saturating at `u64` max).
+pub fn Overlay.ensure_next_id_after<S, Op>(mut o: Overlay<S, Op>, through: u64) {
+    let floor: u64 = through.saturating_add(1u64)
+    if o.next_id < floor {
+        o.next_id = floor
+    }
+}
+
+/// Reconciles pending `OpId`s after restoring a persisted snapshot once the first `Pull` returns
+/// the server's `through` watermark (caller passes `floor = max(through, pushed_through)` and has
+/// already dropped restored ops with `id <= min(through, restored_max_op_id)`).
+///
+/// Surviving restored ops (`id <= restored_max_op_id`) keep their original `OpId`s for idempotent
+/// deduplication; post-restore ops (`id > restored_max_op_id`) are renumbered contiguously starting
+/// at `max(floor, max_surviving_restored_id) + 1`, and `next_id` is set to the next free ID.
+pub fn Overlay.reconcile_after_restore<S, Op>(
+    mut o: Overlay<S, Op>,
+    restored_max_op_id: u64,
+    floor: u64,
+) {
+    let cursor: u64 = floor
+    for i in 0u64..o.pending.len() {
+        let raw: u64 = o.pending[i].id.raw
+        if raw <= restored_max_op_id {
+            if raw > cursor {
+                cursor = raw
+            }
+        } else {
+            cursor = cursor.saturating_add(1u64)
+            o.pending[i].id = OpId { raw: cursor }
+            o.pending[i].acked = false
+        }
+    }
+    o.next_id = cursor.saturating_add(1u64)
+}

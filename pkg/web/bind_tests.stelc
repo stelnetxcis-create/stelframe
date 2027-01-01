@@ -1,0 +1,744 @@
+/// Tests for v4.2a: `Cell` / `PathCell` / `TextCell` output channels, `App.tick`, `Frame`,
+/// `PathWriter` (`std.Tape` PBT + zero-alloc warm path), reduced-motion `Lane` policy,
+/// HMR `HOST_RESTORE` re-binding, `View.on_hover` / `When.Hover`, and latched `SpringSlot` direction.
+namespace web
+
+// ── Encoded BWOP v4 frame decoder (ASCII string arena, test-only) ────────────
+
+priv struct DecodedFrame {
+    pub epoch: u32
+    pub count: u32
+    pub styles: Vec<(u32, str, str)>
+    pub paths: Vec<(u32, u8, str)>
+    pub texts: Vec<(u32, str)>
+    pub attrs: Vec<(u32, str, str)>
+    pub need_frame: Option<bool>
+    pub need_commit: bool
+}
+
+priv fn bt_sref(body: [u8], strs: [u8], mut p: u64) -> str {
+    let off = t_var(body, mut p).to_u64()
+    let len = t_var(body, mut p).to_u64()
+    if len == 0u64 { return "" }
+    std.text.from_utf8_lossy(strs[off..(off + len)])
+}
+
+priv fn decode_frame_ops(raw: [u8]) -> DecodedFrame {
+    let out = DecodedFrame {
+        epoch: 0u32, count: 0u32, styles: [], paths: [], texts: [], attrs: [],
+        need_frame: .None, need_commit: false,
+    }
+    if raw.len() < 24u64 { return out }
+    assert t_u32(raw, 0u64) == web.internal.BWOP_MAGIC
+    out.epoch = t_u32(raw, 8u64)
+    out.count = t_u32(raw, 12u64)
+    let ops_len = t_u32(raw, 16u64).to_u64()
+    let str_len = t_u32(raw, 20u64).to_u64()
+    let body = raw[24u64..(24u64 + ops_len)]
+    let strs = raw[(24u64 + ops_len)..(24u64 + ops_len + str_len)]
+    let p: u64 = 0u64
+    while p < body.len() {
+        let op = body[p]
+        p += 1u64
+        if op == web.internal.OP_SET_STYLE {
+            let id = t_u32(body, p); p += 4u64
+            let k = bt_sref(body, strs, mut p)
+            let v = bt_sref(body, strs, mut p)
+            out.styles.push((id, move k, move v))
+        } else if op == web.internal.OP_SET_PATH {
+            let id = t_u32(body, p); p += 4u64
+            let mode = body[p]; p += 1u64
+            let d = if mode == 0u8 { bt_sref(body, strs, mut p) } else { "" }
+            out.paths.push((id, mode, move d))
+        } else if op == web.internal.OP_SET_TEXT {
+            let id = t_u32(body, p); p += 4u64
+            let s = bt_sref(body, strs, mut p)
+            out.texts.push((id, move s))
+        } else if op == web.internal.OP_SET_ATTR {
+            let id = t_u32(body, p); p += 4u64
+            let k = bt_sref(body, strs, mut p)
+            let v = bt_sref(body, strs, mut p)
+            out.attrs.push((id, move k, move v))
+        } else if op == web.internal.OP_NEED_FRAME {
+            out.need_frame = .Some(body[p] == 1u8)
+            p += 1u64
+        } else if op == web.internal.OP_NEED_COMMIT {
+            out.need_commit = true
+        } else if op == web.internal.OP_CREATE_EL {
+            p += 4u64; let _ = bt_sref(body, strs, mut p); p += 8u64
+        } else if op == web.internal.OP_CREATE_TEXT {
+            p += 4u64; let _ = bt_sref(body, strs, mut p)
+        } else if op == web.internal.OP_APPEND {
+            p += 8u64
+        } else if op == web.internal.OP_REMOVE {
+            p += 4u64
+        } else if op == web.internal.OP_CLEAR_ROOT {
+            ()
+        } else if op == web.internal.OP_META_RESTORE {
+            p += 1u64; let _ = bt_sref(body, strs, mut p)
+        } else if op == web.internal.OP_SET_HANDLERS {
+            p += 4u64
+            let n = (body[p].to_u64()) | (body[p + 1u64].to_u64() << 8u64)
+            p += 2u64 + n * 10u64
+        } else if op == web.internal.OP_CMD_VISIBLE_SUB || op == web.internal.OP_CMD_ONLINE_SUB {
+            p += 1u64
+        } else {
+            assert false
+        }
+    }
+    out
+}
+
+priv fn enc_open(name: str, reduced: bool, props: [u8]) -> Vec<u8> {
+    let w = WireOut.new()
+    w.str(name)
+    w.u8(if reduced { 1u8 } else { 0u8 })
+    w.bytes(props)
+    w.into_vec()
+}
+
+priv fn enc_dt(dt: f32) -> Vec<u8> {
+    let w = WireOut.new()
+    w.f32(dt)
+    w.into_vec()
+}
+
+priv fn call_app<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>(
+    app: App<S, M, P>,
+    op: u32,
+    h: u64,
+    id: u32,
+    input: [u8],
+) -> Vec<u8> {
+    let buf = Vec.filled<u8>(8192u64, 0u8)
+    let n = web.host.dispatch(app, op, h, id, input, mut buf.slice_mut(0u64, 8192u64))
+    assert n <= 8192u64
+    buf.slice(0u64, n)
+}
+
+priv fn read_counter(box_id: u64) -> u32 {
+    if box_id == 0u64 { return 0u32 }
+    match std.hot.try_box_take<u32>(box_id) {
+        .Some(v) => {
+            let _ = std.hot.try_box_put<u32>(box_id, v)
+            v
+        },
+        .None => 0u32,
+    }
+}
+
+priv fn bump_counter(box_id: u64) {
+    if box_id == 0u64 { return }
+    if std.hot.try_box_take<u32>(box_id) is .Some(v) {
+        let _ = std.hot.try_box_put<u32>(box_id, v + 1u32)
+    }
+}
+
+// ── Sample ticking app ───────────────────────────────────────────────────────
+
+@derive(Copy, Eq, Show, Default, Wire)
+priv struct DropProps {
+    pub draw_box: u64 = 0u64
+}
+
+@derive(Eq, Show, Default, Wire)
+priv struct DropState {
+    pub draw_box: u64 = 0u64
+    pub step: u32 = 0u32
+    pub running: bool = true
+    pub show_extra: bool = false
+    pub want_redraw: bool = false
+    pub x: Cell = Cell.none()
+    pub y: Cell = Cell.none()
+    pub rot: Cell = Cell.none()
+    pub scale: Cell = Cell.none()
+    pub alpha: Cell = Cell.none()
+    pub glow: Cell = Cell.none()
+    pub drop_path: PathCell = PathCell.none()
+    pub label: TextCell = TextCell.none()
+    pub aria: TextCell = TextCell.none()
+}
+
+@derive(Copy, Eq, Show)
+priv enum DropMsg {
+    WakeQuiet
+    ToggleExtra
+}
+
+priv fn drop_init(move p: DropProps) -> DropState {
+    DropState {
+        draw_box: p.draw_box,
+        step: 0u32,
+        running: true,
+        show_extra: false,
+        want_redraw: false,
+        x: Cell.named("x"),
+        y: Cell.named("y"),
+        rot: Cell.named("rot"),
+        scale: Cell.named("scale"),
+        alpha: Cell.named("alpha"),
+        glow: Cell.named("glow"),
+        drop_path: PathCell.named("drop"),
+        label: TextCell.named("label"),
+        aria: TextCell.named("aria"),
+    }
+}
+
+priv fn drop_on(mut s: DropState, move msg: DropMsg, mut c: Cmds<DropMsg>) {
+    match msg {
+        .WakeQuiet => {
+            s.running = true
+            c.skip_draw()
+        },
+        .ToggleExtra => {
+            s.show_extra = !s.show_extra
+        },
+    }
+}
+
+priv fn drop_listen(_s: DropState, mut sub: Subs<DropMsg>) {
+    sub.visible { _on => .WakeQuiet }
+    sub.online { _on => .ToggleExtra }
+}
+
+priv fn drop_tick(mut s: DropState, _dt: f32, mut f: Frame) -> bool {
+    if !s.running { return false }
+    s.step += 1u32
+    if s.step == 1u32 {
+        f.set(s.x, 12.5)
+        assert f.get(s.x) == .Some(12.5) // sync read-after-set
+        f.set(s.y, -4.25)
+        f.set(s.rot, 15.0)
+        f.set(s.scale, 1.25)
+        f.set(s.alpha, 0.5)
+        f.set(s.glow, 0.75)
+        f.path(s.drop_path) { p =>
+            p.move_to(0.0, 0.0)
+            p.line_to(10.5, 20.25)
+            p.quad_to(15.0, 25.0, 20.0, 20.0)
+            p.cubic_to(18.0, 10.0, 5.0, 5.0, 0.0, 0.0)
+            p.close()
+        }
+        f.set_text(s.label, "one")
+        f.set_text(s.aria, "50")
+        return true
+    }
+    if s.step == 2u32 {
+        // Identical writes must all be skipped (O(dirty) = 0 DOM ops).
+        f.set(s.x, 12.5)
+        f.set(s.alpha, 0.5)
+        f.path(s.drop_path) { p =>
+            p.move_to(0.0, 0.0)
+            p.line_to(10.5, 20.25)
+            p.quad_to(15.0, 25.0, 20.0, 20.0)
+            p.cubic_to(18.0, 10.0, 5.0, 5.0, 0.0, 0.0)
+            p.close()
+        }
+        f.set_text(s.label, "one")
+        return true
+    }
+    if s.step == 3u32 {
+        // Pause after restoring initial path and clearing opacity to identity.
+        f.path(s.drop_path) { p => p.restore_initial() }
+        f.set(s.alpha, 1.0)
+        s.running = false
+        return false
+    }
+    // Step 4+: woken up after pause.
+    f.set(s.alpha, 0.25)
+    f.path(s.drop_path) { p => p.clear() }
+    if s.want_redraw { f.request_draw() }
+    s.running = false
+    false
+}
+
+priv fn drop_draw(s: DropState, mut v: View<DropMsg>) {
+    bump_counter(s.draw_box)
+    v.div(class: "stage") { v =>
+        v.bind_cell(.X(.Px), s.x)
+        v.bind_cell(.Y(.Px), s.y)
+        v.bind_cell(.Rotate(.Deg), s.rot)
+        v.bind_cell(.Scale, s.scale)
+        v.bind_cell(.Opacity, s.alpha, .Fade)
+        v.bind_cell(.Style("--glow", .Raw), s.glow)
+        v.bind_attr("aria-valuenow", s.aria)
+        v.el("path") { v =>
+            v.attr("d", "M0 0Z")
+            v.bind_path(s.drop_path)
+        }
+        v.span { v =>
+            v.bind_text(s.label, "zero")
+        }
+        if s.show_extra {
+            v.span(class: "mirror") { v =>
+                v.bind_cell(.Opacity, s.alpha, .Fade)
+            }
+        }
+    }
+}
+
+priv fn drop_app() -> App<DropState, DropMsg, DropProps> {
+    App.from("drop", drop_init, drop_draw, drop_on)
+        .listen(drop_listen)
+        .tick(drop_tick)
+}
+
+// ── 1. Handle basics, domain separation, and Wire round-trip ─────────────────
+
+test "Cell, PathCell, and TextCell handles are distinct, indexed, and Wire-safe" {
+    assert Cell.none().is_none()
+    assert PathCell.none().is_none()
+    assert TextCell.none().is_none()
+    assert Cell.none().index(3u64).is_none()
+
+    let c = Cell.named("drop")
+    let p = PathCell.named("drop")
+    let tx = TextCell.named("drop")
+    assert !c.is_none() && !p.is_none() && !tx.is_none()
+    assert c.raw() != p.raw() && c.raw() != tx.raw() && p.raw() != tx.raw()
+    assert c.index(0u64) != c.index(1u64)
+    assert c.index(0u64) != c
+
+    let c2 = decode<Cell>(encode<Cell>(c)) ?? Cell.none()
+    let p2 = decode<PathCell>(encode<PathCell>(p)) ?? PathCell.none()
+    let tx2 = decode<TextCell>(encode<TextCell>(tx)) ?? TextCell.none()
+    assert c2 == c && p2 == p && tx2 == tx
+}
+
+// ── 2. App.tick lifecycle: skips draw(), coalesces, skips unchanged, pauses & wakes ──
+
+test "App.tick updates bound DOM without draw(), skips unchanged, pauses and wakes on skip_draw" {
+    let draw_box = std.hot.box_new(0u32)
+    let app = drop_app()
+    let empty: [u8; 0] = []
+    let scratch = Vec.filled<u8>(16u64, 0u8)
+    let h = web.host.dispatch(app, web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch.slice_mut(0u64, 16u64))
+    let props = encode<DropProps>(DropProps { draw_box })
+    let _ = call_app(app, web.internal.HOST_OPEN, h, 1u32, enc_open("drop", false, props))
+
+    let commit_raw = call_app(app, web.internal.HOST_COMMIT, h, 1u32, empty)
+    let commit = decode_frame_ops(commit_raw)
+    assert read_counter(draw_box) == 1u32
+    assert commit.need_frame == .Some(true)
+    let ep = commit.epoch
+
+    // Frame 1: emits coalesced transform, opacity, CSS var, SVG path, text, and attr; NO draw().
+    let f1 = decode_frame_ops(call_app(app, web.internal.HOST_FRAME, h, 1u32, enc_dt(0.016)))
+    assert read_counter(draw_box) == 1u32
+    assert f1.epoch == ep
+    assert f1.need_frame == .Some(true)
+    assert f1.styles.len() == 3u64
+    let saw_tf = false
+    let saw_op = false
+    let saw_glow = false
+    for i in 0..f1.styles.len() {
+        let (_id, k, v) = f1.styles[i]
+        if k == "transform" {
+            assert v == "translateX(12.5px) translateY(-4.25px) rotate(15deg) scale(1.250)"
+            saw_tf = true
+        } else if k == "opacity" {
+            assert v == "0.500"
+            saw_op = true
+        } else if k == "--glow" {
+            assert v == "0.75"
+            saw_glow = true
+        }
+    }
+    assert saw_tf && saw_op && saw_glow
+    assert f1.paths.len() == 1u64
+    assert f1.paths[0u64].1 == 0u8
+    assert f1.paths[0u64].2 == "M0 0L10.5 20.25Q15 25 20 20C18 10 5 5 0 0Z"
+    assert f1.texts.len() == 1u64 && f1.texts[0u64].1 == "one"
+    assert f1.attrs.len() == 1u64 && f1.attrs[0u64].1 == "aria-valuenow" && f1.attrs[0u64].2 == "50"
+
+    // Frame 2: identical writes -> 0 DOM ops, only OP_NEED_FRAME(true), NO draw().
+    let f2 = decode_frame_ops(call_app(app, web.internal.HOST_FRAME, h, 1u32, enc_dt(0.016)))
+    assert read_counter(draw_box) == 1u32
+    assert f2.styles.is_empty() && f2.paths.is_empty() && f2.texts.is_empty() && f2.attrs.is_empty()
+    assert f2.need_frame == .Some(true)
+
+    // Frame 3: restore_initial + opacity identity + return false -> OP_NEED_FRAME(false).
+    let f3 = decode_frame_ops(call_app(app, web.internal.HOST_FRAME, h, 1u32, enc_dt(0.016)))
+    assert read_counter(draw_box) == 1u32
+    assert f3.paths.len() == 1u64 && f3.paths[0u64].1 == 2u8
+    assert f3.styles.len() == 1u64 && f3.styles[0u64].1 == "opacity" && f3.styles[0u64].2 == ""
+    assert f3.need_frame == .Some(false)
+
+    // Idle frame while paused: returns empty bytes without invoking tick or draw.
+    let f_idle = call_app(app, web.internal.HOST_FRAME, h, 1u32, enc_dt(0.016))
+    assert f_idle.is_empty()
+    assert read_counter(draw_box) == 1u32
+
+    // Wake via IN_VISIBLE whose handler calls cmds.skip_draw(): schedules rAF without draw()!
+    let ev_vis: Vec<u8> = [web.internal.IN_VISIBLE, 1u8]
+    let wake = decode_frame_ops(call_app(app, web.internal.HOST_EVENT, h, 1u32, ev_vis))
+    assert read_counter(draw_box) == 1u32
+    assert wake.need_frame == .Some(true)
+
+    // Frame 4: runs again, emits opacity 0.250 + path clear (mode 1), then pauses.
+    let f4 = decode_frame_ops(call_app(app, web.internal.HOST_FRAME, h, 1u32, enc_dt(0.016)))
+    assert read_counter(draw_box) == 1u32
+    assert f4.styles.len() == 1u64 && f4.styles[0u64].2 == "0.250"
+    assert f4.paths.len() == 1u64 && f4.paths[0u64].1 == 1u8
+    assert f4.need_frame == .Some(false)
+
+    // Mounting a second node bound to `alpha` re-flushes the cached 0.250 in the commit!
+    let ev_onl: Vec<u8> = [web.internal.IN_ONLINE, 1u8]
+    let rebind = decode_frame_ops(call_app(app, web.internal.HOST_EVENT, h, 1u32, ev_onl))
+    assert read_counter(draw_box) == 2u32
+    let op_hits: u64 = 0u64
+    for i in 0..rebind.styles.len() {
+        if rebind.styles[i].1 == "opacity" && rebind.styles[i].2 == "0.250" { op_hits += 1u64 }
+    }
+    assert op_hits == 2u64
+
+    let _ = call_app(app, web.internal.HOST_CLOSE, h, 1u32, empty)
+    let _ = std.hot.try_box_drop<u32>(draw_box)
+}
+
+// ── 3. O(dirty) selective flush across many bound cells + request_draw ───────
+
+test "CellTable flushes only the dirty cell among 64 bound nodes and preserves order" {
+    let base = Cell.named("row")
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    v.div { v =>
+        for i in 0..64u64 {
+            v.span { v => v.bind_cell(.Opacity, base.index(i), .Fade) }
+        }
+        // Second node bound to row 7 to verify fan-out in draw() order.
+        v.span { v => v.bind_cell(.Opacity, base.index(7u64), .Fade) }
+    }
+    let View { core, .. } = v
+    let ViewCore { tree, store: st, .. } = core
+    let rec = Reconciler.new()
+    let ops = OpBuffer.new()
+    Reconciler.commit(mut rec, move tree, mut ops)
+    store_cells_rebuild_and_flush(mut st, rec.current, mut ops)
+
+    ops.clear(1u32)
+    let (f, bx) = frame_open(mut st)
+    f.set(base.index(7u64), 0.4)
+    f.request_draw()
+    let want_draw = frame_close(mut st, move f, bx, true, mut ops)
+    assert want_draw
+    let dec = decode_frame_ops(ops.encode())
+    assert dec.styles.len() == 2u64
+    assert dec.styles[0u64].0 < dec.styles[1u64].0 // exact draw() order
+    assert dec.styles[0u64].2 == "0.400" && dec.styles[1u64].2 == "0.400"
+}
+
+// ── 4. Reduced-motion Lane policy + unsafe attr/URL guard ────────────────────
+
+test "Cell reduced-motion obeys Lane rules and snap/restore_initial; bind_attr checks safety" {
+    let c_geo = Cell.named("geo")
+    let c_fade_op = Cell.named("fade_op")
+    let c_fade_x = Cell.named("fade_x")
+    let c_ess = Cell.named("ess")
+    let p_geo = PathCell.named("p_geo")
+    let p_ess = PathCell.named("p_ess")
+    let t_href = TextCell.named("href")
+
+    let st0 = Store.new()
+    st0.reduced_motion = true
+    let v = view_from_core<()>(ViewCore.new_render(move st0, false))
+    v.el("a") { v =>
+        v.bind_cell(.X(.Px), c_geo, .Geometry)
+        v.bind_cell(.Opacity, c_fade_op, .Fade)
+        v.bind_cell(.Style("--k", .Raw), c_fade_x, .Fade)
+        v.bind_cell(.Y(.Px), c_ess, .Essential)
+        v.bind_attr("onclick", t_href) // rejected -> Fault
+        v.bind_attr("href", t_href)
+        v.el("path") { v => v.bind_path(p_geo, .Geometry) }
+        v.el("path") { v => v.bind_path(p_ess, .Essential) }
+    }
+    assert v.core.faults.len() == 1u64
+    let View { core, .. } = v
+    let ViewCore { tree, store: st, .. } = core
+    let rec = Reconciler.new()
+    let ops = OpBuffer.new()
+    Reconciler.commit(mut rec, move tree, mut ops)
+    store_cells_rebuild_and_flush(mut st, rec.current, mut ops)
+
+    ops.clear(1u32)
+    let (f, bx) = frame_open(mut st)
+    assert f.reduced_motion()
+    f.set(c_geo, 50.0)      // suppressed (.Geometry)
+    f.set(c_fade_op, 0.3)   // allowed (.Fade + .Opacity)
+    f.set(c_fade_x, 0.9)    // suppressed (.Fade + non-opacity)
+    f.set(c_ess, 20.0)      // allowed (.Essential)
+    f.path(p_geo) { p => p.move_to(1.0, 2.0) } // suppressed (.Geometry)
+    f.path(p_ess) { p => p.move_to(3.0, 4.0) } // allowed (.Essential)
+    f.set_text(t_href, "javascript:alert(1)")  // blocked by is_safe_url
+    assert f.get(c_geo) == .Some(50.0)         // still readable in-memory
+    let _ = frame_close(mut st, move f, bx, true, mut ops)
+    let d1 = decode_frame_ops(ops.encode())
+    assert d1.styles.len() == 2u64
+    assert d1.styles[0u64].1 == "opacity" && d1.styles[0u64].2 == "0.300"
+    assert d1.styles[1u64].1 == "transform" && d1.styles[1u64].2 == "translateY(20px)"
+    assert d1.paths.len() == 1u64 && d1.paths[0u64].2 == "M3 4"
+    assert d1.attrs.is_empty()
+
+    // snap() and restore_initial() emit even under reduced motion; safe URL emits.
+    ops.clear(2u32)
+    let (f2, bx2) = frame_open(mut st)
+    f2.snap(c_geo, 100.0)
+    f2.path(p_geo) { p => p.restore_initial() }
+    f2.set_text(t_href, "/posts/stelc")
+    let _ = frame_close(mut st, move f2, bx2, true, mut ops)
+    let d2 = decode_frame_ops(ops.encode())
+    assert d2.styles.len() == 1u64
+    assert d2.styles[0u64].2 == "translateX(100px) translateY(20px)"
+    assert d2.paths.len() == 1u64 && d2.paths[0u64].1 == 2u8
+    assert d2.attrs.len() == 1u64 && d2.attrs[0u64].2 == "/posts/stelc"
+}
+
+// ── 5. HMR HOST_RESTORE re-binding ───────────────────────────────────────────
+
+test "HOST_RESTORE preserves Cell handles and re-binds cleanly to preserved dom_ids" {
+    let draw_box = std.hot.box_new(0u32)
+    let app = drop_app()
+    let empty: [u8; 0] = []
+    let scratch = Vec.filled<u8>(16u64, 0u8)
+    let h1 = web.host.dispatch(app, web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch.slice_mut(0u64, 16u64))
+    let props = encode<DropProps>(DropProps { draw_box })
+    let _ = call_app(app, web.internal.HOST_OPEN, h1, 1u32, enc_open("drop", false, props))
+    let _ = call_app(app, web.internal.HOST_COMMIT, h1, 1u32, empty)
+    let f1 = decode_frame_ops(call_app(app, web.internal.HOST_FRAME, h1, 1u32, enc_dt(0.016)))
+    let path_dom_id = f1.paths[0u64].0
+    assert path_dom_id != 0u32
+
+    let snap = call_app(app, web.internal.HOST_SNAPSHOT, h1, 1u32, empty)
+    assert !snap.is_empty()
+
+    // Restore into a brand-new InstanceTable (simulating Wasm HMR swap).
+    let h2 = web.host.dispatch(app, web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch.slice_mut(0u64, 16u64))
+    let rw = WireOut.new()
+    rw.str("drop")
+    rw.u8(0u8)
+    rw.bytes(props)
+    rw.bytes(snap)
+    let rmeta = call_app(app, web.internal.HOST_RESTORE, h2, 1u32, rw.into_vec())
+    assert !rmeta.is_empty() && rmeta[0u64] == 0u8 // state preserved
+
+    let rc = decode_frame_ops(call_app(app, web.internal.HOST_COMMIT, h2, 1u32, empty))
+    assert rc.need_frame == .Some(true)
+    let draws_after_restore = read_counter(draw_box)
+
+    // Next frame is step 2 (preserved from h1): writes to the exact same preserved dom_id!
+    let f2 = decode_frame_ops(call_app(app, web.internal.HOST_FRAME, h2, 1u32, enc_dt(0.016)))
+    assert read_counter(draw_box) == draws_after_restore
+    assert f2.paths.len() == 1u64
+    assert f2.paths[0u64].0 == path_dom_id
+    assert f2.paths[0u64].2 == "M0 0L10.5 20.25Q15 25 20 20C18 10 5 5 0 0Z"
+
+    let _ = call_app(app, web.internal.HOST_CLOSE, h1, 1u32, empty)
+    let _ = call_app(app, web.internal.HOST_CLOSE, h2, 1u32, empty)
+    let _ = std.hot.try_box_drop<u32>(draw_box)
+}
+
+// ── 6. PathWriter zero-alloc warm path & std.Tape PBT ────────────────────────
+
+@budget(max_heap_allocs: 0)
+priv fn write_path_no_alloc(mut w: PathWriter, x: f32, y: f32) {
+    w.buf.clear()
+    w.move_to(0.0, 0.0)
+    w.line_to(x, y)
+    w.quad_to(x * 0.5, y + 1.0, x + 2.0, y)
+    w.cubic_to(1.0, 2.0, 3.0, 4.0, 0.0, 0.0)
+    w.close()
+}
+
+test "PathWriter warm path performs zero heap allocations and cleans negative zero" {
+    let w = PathWriter { buf: std.bytes.Bytes.with_capacity(256u64), mode: 0u8 }
+    write_path_no_alloc(mut w, 12.34, -56.78)
+    write_path_no_alloc(mut w, -0.0, -0.001)
+    let s = std.text.from_utf8_lossy(w.buf.view_of())
+    assert s.starts_with("M0 0L0 0Q0 1 2 0C1 2 3 4 0 0Z")
+    assert !s.contains("-0 ")
+}
+
+priv fn draw_edge_f32(mut t: std.Tape) -> f32 {
+    match t.pick(8u64) {
+        0u64 => std.f32.NAN,
+        1u64 => std.f32.INFINITY,
+        2u64 => std.f32.NEG_INFINITY,
+        3u64 => std.f32.from_bits(0x8000_0000u32), // -0.0
+        4u64 => -0.0004,
+        5u64 => std.f32.MAX,
+        6u64 => std.f32.MIN,
+        _ => std.f32.from_bits(t.uint_span(0u64, 0xffff_ffffu64).to_u32()),
+    }
+}
+
+priv fn is_path_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9')
+        || b == '-' || b == '.' || b == ' '
+        || b == 'M' || b == 'L' || b == 'Q' || b == 'C' || b == 'Z'
+}
+
+test "tape: PathWriter never emits NaN, Inf, non-ASCII, or negative zero" (_seed: u64, mut t: std.Tape) {
+    let w = PathWriter { buf: std.bytes.Bytes.new(), mode: 0u8 }
+    let cmds = t.pick(12u64) + 1u64
+    for _i in 0..cmds {
+        match t.pick(5u64) {
+            0u64 => w.move_to(draw_edge_f32(mut t), draw_edge_f32(mut t)),
+            1u64 => w.line_to(draw_edge_f32(mut t), draw_edge_f32(mut t)),
+            2u64 => w.quad_to(draw_edge_f32(mut t), draw_edge_f32(mut t), draw_edge_f32(mut t), draw_edge_f32(mut t)),
+            3u64 => w.cubic_to(
+                draw_edge_f32(mut t), draw_edge_f32(mut t),
+                draw_edge_f32(mut t), draw_edge_f32(mut t),
+                draw_edge_f32(mut t), draw_edge_f32(mut t),
+            ),
+            _ => w.close(),
+        }
+    }
+    let bs = w.buf.view_of()
+    for i in 0..bs.len() {
+        assert is_path_byte(bs[i])
+        // Reject bare "-0" (i.e. '-' followed by '0' not followed by '.' or a digit).
+        if bs[i] == '-' && i + 1u64 < bs.len() && bs[i + 1u64] == '0' {
+            let has_frac = i + 2u64 < bs.len() && bs[i + 2u64] == '.'
+            assert has_frac
+        }
+    }
+}
+
+// ── 7. View.on_hover and When.Hover ──────────────────────────────────────────
+
+priv fn draw_hover_sample(mut v: View<u32>) {
+    v.div { v =>
+        v.on_hover(10u32, 20u32)
+        v.animate(.Scale, 1.1, AnimateOptions { when: .Hover })
+        v.on_click(99u32)
+    }
+}
+
+test "View.on_hover and When.Hover route enter/leave and keep sibling handler IDs aligned" {
+    let v0 = view_from_core<u32>(ViewCore.new_render(Store.new(), false))
+    draw_hover_sample(mut v0)
+    assert v0.core.faults.is_empty()
+    assert v0.core.store.springs.len() == 1u64
+    let sid = v0.core.store.springs[0u64].id
+    assert v0.core.store.springs[0u64].val.to == 1.0
+
+    let hs = v0.core.tree.handlers.clone()
+    assert hs.len() == 5u64
+    assert hs[0u64].ev_code == EV_POINTER_ENTER
+    assert hs[1u64].ev_code == EV_POINTER_LEAVE
+    assert hs[2u64].ev_code == EV_POINTER_ENTER
+    assert hs[3u64].ev_code == EV_POINTER_LEAVE
+    assert hs[4u64].ev_code == EV_CLICK
+
+    let View { core: c0, .. } = v0
+    let ViewCore { store: st, .. } = c0
+
+    // on_hover enter & leave + trailing on_click
+    let r_in = view_from_core<u32>(ViewCore.new_route(move st, .Dom { handler_id: hs[0u64].id, ev_code: EV_POINTER_ENTER }, []))
+    draw_hover_sample(mut r_in)
+    assert r_in.routed == [10u32]
+    let View { core: ci, .. } = r_in
+    let ViewCore { store: st, .. } = ci
+
+    let r_out = view_from_core<u32>(ViewCore.new_route(move st, .Dom { handler_id: hs[1u64].id, ev_code: EV_POINTER_LEAVE }, []))
+    draw_hover_sample(mut r_out)
+    assert r_out.routed == [20u32]
+    let View { core: co, .. } = r_out
+    let ViewCore { store: st, .. } = co
+
+    let r_clk = view_from_core<u32>(ViewCore.new_route(move st, .Dom { handler_id: hs[4u64].id, ev_code: EV_CLICK }, []))
+    draw_hover_sample(mut r_clk)
+    assert r_clk.routed == [99u32]
+    let View { core: cc, .. } = r_clk
+    let ViewCore { store: st, .. } = cc
+
+    // When.Hover enter -> target 1.1; leave -> target 1.0
+    let a_in = view_from_core<u32>(ViewCore.new_route(move st, .Dom { handler_id: hs[2u64].id, ev_code: EV_POINTER_ENTER }, []))
+    draw_hover_sample(mut a_in)
+    assert a_in.core.local_dirty
+    let View { core: cai, .. } = a_in
+    let ViewCore { store: st, .. } = cai
+    let v1 = view_from_core<u32>(ViewCore.new_render(move st, false))
+    draw_hover_sample(mut v1)
+    assert v1.core.store.springs[v1.core.store.spring_idx.lookup(sid) ?? 99u64].val.to == 1.1
+    let View { core: c1, .. } = v1
+    let ViewCore { store: st, .. } = c1
+
+    let a_out = view_from_core<u32>(ViewCore.new_route(move st, .Dom { handler_id: hs[3u64].id, ev_code: EV_POINTER_LEAVE }, []))
+    draw_hover_sample(mut a_out)
+    assert a_out.core.local_dirty
+    let View { core: cao, .. } = a_out
+    let ViewCore { store: st, .. } = cao
+    let v2 = view_from_core<u32>(ViewCore.new_render(move st, false))
+    draw_hover_sample(mut v2)
+    assert v2.core.store.springs[v2.core.store.spring_idx.lookup(sid) ?? 99u64].val.to == 1.0
+}
+
+// ── 8. Latched SpringSlot direction bit across bouncy overshoot ──────────────
+
+test "SpringSlot latches direction on target change and keeps it mid-overshoot" {
+    let bouncy = motion.Spring { duration: 0.35, bounce: 0.65 }
+    let sluggish = motion.Spring { duration: 0.9, bounce: 0.0 }
+    let tok = motion.Token { enter: bouncy, exit: sluggish }
+    let sid: u64 = 77u64
+    let st = Store.new()
+    Store.touch_spring(mut st, sid, 0.0, tok.enter, .Geometry, .None, is_follow: true)
+    Store.set_follow_token(mut st, sid, tok)
+    let tree = Tree.new()
+
+    // Initial measure snaps to 0, then retarget forward to 100 (uses bouncy enter).
+    let _ = apply_layout_measures(mut st, tree, 1u32, enc_measure(sid, 0.0))
+    let _ = apply_layout_measures(mut st, tree, 2u32, enc_measure(sid, 100.0))
+    assert !st.springs[0u64].moving_neg
+
+    let overshot_pos = false
+    for _i in 0..40u64 {
+        let _ = step_springs_frame(mut st, tree, 2u32, 0.016)
+        if st.springs[0u64].val.x > 100.0 {
+            overshot_pos = true
+            break
+        }
+    }
+    assert overshot_pos
+    // Re-measuring the same target (100) while x > 100 must NOT flip moving_neg!
+    let _ = apply_layout_measures(mut st, tree, 3u32, enc_measure(sid, 100.0))
+    assert !st.springs[0u64].moving_neg
+    assert active_spring(st.springs[0u64]) == bouncy
+    let exp = st.springs[0u64].val
+    let wrong = st.springs[0u64].val
+    let _ = motion.advance(mut exp, bouncy, 0.016, 0.002)
+    let _ = motion.advance(mut wrong, sluggish, 0.016, 0.002)
+    assert exp.x != wrong.x
+    let _ = step_springs_frame(mut st, tree, 3u32, 0.016)
+    assert st.springs[0u64].val.x == exp.x
+
+    // Reverse direction with bouncy exit: 100 -> 0 overshooting < 0 stays latched negative.
+    let tok_rev = motion.Token { enter: sluggish, exit: bouncy }
+    Store.set_follow_token(mut st, sid, tok_rev)
+    let _ = apply_layout_measures(mut st, tree, 4u32, enc_measure(sid, 0.0))
+    assert st.springs[0u64].moving_neg
+    let overshot_neg = false
+    for _i in 0..40u64 {
+        let _ = step_springs_frame(mut st, tree, 4u32, 0.016)
+        if st.springs[0u64].val.x < 0.0 {
+            overshot_neg = true
+            break
+        }
+    }
+    assert overshot_neg
+    let _ = apply_layout_measures(mut st, tree, 5u32, enc_measure(sid, 0.0))
+    assert st.springs[0u64].moving_neg
+    assert active_spring(st.springs[0u64]) == bouncy
+}
+
+// ── 9. TestApp.frame and SSR data-bw-feat="motion" ───────────────────────────
+
+test "TestApp.frame drives App.tick and View.mount advertises motion feature" {
+    let ta = TestApp.new(drop_app(), DropProps {})?
+    assert ta.frame(16.0)
+    assert ta.cell_value(Cell.named("x")) == .Some(12.5)
+    assert ta.frame(16.0)
+    assert !ta.frame(16.0)
+
+    let html = render_view<()> { v => v.mount(drop_app()) }
+    assert html.contains("data-bw-feat=\"motion,net\"")
+}

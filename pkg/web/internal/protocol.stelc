@@ -1,0 +1,93 @@
+/// Internal BWOP v4 wire constants and JS-to-Wasm host dispatch opcodes.
+/// Shared by `pkg/web`, `pkg/web/slots`, and wire-level tests; no stability promise.
+namespace web.internal
+
+pub const BWOP_MAGIC: u32 = 0x504f_5742u32 // "BWOP" LE
+pub const BWOP_VERSION: u16 = 4u16
+pub const BWOP_HEADER_LEN: u64 = 24u64
+
+pub const FLAG_UTF16_OFFSETS: u16 = 1u16
+pub const FLAG_NON_ASCII: u16 = 2u16
+pub const FLAG_HAS_BIN: u16 = 4u16
+pub const FLAG_POST_MOUNT: u16 = 8u16
+
+pub const OP_CREATE_EL: u8 = 1u8
+pub const OP_CREATE_TEXT: u8 = 2u8
+pub const OP_CREATE_HTML: u8 = 3u8
+pub const OP_APPEND: u8 = 4u8
+pub const OP_INSERT_BEFORE: u8 = 5u8
+pub const OP_REMOVE: u8 = 6u8
+pub const OP_SET_TEXT: u8 = 7u8
+pub const OP_SET_ATTR: u8 = 8u8
+pub const OP_DEL_ATTR: u8 = 9u8
+pub const OP_SET_PROP_STR: u8 = 10u8
+pub const OP_SET_PROP_BOOL: u8 = 11u8
+pub const OP_SET_HANDLERS: u8 = 12u8
+pub const OP_ADOPT_EL: u8 = 13u8
+pub const OP_ADOPT_TEXT: u8 = 14u8
+pub const OP_SET_STYLE: u8 = 15u8
+pub const OP_MEASURE_AIM: u8 = 16u8
+pub const OP_NEED_FRAME: u8 = 17u8
+pub const OP_CMD_FETCH: u8 = 18u8
+pub const OP_CMD_ABORT: u8 = 19u8
+pub const OP_CMD_SSE_OPEN: u8 = 20u8
+pub const OP_CMD_SSE_CLOSE: u8 = 21u8
+pub const OP_CMD_TIMER: u8 = 22u8
+pub const OP_CMD_TIMER_CANCEL: u8 = 23u8
+pub const OP_CMD_FOCUS: u8 = 24u8
+pub const OP_CMD_NAVIGATE: u8 = 25u8
+pub const OP_CMD_ROUTE_SUB: u8 = 26u8
+pub const OP_CLEAR_ROOT: u8 = 27u8
+pub const OP_META_RESTORE: u8 = 28u8
+pub const OP_SET_COLLAPSE: u8 = 29u8
+pub const OP_NEED_COMMIT: u8 = 30u8
+pub const OP_CMD_SHORTCUTS: u8 = 31u8
+pub const OP_CLEAR_CHILDREN: u8 = 32u8
+pub const OP_DEF_TEMPLATE: u8 = 33u8
+pub const OP_CLONE_SEQ: u8 = 34u8
+pub const OP_DEF_SLOTS: u8 = 35u8
+pub const OP_SPAWN_SLOTS: u8 = 36u8
+pub const OP_BIND_EVENT: u8 = 37u8
+pub const OP_CMD_CAP: u8 = 38u8
+pub const OP_ADOPT_SLOTS: u8 = 39u8
+pub const OP_CMD_LOAD: u8 = 40u8
+pub const OP_CMD_RELOAD: u8 = 41u8
+pub const OP_CMD_VISIBLE_SUB: u8 = 42u8
+pub const OP_CMD_ONLINE_SUB: u8 = 43u8
+pub const OP_CMD_FETCH_TIMEOUT: u8 = 44u8
+pub const OP_SET_PATH: u8 = 45u8
+pub const OP_CREATE_EL_NS: u8 = 46u8
+pub const OP_CMD_HOST: u8 = 47u8
+pub const OP_CMD_EVENT_CTRL: u8 = 48u8
+
+pub const NS_HTML: u8 = 0u8
+pub const NS_SVG: u8 = 1u8
+pub const NS_MATH: u8 = 2u8
+
+pub const CAP_CANVAS2D: u8 = 1u8
+pub const CAP_GPU: u8 = 2u8
+pub const CAP_AUDIO: u8 = 3u8
+
+// Host dispatch opcodes (first argument to internal `bw_call` export):
+pub const HOST_INIT: u32 = 0u32
+pub const HOST_OPEN: u32 = 1u32
+pub const HOST_EVENT: u32 = 2u32
+pub const HOST_COMMIT: u32 = 3u32
+pub const HOST_FRAME: u32 = 4u32
+pub const HOST_LAYOUT: u32 = 5u32
+pub const HOST_ADOPT: u32 = 6u32
+pub const HOST_SNAPSHOT: u32 = 7u32
+pub const HOST_RESTORE: u32 = 8u32
+pub const HOST_CLOSE: u32 = 9u32
+pub const HOST_READ: u32 = 10u32
+
+// EVENT input frame kinds (first byte of `input` in `HOST_EVENT`):
+pub const IN_DOM: u8 = 1u8
+pub const IN_FETCH: u8 = 2u8
+pub const IN_SSE: u8 = 4u8
+pub const IN_TIMER: u8 = 5u8
+pub const IN_ROUTE: u8 = 6u8
+pub const IN_SHORTCUT: u8 = 8u8
+pub const IN_VISIBLE: u8 = 9u8
+pub const IN_ONLINE: u8 = 10u8
+pub const IN_HOST: u8 = 11u8

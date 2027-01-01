@@ -1,0 +1,127 @@
+/// Minimal single-island `bw_call` Wasm host dispatcher for VDOM-free `web.slots` islands.
+/// Stores zero `fn` pointers in `std.hot` so `HostBox<S, M>` stays `std.Storable`.
+namespace web.slots
+
+/// Persistent `std.hot` container holding an optional `Host<S, M>` (no `fn` pointers).
+priv struct HostBox<S, M> {
+    pub host: Option<Host<S, M>>
+}
+
+priv fn dispatch_box<S: std.Storable, M: std.Storable + std.Clone>(
+    mut sbox: HostBox<S, M>,
+    init: fn([u8]) -> S,
+    mount: fn(mut S, mut Arena<M>) -> (),
+    on_event: fn(mut S, move M, u8, [u8], mut Arena<M>) -> (),
+    op: u32,
+    input: [u8],
+    mut out: [u8],
+) -> u64 {
+    if op == web.internal.HOST_OPEN {
+        let r = web.WireIn.new(input)
+        let .Ok(_name) = try { r.bytes()? } else { return 0u64 }
+        let .Ok(_reduced) = try { r.u8()? } else { return 0u64 }
+        let .Ok(props) = try { r.bytes()? } else { return 0u64 }
+        let state = init(props.view_of())
+        sbox.host = .Some(Host.new<S, M>(move state))
+        if !out.is_empty() { out[0u64] = 1u8 }
+        return 1u64
+    }
+    if op == web.internal.HOST_CLOSE {
+        sbox.host = .None
+        return 0u64
+    }
+    if op == web.internal.HOST_FRAME || op == web.internal.HOST_LAYOUT {
+        // `web.slots` does not host motion springs yet (planned for v4.2a `Cell` + `tick`).
+        return 0u64
+    }
+    if op == web.internal.HOST_READ {
+        return match sbox.host {
+            .Some(host) => host.flush(mut out),
+            .None => 0u64,
+        }
+    }
+    if op == web.internal.HOST_COMMIT || op == web.internal.HOST_ADOPT {
+        let is_adopt = op == web.internal.HOST_ADOPT
+        let clear = !is_adopt && !input.is_empty() && input[0u64] == 1u8
+        let opt = std.mem.replace(mut sbox.host, .None)
+        let .Some(host) = move opt else { return 0u64 }
+        host.arena.reset()
+        host.queued.clear()
+        if clear {
+            host.arena.ops.clear_root()
+        }
+        set_arena_adopting(mut host.arena, is_adopt)
+        let Host { state, arena, queued } = host
+        mount(mut state, mut arena)
+        set_arena_adopting(mut arena, false)
+        let next = Host { state: move state, arena: move arena, queued: move queued }
+        let written = next.finish(mut out)
+        sbox.host = .Some(move next)
+        return written
+    }
+    if op == web.internal.HOST_EVENT {
+        let r = web.WireIn.new(input)
+        let .Ok(kind) = try { r.u8()? } else { return 0u64 }
+        if kind != web.internal.IN_DOM { return 0u64 }
+        let .Ok(_epoch) = try { r.u32()? } else { return 0u64 }
+        let .Ok(ev_code) = try { r.u8()? } else { return 0u64 }
+        let .Ok(handler_id) = try { r.u64()? } else { return 0u64 }
+        let .Ok(payload) = try { r.bytes()? } else { return 0u64 }
+        if handler_id > 0xffff_ffffu64 { return 0u64 }
+        let bound: Option<(M, u8)> = match sbox.host {
+            .Some(host) => host.binding_at(handler_id.to_u32()),
+            .None => .None,
+        }
+        let .Some((msg, _kind)) = move bound else { return 0u64 }
+        let opt = std.mem.replace(mut sbox.host, .None)
+        let .Some(host) = move opt else { return 0u64 }
+        host.begin()
+        let Host { state, arena, queued } = host
+        on_event(mut state, move msg, ev_code, payload.view_of(), mut arena)
+        let next = Host { state: move state, arena: move arena, queued: move queued }
+        let written = next.finish(mut out)
+        sbox.host = .Some(move next)
+        return written
+    }
+    0u64
+}
+
+/// Single entry point called by an `@export("bw_call")` WASM function for a `web.slots` island.
+///
+/// `HOST_ADOPT` runs `mount` in adoption mode, emitting markerless `OP_ADOPT_SLOTS` instead of
+/// `OP_CLEAR_ROOT` + `OP_SPAWN_SLOTS`; on any DOM mismatch, `stelc-core.js` remounts cleanly via
+/// `HOST_COMMIT` with `[1]`. `HOST_FRAME` and `HOST_LAYOUT` are no-ops until v4.2a `Cell` + `tick`.
+///
+/// **Lease & trap safety:** claims `HostBox` via a linear `std.hot.BoxLease` (`try_box_lease` /
+/// `box_restore`) and isolates all early returns inside `dispatch_box`, so the compiler enforces
+/// restoration on every normal, early-return, and malformed-input path (invalid/busy handles
+/// return `0`). All input decoding and handler lookup run before moving `Host` out of `sbox.host`,
+/// so malformed frames never clear or kill a live island. Note that in Stelc (and freestanding
+/// `wasm32`), a hard trap inside `init`/`mount`/`on_event` (e.g. OOB index, overflow,
+/// `assert false`) executes `unreachable` and aborts without running `defer` or `box_restore`; the
+/// JS host must treat a trapped `bw_call` as fatal and re-instantiate the module.
+pub fn dispatch<S: std.Storable, M: std.Storable + std.Clone>(
+    init: fn([u8]) -> S,
+    mount: fn(mut S, mut Arena<M>) -> (),
+    on_event: fn(mut S, move M, u8, [u8], mut Arena<M>) -> (),
+    op: u32,
+    h: u64,
+    _arg: u32,
+    input: [u8],
+    mut out: [u8],
+) -> u64 {
+    if op == web.internal.HOST_INIT {
+        let empty: HostBox<S, M> = HostBox { host: .None }
+        return std.hot.box_new(move empty)
+    }
+    let key = std.hot.box_key<HostBox<S, M>>()
+    match std.hot.try_box_lease<HostBox<S, M>>(h, key) {
+        .Claimed(pair) => {
+            let (lease, sbox) = move pair
+            let written = dispatch_box(mut sbox, init, mount, on_event, op, input, mut out)
+            std.hot.box_restore<HostBox<S, M>>(move lease, move sbox)
+            written
+        },
+        .Invalid | .Busy => 0u64,
+    }
+}

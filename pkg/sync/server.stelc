@@ -1,0 +1,349 @@
+/// Pure in-memory reference server (`ServerCore<S, Op, Event>`) implementing the
+/// state-plus-short-tail contract.
+///
+/// Stores current authoritative `state` plus a bounded `tail` of recent [[StampedEvent]]s (never
+/// event-log-only, so changing `Apply` does not rewrite history), `(UserId, ClientId)`-keyed
+/// `through` watermarks, and bounded rejection receipts so retried pushes after a dropped `200`
+/// receive the exact same `{ through, rejected }`.
+namespace sync
+
+/// Domain authorization, validation, and per-user visibility policy for [[ServerCore]].
+pub trait ServerPolicy<S, Op, Event> {
+    /// Validates, authorizes, and translates `op` into zero or more authoritative events (or an
+    /// explicit rejection reason string). `next_seq` is the `seq` the first emitted event will get.
+    fn execute(p: Self, user: UserId, state: S, op: Op, next_seq: u64) -> Result<Vec<Event>, str> from {}
+    /// Returns `true` when `user` is permitted to see `event` in a `Changes` pull response.
+    fn visible(p: Self, user: UserId, event: Event) -> bool
+    /// Returns `user`'s authorized projection of `state` for a `Snapshot` pull response.
+    fn project(p: Self, user: UserId, state: S) -> S from {}
+}
+
+priv fn clone_storable<T: std.Clone + std.Storable>(x: T) -> T {
+    x.clone()
+}
+
+/// Default permissive policy for `Event == Op` rooms with no per-user filtering.
+@derive(Copy, Eq, std.Show)
+pub struct OpenPolicy {}
+
+impl<S: std.Clone + std.Storable, Op: std.Clone + std.Storable> ServerPolicy<S, Op, Op> for OpenPolicy {
+    fn execute(_p: Self, _user: UserId, _state: S, op: Op, _next_seq: u64) -> Result<Vec<Op>, str> {
+        let owned: Op = clone_storable(op)
+        let out: Vec<Op> = []
+        out.push(move owned)
+        .Ok(move out)
+    }
+    fn visible(_p: Self, _user: UserId, _event: Op) -> bool {
+        true
+    }
+    fn project(_p: Self, _user: UserId, state: S) -> S {
+        clone_storable(state)
+    }
+}
+
+/// Configuration for [[ServerCore]].
+@derive(Copy, Eq, std.Show)
+pub struct ServerConfig {
+    /// Required client schema version.
+    pub schema: u32 = 1u32,
+    /// Maximum number of recent [[StampedEvent]]s retained in the tail before older cursors fall
+    /// back to a full `Snapshot`.
+    pub max_tail: u64 = 1024u64,
+    /// Maximum number of rejection receipts retained per `(UserId, ClientId)`.
+    pub max_receipts_per_client: u64 = 128u64,
+}
+
+/// Deduplication key pairing the authenticated [[UserId]] with the client's [[ClientId]].
+@derive(Copy, Eq, Ord, Hash, std.Show)
+pub struct ClientKey {
+    pub user: UserId,
+    pub client: ClientId,
+}
+
+/// Per-`(user, client)` progress watermark and retained rejection receipts.
+@derive(Eq, std.Show)
+pub struct ClientCursor {
+    pub through: u64,
+    pub rejected: Vec<RejectedOp>,
+}
+
+/// Result of an accepted [[ServerCore.push]]: the HTTP response plus an optional SSE [[Poke]] to
+/// broadcast when `seq` advanced.
+@derive(Eq, std.Show)
+pub struct PushOutcome {
+    pub response: PushResponse,
+    pub poke: Option<Poke>,
+}
+
+/// Pure, `caps: []` reference server core.
+///
+/// `clients` uses `std.BTreeMap` for deterministic, `caps: []` ordering without hash-collision
+/// (HashDoS) risk on untrusted `ClientId`s; durable production HTTP adapters should back cursors
+/// with SQL (`sync.sql`).
+pub struct ServerCore<S, Op, Event = Op> {
+    priv state: S,
+    priv gen: u64,
+    priv seq: u64,
+    /// Sequence number immediately preceding the oldest event still in `tail`.
+    /// Invariant: `tail` holds every event with `seq` in `(tail_from, seq]`.
+    priv tail_from: u64,
+    priv tail: Vec<StampedEvent<Event>>,
+    priv clients: std.BTreeMap<ClientKey, ClientCursor>,
+    priv config: ServerConfig,
+}
+
+/// Creates a new [[ServerCore]] starting at `seq == 0`.
+pub fn ServerCore.new<S, Op, Event>(
+    move initial: S,
+    config: ServerConfig = ServerConfig {},
+) -> ServerCore<S, Op, Event> {
+    ServerCore {
+        state: initial,
+        gen: 1u64,
+        seq: 0u64,
+        tail_from: 0u64,
+        tail: [],
+        clients: std.BTreeMap.new(),
+        config,
+    }
+}
+
+/// Borrows the current authoritative server state.
+@inline
+pub fn ServerCore.state<S, Op, Event>(s: ServerCore<S, Op, Event>) -> view S from { s } {
+    s.state
+}
+
+/// Returns the current room lineage generation (starts at `1`).
+@inline
+pub fn ServerCore.gen<S, Op, Event>(s: ServerCore<S, Op, Event>) -> u64 {
+    s.gen
+}
+
+/// Returns the current monotonic room sequence number.
+@inline
+pub fn ServerCore.seq<S, Op, Event>(s: ServerCore<S, Op, Event>) -> u64 {
+    s.seq
+}
+
+/// Returns the oldest `since` cursor still satisfiable via `Changes` (earlier cursors get a
+/// `Snapshot`).
+@inline
+pub fn ServerCore.tail_from<S, Op, Event>(s: ServerCore<S, Op, Event>) -> u64 {
+    s.tail_from
+}
+
+/// Returns the number of events currently retained in the bounded tail.
+@inline
+pub fn ServerCore.tail_len<S, Op, Event>(s: ServerCore<S, Op, Event>) -> u64 {
+    s.tail.len()
+}
+
+/// Returns the server's `through` watermark for `(user, client)` (`0` if unseen).
+pub fn ServerCore.through_for<S, Op, Event>(
+    s: ServerCore<S, Op, Event>,
+    user: UserId,
+    client: ClientId,
+) -> u64 {
+    let key: ClientKey = ClientKey { user, client }
+    if s.clients.get_view(key) is .Some(c) { c.through } else { 0u64 }
+}
+
+/// Truncates the event tail to at most `keep` newest events, advancing `tail_from`.
+pub fn ServerCore.truncate_tail<S, Op, Event: std.Storable>(mut s: ServerCore<S, Op, Event>, keep: u64) {
+    if s.tail.len() <= keep {
+        return
+    }
+    if keep == 0u64 {
+        s.tail.clear()
+        s.tail_from = s.seq
+        return
+    }
+    let excess: u64 = s.tail.len() - keep
+    s.tail_from = s.tail[excess - 1u64].seq
+    drop_prefix(mut s.tail, excess)
+}
+
+/// Advances the room lineage `gen` to `max(gen + 1, min_gen)`, advances `seq` to
+/// `max(seq + 1, min_seq)`, and clears the retained event tail (for backup restores or history
+/// resets), returning the new `gen`. Both counters saturate at `std.u64.MAX` instead of trapping
+/// (`sync.sql.bump_gen` fails with `sql.Error.Usage` above `i64.MAX` for signed SQL `BIGINT`).
+pub fn ServerCore.bump_gen<S, Op, Event>(
+    mut s: ServerCore<S, Op, Event>,
+    min_seq: u64 = 0u64,
+    min_gen: u64 = 0u64,
+) -> u64 {
+    let next_gen: u64 = s.gen.saturating_add(1u64)
+    s.gen = if min_gen > next_gen { min_gen } else { next_gen }
+    s.tail.clear()
+    let next_seq: u64 = s.seq.saturating_add(1u64)
+    s.seq = if min_seq > next_seq { min_seq } else { next_seq }
+    s.tail_from = s.seq
+    s.gen
+}
+
+/// Deletes the deduplication watermark and retained rejection receipts for `(user, client)`,
+/// returning `true` if an entry was removed.
+pub fn ServerCore.delete_client<S, Op, Event>(
+    mut s: ServerCore<S, Op, Event>,
+    user: UserId,
+    client: ClientId,
+) -> bool {
+    s.clients.remove(ClientKey { user, client }).is_some()
+}
+
+/// Updates the server's required schema version (e.g. simulating a deploy).
+pub fn ServerCore.set_schema<S, Op, Event>(mut s: ServerCore<S, Op, Event>, schema: u32) {
+    s.config.schema = schema
+}
+
+/// Atomically processes a client [[PushRequest]] for authenticated `user`.
+///
+/// - Fails with `ServerError.SchemaMismatch` if `req.schema != config.schema`.
+/// - Pre-validates sequence contiguity: skips `id <= through`, requires remaining IDs to be
+///   strictly `through + 1, through + 2, ...`, else fails with `ServerError.Gap` with zero mutation.
+/// - Replays stored rejection receipts for retried `id <= through` entries.
+/// - Executes new ops in order; both accepted and rejected ops advance `through`.
+pub fn ServerCore.push<S, Op, Event: Apply<S> + std.Storable, P: ServerPolicy<S, Op, Event>>(
+    mut s: ServerCore<S, Op, Event>,
+    policy: P,
+    user: UserId,
+    req: PushRequest<Op>,
+) -> PushOutcome fails { ServerError } {
+    if req.schema != s.config.schema {
+        fail ServerError.SchemaMismatch { expected: s.config.schema, got: req.schema }
+    }
+    let key: ClientKey = ClientKey { user, client: req.client }
+    let cursor: ClientCursor = match s.clients.get_view(key) {
+        .Some(c) => c.to_owned(),
+        .None => ClientCursor { through: 0u64, rejected: [] },
+    }
+
+    // Atomic pre-validation of op sequence numbers.
+    let last_id: u64 = cursor.through
+    for i in 0u64..req.ops.len() {
+        let id: u64 = req.ops[i].id
+        if id <= cursor.through {
+            continue
+        }
+        if last_id == std.u64.MAX || id != last_id + 1u64 {
+            fail ServerError.Gap { expected: last_id.saturating_add(1u64), got: id }
+        }
+        last_id = id
+    }
+
+    let emitted_any: bool = false
+    let start_through: u64 = cursor.through
+    let out_rejected: Vec<RejectedOp> = []
+    // Replay stored rejection receipts for retried ops before executing new ops (and before
+    // trimming `cursor.rejected`), matching `sync.sql.begin_push` even on out-of-order retries.
+    for i in 0u64..req.ops.len() {
+        let id: u64 = req.ops[i].id
+        if id <= start_through && !has_receipt(out_rejected, id) {
+            if find_receipt(cursor.rejected, id) is .Some(r) {
+                out_rejected.push(move r)
+            }
+        }
+    }
+    for i in 0u64..req.ops.len() {
+        let id: u64 = req.ops[i].id
+        if id <= start_through {
+            continue
+        }
+        let verdict: Result<Vec<Event>, str> = ServerPolicy.execute(
+            policy,
+            user,
+            s.state,
+            req.ops[i].op,
+            s.seq.saturating_add(1u64),
+        )
+        match verdict {
+            .Ok(events) => {
+                for ev in move events {
+                    Apply.apply(ev, mut s.state)
+                    s.seq = s.seq.saturating_add(1u64)
+                    emitted_any = true
+                    s.tail.push(StampedEvent { seq: s.seq, event: move ev })
+                }
+            },
+            .Err(reason) => {
+                let rec: RejectedOp = RejectedOp { id, reason }
+                out_rejected.push(rec.clone())
+                cursor.rejected.push(move rec)
+                if cursor.rejected.len() > s.config.max_receipts_per_client {
+                    let excess: u64 = cursor.rejected.len() - s.config.max_receipts_per_client
+                    drop_prefix(mut cursor.rejected, excess)
+                }
+            },
+        }
+        cursor.through = id
+    }
+
+    s.truncate_tail(s.config.max_tail)
+    let final_through: u64 = cursor.through
+    if final_through > 0u64 {
+        s.clients.insert(key, move cursor)
+    }
+    let poke: Option<Poke> = if emitted_any { .Some(Poke { seq: s.seq }) } else { .None }
+    PushOutcome {
+        response: PushResponse { through: final_through, rejected: move out_rejected, gen: s.gen },
+        poke,
+    }
+}
+
+/// Atomically serves a per-user authenticated [[PullRequest]].
+///
+/// Returns `Changes` filtered through `policy.visible` when `req.since` is still within
+/// `[tail_from, seq]`, `!req.force_snapshot`, and `req.gen` matches (or is `0`); otherwise returns
+/// a `Snapshot` projected through `policy.project`.
+pub fn ServerCore.pull<S, Op, Event: std.Clone, P: ServerPolicy<S, Op, Event>>(
+    s: ServerCore<S, Op, Event>,
+    policy: P,
+    user: UserId,
+    req: PullRequest,
+) -> PullResponse<S, Event> fails { ServerError } {
+    if req.schema != s.config.schema {
+        fail ServerError.SchemaMismatch { expected: s.config.schema, got: req.schema }
+    }
+    let through: u64 = s.through_for(user, req.client)
+    let gen_mismatch: bool = req.gen != 0u64 && req.gen != s.gen
+    if req.force_snapshot || gen_mismatch || s.seq == std.u64.MAX || req.since < s.tail_from || req.since > s.seq {
+        let projected: S = ServerPolicy.project(policy, user, s.state)
+        return PullResponse {
+            seq: s.seq,
+            through,
+            body: .Snapshot { state: move projected },
+            gen: s.gen,
+        }
+    }
+    let events: Vec<StampedEvent<Event>> = []
+    for i in 0u64..s.tail.len() {
+        if s.tail[i].seq > req.since && ServerPolicy.visible(policy, user, s.tail[i].event) {
+            events.push(s.tail[i].clone())
+        }
+    }
+    PullResponse {
+        seq: s.seq,
+        through,
+        body: .Changes { from_seq: req.since, events: move events },
+        gen: s.gen,
+    }
+}
+
+priv fn find_receipt(xs: Vec<RejectedOp>, id: u64) -> Option<RejectedOp> {
+    for i in 0u64..xs.len() {
+        if xs[i].id == id {
+            return .Some(xs[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn has_receipt(xs: Vec<RejectedOp>, id: u64) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i].id == id {
+            return true
+        }
+    }
+    false
+}

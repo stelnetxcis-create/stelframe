@@ -1,0 +1,197 @@
+/// Embedded minified `stelframe` JS runtime assets with content-hashed lazy-import rewriting.
+///
+/// Pure (`caps: []`, zero dependencies, zero `unsafe`, zero FFI) so servers and static site
+/// builders can embed the framework's JS bundles without shipping a `js/` directory, while
+/// browser WASM islands depending only on `web` pay zero bytes.
+namespace web.runtime
+
+/// One embedded runtime bundle in both its raw (unhashed-import) and content-hashed forms.
+/// For leaf bundles without lazy imports, `raw_hash == hash` and `body == hashed_body`.
+/// For `stelc-boot` and `stelc-boot-prod`, `hashed_body` rewrites relative lazy imports of
+/// `stelc-motion`, `stelc-net`, and `stelc-host` to their content-hashed filenames, and
+/// `hash` is the 12-char lowercase hex SHA-256 of `hashed_body`.
+@derive(Eq, Show)
+pub struct Asset {
+    pub name: str
+    pub hashed_name: str
+    pub hash: str
+    pub raw_hash: str
+    pub body: str
+    pub hashed_body: str
+}
+
+/// Result of an exact `lookup` by either content-hashed or unhashed bundle filename.
+@derive(Eq, Show)
+pub struct Match {
+    pub name: str
+    pub body: str
+    pub hash: str
+    pub immutable: bool
+}
+
+/// Returns all 7 embedded minified runtime bundles.
+pub fn all() -> Vec<Asset> {
+    [
+        Asset {
+            name: TAP_NAME,
+            hashed_name: TAP_HASHED_NAME,
+            hash: TAP_HASH,
+            raw_hash: TAP_HASH,
+            body: TAP_JS,
+            hashed_body: TAP_JS,
+        },
+        Asset {
+            name: MOTION_NAME,
+            hashed_name: MOTION_HASHED_NAME,
+            hash: MOTION_HASH,
+            raw_hash: MOTION_HASH,
+            body: MOTION_JS,
+            hashed_body: MOTION_JS,
+        },
+        Asset {
+            name: NET_NAME,
+            hashed_name: NET_HASHED_NAME,
+            hash: NET_HASH,
+            raw_hash: NET_HASH,
+            body: NET_JS,
+            hashed_body: NET_JS,
+        },
+        Asset {
+            name: HOST_NAME,
+            hashed_name: HOST_HASHED_NAME,
+            hash: HOST_HASH,
+            raw_hash: HOST_HASH,
+            body: HOST_JS,
+            hashed_body: HOST_JS,
+        },
+        Asset {
+            name: BOOT_NAME,
+            hashed_name: BOOT_HASHED_NAME,
+            hash: BOOT_HASH,
+            raw_hash: BOOT_RAW_HASH,
+            body: BOOT_JS,
+            hashed_body: BOOT_HASHED_JS,
+        },
+        Asset {
+            name: BOOT_PROD_NAME,
+            hashed_name: BOOT_PROD_HASHED_NAME,
+            hash: BOOT_PROD_HASH,
+            raw_hash: BOOT_PROD_RAW_HASH,
+            body: BOOT_PROD_JS,
+            hashed_body: BOOT_PROD_HASHED_JS,
+        },
+        Asset {
+            name: BOOT_SLOTS_PURE_NAME,
+            hashed_name: BOOT_SLOTS_PURE_HASHED_NAME,
+            hash: BOOT_SLOTS_PURE_HASH,
+            raw_hash: BOOT_SLOTS_PURE_HASH,
+            body: BOOT_SLOTS_PURE_JS,
+            hashed_body: BOOT_SLOTS_PURE_JS,
+        },
+    ]
+}
+
+/// Looks up an embedded runtime bundle by exact filename (hashed or unhashed).
+/// Rejects empty strings, path separators (`/` and `\`), `..`, and unknown names.
+pub fn lookup(name: str) -> Option<Match> {
+    if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("..") {
+        return .None
+    }
+    if name == TAP_HASHED_NAME {
+        return .Some(Match { name: TAP_HASHED_NAME, body: TAP_JS, hash: TAP_HASH, immutable: true })
+    }
+    if name == TAP_NAME {
+        return .Some(Match { name: TAP_NAME, body: TAP_JS, hash: TAP_HASH, immutable: false })
+    }
+    if name == MOTION_HASHED_NAME {
+        return .Some(Match { name: MOTION_HASHED_NAME, body: MOTION_JS, hash: MOTION_HASH, immutable: true })
+    }
+    if name == MOTION_NAME {
+        return .Some(Match { name: MOTION_NAME, body: MOTION_JS, hash: MOTION_HASH, immutable: false })
+    }
+    if name == NET_HASHED_NAME {
+        return .Some(Match { name: NET_HASHED_NAME, body: NET_JS, hash: NET_HASH, immutable: true })
+    }
+    if name == NET_NAME {
+        return .Some(Match { name: NET_NAME, body: NET_JS, hash: NET_HASH, immutable: false })
+    }
+    if name == HOST_HASHED_NAME {
+        return .Some(Match { name: HOST_HASHED_NAME, body: HOST_JS, hash: HOST_HASH, immutable: true })
+    }
+    if name == HOST_NAME {
+        return .Some(Match { name: HOST_NAME, body: HOST_JS, hash: HOST_HASH, immutable: false })
+    }
+    if name == BOOT_HASHED_NAME {
+        return .Some(Match { name: BOOT_HASHED_NAME, body: BOOT_HASHED_JS, hash: BOOT_HASH, immutable: true })
+    }
+    if name == BOOT_NAME {
+        return .Some(Match { name: BOOT_NAME, body: BOOT_JS, hash: BOOT_RAW_HASH, immutable: false })
+    }
+    if name == BOOT_PROD_HASHED_NAME {
+        return .Some(Match { name: BOOT_PROD_HASHED_NAME, body: BOOT_PROD_HASHED_JS, hash: BOOT_PROD_HASH, immutable: true })
+    }
+    if name == BOOT_PROD_NAME {
+        return .Some(Match { name: BOOT_PROD_NAME, body: BOOT_PROD_JS, hash: BOOT_PROD_RAW_HASH, immutable: false })
+    }
+    if name == BOOT_SLOTS_PURE_HASHED_NAME {
+        return .Some(Match { name: BOOT_SLOTS_PURE_HASHED_NAME, body: BOOT_SLOTS_PURE_JS, hash: BOOT_SLOTS_PURE_HASH, immutable: true })
+    }
+    if name == BOOT_SLOTS_PURE_NAME {
+        return .Some(Match { name: BOOT_SLOTS_PURE_NAME, body: BOOT_SLOTS_PURE_JS, hash: BOOT_SLOTS_PURE_HASH, immutable: false })
+    }
+    .None
+}
+
+priv fn join_url(prefix: str, file: str) -> str {
+    let end: u64 = prefix.len()
+    while end > 0u64 && prefix.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return "/${file}"
+    }
+    let base = prefix[0u64..end]
+    "${base}/${file}"
+}
+
+/// Content-hashed URL for the Tier 1 `stelc-tap` bundle. Uses `web.runtime`'s SHA-256 hashed
+/// name and pairs with `web.http.serve_runtime*`; static sites built with `web.build` should
+/// use `Report.tap_url`.
+pub fn tap_url(prefix: str = "/assets") -> str {
+    join_url(prefix, TAP_HASHED_NAME)
+}
+
+/// Content-hashed URL for the Tier 2 `stelc-boot-prod` (default) or `stelc-boot` bundle. Uses
+/// `web.runtime`'s SHA-256 hashed name and pairs with `web.http.serve_runtime*`; static sites
+/// built with `web.build` should use `Report.boot_url`.
+pub fn boot_url(prefix: str = "/assets", prod: bool = true) -> str {
+    join_url(prefix, if prod { BOOT_PROD_HASHED_NAME } else { BOOT_HASHED_NAME })
+}
+
+/// Content-hashed URL for the pure `web.slots` boot bundle. Uses `web.runtime`'s SHA-256 hashed
+/// name and pairs with `web.http.serve_runtime*`; static sites built with `web.build` should
+/// use `Report.boot_url`.
+pub fn slots_boot_url(prefix: str = "/assets") -> str {
+    join_url(prefix, BOOT_SLOTS_PURE_HASHED_NAME)
+}
+
+/// Content-hashed URL for the lazy `stelc-motion` chunk. Uses `web.runtime`'s SHA-256 hashed
+/// name and pairs with `web.http.serve_runtime*`; static sites built with `web.build` should
+/// use `Report.boot_url` (which rewrites lazy sibling imports).
+pub fn motion_url(prefix: str = "/assets") -> str {
+    join_url(prefix, MOTION_HASHED_NAME)
+}
+
+/// Content-hashed URL for the lazy `stelc-net` chunk. Uses `web.runtime`'s SHA-256 hashed
+/// name and pairs with `web.http.serve_runtime*`; static sites built with `web.build` should
+/// use `Report.boot_url` (which rewrites lazy sibling imports).
+pub fn net_url(prefix: str = "/assets") -> str {
+    join_url(prefix, NET_HASHED_NAME)
+}
+
+/// Content-hashed URL for the lazy `stelc-host` chunk. Uses `web.runtime`'s SHA-256 hashed
+/// name and pairs with `web.http.serve_runtime*`; static sites built with `web.build` should
+/// use `Report.boot_url` (which rewrites lazy sibling imports).
+pub fn host_url(prefix: str = "/assets") -> str {
+    join_url(prefix, HOST_HASHED_NAME)
+}

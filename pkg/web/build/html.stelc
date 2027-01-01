@@ -1,0 +1,90 @@
+/// Finds where to insert assets into caller-supplied HTML documents.
+namespace web.build
+
+/// Index of the first real `</head>`, else the first real `</body>`, else the end of `html`.
+///
+/// Matches tag names ignoring ASCII case, and skips comments, attribute values, and the text of
+/// `script`, `style`, `title`, and `textarea`.
+priv fn head_insert_at(html: str) -> u64 {
+    let n = html.len()
+    let body: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        if html.byte(i) != '<' {
+            i += 1u64
+        } else if css_at(html, i, "<!--") {
+            i = html_comment_end(html, i)
+        } else if html_tag_at(html, i, "</head") {
+            return i
+        } else {
+            if body.is_none() && html_tag_at(html, i, "</body") { body = .Some(i) }
+            let end = html_tag_end(html, i)
+            i = if html_tag_at(html, i, "<script") {
+                html_raw_text_end(html, end, "</script")
+            } else if html_tag_at(html, i, "<style") {
+                html_raw_text_end(html, end, "</style")
+            } else if html_tag_at(html, i, "<title") {
+                html_raw_text_end(html, end, "</title")
+            } else if html_tag_at(html, i, "<textarea") {
+                html_raw_text_end(html, end, "</textarea")
+            } else {
+                end
+            }
+        }
+    }
+    body ?? n
+}
+
+/// Whether the tag at `at` opens with `want` (lowercase, like `"</head"`) as its whole name.
+priv fn html_tag_at(html: str, at: u64, want: str) -> bool {
+    let end = at + want.len()
+    if end >= html.len() || !css_at_ci(html, at, want) { return false }
+    let b = html.byte(end)
+    b == '>' || b == '/' || is_css_space(b)
+}
+
+/// Index just past the comment that opens at `at`, or the end of `html`. `<!-->` is a whole comment.
+priv fn html_comment_end(html: str, at: u64) -> u64 {
+    let i = at + 2u64
+    while i < html.len() {
+        if css_at(html, i, "-->") { return i + 3u64 }
+        if i >= at + 4u64 && css_at(html, i, "--!>") { return i + 4u64 }
+        i += 1u64
+    }
+    html.len()
+}
+
+/// Index just past the tag that opens at `at`, or the end of `html`. A `<` that opens no tag is
+/// one byte of text. A quote only delimits a value directly after `=`.
+priv fn html_tag_end(html: str, at: u64) -> u64 {
+    let n = html.len()
+    let i = at + 1u64
+    if i >= n { return n }
+    let first = web.to_lower_ascii(html.byte(i))
+    let is_tag = first >= 'a' && first <= 'z'
+    if !is_tag && first != '/' && first != '!' && first != '?' { return i }
+    let after_eq = false
+    while i < n {
+        let b = html.byte(i)
+        if b == '>' { return i + 1u64 }
+        if after_eq && (b == '"' || b == '\'') {
+            i += 1u64
+            while i < n && html.byte(i) != b { i += 1u64 }
+            after_eq = false
+        } else if !is_css_space(b) {
+            after_eq = b == '='
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Index of the end tag `close` (lowercase, like `"</script"`) at or after `at`, or the end of `html`.
+priv fn html_raw_text_end(html: str, at: u64, close: str) -> u64 {
+    let i = at
+    while i < html.len() {
+        if html.byte(i) == '<' && html_tag_at(html, i, close) { return i }
+        i += 1u64
+    }
+    html.len()
+}

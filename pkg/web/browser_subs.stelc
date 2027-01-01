@@ -1,0 +1,469 @@
+/// Declarative browser subscriptions and one-shot reply receivers for `stelc-host.js`.
+/// Paired with `pkg/web/browser.stelc` (shared `namespace web`, `caps: []`, zero `fn` pointers).
+namespace web
+
+// ── Declarative `Subs` & one-shot reply receivers ────────────────────────────
+
+priv fn host_hit(target: SubTarget, want_kind: u8, want_key: str) -> bool {
+    match target {
+        .Host { kind, key } => kind == want_kind && key == want_key,
+        _ => false,
+    }
+}
+
+priv fn decl_host_sub<M>(mut sub: Subs<M>, kind: u8, move key: str, move spec: Vec<u8>) {
+    sub.core.wants_host = true
+    if !sub.core.is_ssr {
+        sub.core.host_decls.push(HostSubDecl { kind, key: move key, spec: move spec })
+    }
+}
+
+priv fn decode_rect(mut r: WireIn) -> Rect {
+    Rect {
+        left: r.f32() ?? 0.0,
+        top: r.f32() ?? 0.0,
+        width: r.f32() ?? 0.0,
+        height: r.f32() ?? 0.0,
+    }
+}
+
+priv fn decode_resize(payload: [u8]) -> ResizeEvent {
+    let r = WireIn.new(payload)
+    ResizeEvent { width: r.f32() ?? 0.0, height: r.f32() ?? 0.0, dpr: r.f32() ?? 1.0 }
+}
+
+/// Observes `target` size changes via `ResizeObserver` while declared.
+pub fn Subs.resize<M>(mut sub: Subs<M>, key: str, target: Target, f: (ResizeEvent) -> M) {
+    let fk = scoped_key(sub.core.prefix, key)
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_RESIZE, fk) {
+            sub.routed.push(f(decode_resize(sub.core.payload)))
+        }
+        return
+    }
+    let w = WireOut.with_capacity(16u64)
+    put_target(mut w, target)
+    decl_host_sub(mut sub, HK_RESIZE, move fk, w.into_vec())
+}
+
+/// Observes `target` viewport intersection via `IntersectionObserver` while declared.
+pub fn Subs.intersect<M>(
+    mut sub: Subs<M>,
+    key: str,
+    target: Target,
+    o: IntersectOptions = IntersectOptions {},
+    f: (IntersectEvent) -> M,
+) {
+    let fk = scoped_key(sub.core.prefix, key)
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_INTERSECT, fk) {
+            let r = WireIn.new(sub.core.payload)
+            let visible = (r.u8() ?? 0u8) == 1u8
+            let ratio = r.f32() ?? 0.0
+            sub.routed.push(f(IntersectEvent { visible, ratio }))
+        }
+        return
+    }
+    let w = WireOut.with_capacity(20u64 + o.root_margin.len())
+    put_target(mut w, target); w.f32(o.threshold); w.str(o.root_margin)
+    decl_host_sub(mut sub, HK_INTERSECT, move fk, w.into_vec())
+}
+
+/// Subscribes to `window.matchMedia(query)`, delivering the initial match and every `change`.
+pub fn Subs.media<M>(mut sub: Subs<M>, query: str, f: (bool) -> M) {
+    let fk = scoped_key(sub.core.prefix, query)
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_MEDIA, fk) {
+            let on = !sub.core.payload.is_empty() && sub.core.payload[0u64] == 1u8
+            sub.routed.push(f(on))
+        }
+        return
+    }
+    let w = WireOut.with_capacity(4u64 + query.len())
+    w.str(query)
+    decl_host_sub(mut sub, HK_MEDIA, move fk, w.into_vec())
+}
+
+/// Fires `msg` once when `document.fonts.ready` resolves while declared.
+pub fn Subs.fonts_ready<M>(mut sub: Subs<M>, key: str, move msg: M) {
+    let fk = scoped_key(sub.core.prefix, key)
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_FONTS_READY, fk) { sub.routed.push(move msg) }
+        return
+    }
+    decl_host_sub(mut sub, HK_FONTS_READY, move fk, [])
+}
+
+/// Subscribes to `window` `resize` events while declared.
+pub fn Subs.window_resize<M>(mut sub: Subs<M>, f: (ResizeEvent) -> M) {
+    let fk = scoped_key(sub.core.prefix, "")
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_WIN_RESIZE, fk) {
+            sub.routed.push(f(decode_resize(sub.core.payload)))
+        }
+        return
+    }
+    decl_host_sub(mut sub, HK_WIN_RESIZE, move fk, [])
+}
+
+/// Subscribes to passive `window` `scroll` events while declared.
+pub fn Subs.window_scroll<M>(mut sub: Subs<M>, f: (ScrollEvent) -> M) {
+    let fk = scoped_key(sub.core.prefix, "")
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_WIN_SCROLL, fk) {
+            let ev = decode_raw<ScrollEvent>(sub.core.payload) ?? ScrollEvent {}
+            sub.routed.push(f(ev))
+        }
+        return
+    }
+    decl_host_sub(mut sub, HK_WIN_SCROLL, move fk, [])
+}
+
+/// Subscribes to `window` `blur` events while declared.
+pub fn Subs.window_blur<M>(mut sub: Subs<M>, move msg: M) {
+    let fk = scoped_key(sub.core.prefix, "")
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_WIN_BLUR, fk) { sub.routed.push(move msg) }
+        return
+    }
+    decl_host_sub(mut sub, HK_WIN_BLUR, move fk, [])
+}
+
+/// Subscribes to `window` `pageshow` events restored from the back/forward cache (`persisted === true`).
+pub fn Subs.page_restore<M>(mut sub: Subs<M>, move msg: M) {
+    let fk = scoped_key(sub.core.prefix, "")
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_PAGE_RESTORE, fk) { sub.routed.push(move msg) }
+        return
+    }
+    decl_host_sub(mut sub, HK_PAGE_RESTORE, move fk, [])
+}
+
+/// Subscribes to `window` `keydown` (or `keyup` when `keyup: true`) events while declared,
+/// reporting whether focus sits in an editable element, interactive control, dialog/popover,
+/// or keyboard-owned widget (`in_widget`).
+pub fn Subs.window_key<M>(
+    mut sub: Subs<M>,
+    key: str,
+    o: WindowKeyOptions = WindowKeyOptions {},
+    f: (move WindowKeyEvent) -> M,
+) {
+    let fk = scoped_key(sub.core.prefix, key)
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_WIN_KEY, fk) {
+            let r = WireIn.new(sub.core.payload)
+            let k = Wire.take<KeyEvent>(mut r) ?? KeyEvent {}
+            let cf = r.u8() ?? 0u8
+            sub.routed.push(f(WindowKeyEvent {
+                key: move k,
+                in_editable: (cf & 1u8) != 0u8,
+                in_control: (cf & 2u8) != 0u8,
+                in_dialog: (cf & 4u8) != 0u8,
+                in_widget: (cf & 8u8) != 0u8,
+            }))
+        }
+        return
+    }
+    let flags: u8 = (if o.keyup { 1u8 } else { 0u8 }) | (if o.capture { 2u8 } else { 0u8 })
+    decl_host_sub(mut sub, HK_WIN_KEY, move fk, [flags])
+}
+
+/// Subscribes to passive, capture-phase `window` `pointerdown` events while declared.
+/// Because it runs in the capture phase, it fires before element-level `pointerdown`
+/// handlers and is not suppressed by `stop: true` (`stopPropagation()`) in either
+/// sibling islands or the same island.
+pub fn Subs.window_pointer_down<M>(mut sub: Subs<M>, f: (PointerEvent) -> M) {
+    let fk = scoped_key(sub.core.prefix, "")
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_WIN_POINTER_DOWN, fk) {
+            let ev = decode_raw<PointerEvent>(sub.core.payload) ?? PointerEvent {}
+            sub.routed.push(f(ev))
+        }
+        return
+    }
+    decl_host_sub(mut sub, HK_WIN_POINTER_DOWN, move fk, [])
+}
+
+/// Subscribes to passive `window` `wheel` events while declared.
+pub fn Subs.window_wheel<M>(mut sub: Subs<M>, move msg: M) {
+    let fk = scoped_key(sub.core.prefix, "")
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_WIN_WHEEL, fk) { sub.routed.push(move msg) }
+        return
+    }
+    decl_host_sub(mut sub, HK_WIN_WHEEL, move fk, [])
+}
+
+/// Subscribes to passive `window` `touchstart` events while declared.
+pub fn Subs.window_touch_start<M>(mut sub: Subs<M>, move msg: M) {
+    let fk = scoped_key(sub.core.prefix, "")
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_WIN_TOUCH_START, fk) { sub.routed.push(move msg) }
+        return
+    }
+    decl_host_sub(mut sub, HK_WIN_TOUCH_START, move fk, [])
+}
+
+/// Receives the one-shot reply for `Cmds.measure(key, ...)`.
+pub fn Subs.measured<M>(mut sub: Subs<M>, key: str, f: (Option<Rect>) -> M) {
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_MEASURE, key) {
+            let r = WireIn.new(sub.core.payload)
+            let found = (r.u8() ?? 0u8) == 1u8
+            let res: Option<Rect> = if found && r.remaining() >= 16u64 { .Some(decode_rect(mut r)) } else { .None }
+            sub.routed.push(f(res))
+        }
+        return
+    }
+    sub.core.wants_host = true
+}
+
+/// Receives the one-shot reply for `Cmds.measure_viewport(key)`.
+pub fn Subs.viewport<M>(mut sub: Subs<M>, key: str, f: (Viewport) -> M) {
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_VIEWPORT, key) {
+            let r = WireIn.new(sub.core.payload)
+            sub.routed.push(f(Viewport {
+                width: r.f32() ?? 0.0,
+                height: r.f32() ?? 0.0,
+                scroll_x: r.f32() ?? 0.0,
+                scroll_y: r.f32() ?? 0.0,
+                scroll_h: r.f32() ?? 0.0,
+                dpr: r.f32() ?? 1.0,
+            }))
+        }
+        return
+    }
+    sub.core.wants_host = true
+}
+
+priv const MAX_MEASURED_RECTS: u64 = 4096u64
+
+/// Receives the one-shot reply for `Cmds.measure_all(key, ...)`.
+pub fn Subs.measured_all<M>(mut sub: Subs<M>, key: str, f: (move Vec<MeasuredRect>) -> M) {
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_MEASURE_ALL, key) {
+            let r = WireIn.new(sub.core.payload)
+            let raw_n = (r.u32() ?? 0u32).to_u64()
+            let n = if raw_n > MAX_MEASURED_RECTS { MAX_MEASURED_RECTS } else { raw_n }
+            let out: Vec<MeasuredRect> = []
+            for _i in 0..n {
+                if r.remaining() < 20u64 { break }
+                let rect = decode_rect(mut r)
+                let .Ok(id) = try { r.str()? } else { break }
+                out.push(MeasuredRect { rect, id: move id })
+            }
+            sub.routed.push(f(move out))
+        }
+        return
+    }
+    sub.core.wants_host = true
+}
+
+/// Receives the one-shot reply for `Cmds.storage_get(key, ...)`.
+pub fn Subs.storage<M>(mut sub: Subs<M>, key: str, f: (move Option<str>) -> M) {
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_STORAGE, key) {
+            let r = WireIn.new(sub.core.payload)
+            let found = (r.u8() ?? 0u8) == 1u8
+            let val: Option<str> = if found {
+                match try { r.str()? } { .Ok(s) => .Some(move s), .Err(_) => .None }
+            } else { .None }
+            sub.routed.push(f(move val))
+        }
+        return
+    }
+    sub.core.wants_host = true
+}
+
+/// Receives the one-shot outcome for `Cmds.clipboard_write(text, reply_key: key)`.
+pub fn Subs.clipboard<M>(mut sub: Subs<M>, key: str, f: (bool) -> M) {
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_CLIPBOARD, key) {
+            let ok = !sub.core.payload.is_empty() && sub.core.payload[0u64] == 1u8
+            sub.routed.push(f(ok))
+        }
+        return
+    }
+    sub.core.wants_host = true
+}
+
+priv fn decode_i16(v: u16) -> i32 {
+    let n = v.to_i32()
+    if n >= 32768i32 { n - 65536i32 } else { n }
+}
+
+/// Receives the one-shot wall-clock snapshot for `Cmds.clock(key)`.
+pub fn Subs.clock<M>(mut sub: Subs<M>, key: str, f: (ClockEvent) -> M) {
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_CLOCK, key) {
+            let r = WireIn.new(sub.core.payload)
+            let epoch_ms = r.i64() ?? 0i64
+            let tz_offset_min = decode_i16(r.u16() ?? 0u16)
+            let hour = r.u8() ?? 0u8
+            let minute = r.u8() ?? 0u8
+            let second = r.u8() ?? 0u8
+            let ms = r.u16() ?? 0u16
+            sub.routed.push(f(ClockEvent { epoch_ms, tz_offset_min, hour, minute, second, ms }))
+        }
+        return
+    }
+    sub.core.wants_host = true
+}
+
+priv fn decode_frame(payload: [u8]) -> FrameEvent {
+    let r = WireIn.new(payload)
+    FrameEvent {
+        now_ms: r.f64() ?? 0.0,
+        dt_ms: r.f32() ?? 0.0,
+        dpr: r.f32() ?? 1.0,
+        vw: r.f32() ?? 0.0,
+        vh: r.f32() ?? 0.0,
+        scroll_y: r.f32() ?? 0.0,
+    }
+}
+
+/// Subscribes to a continuous `requestAnimationFrame` loop while declared.
+pub fn Subs.animation_frame<M>(mut sub: Subs<M>, f: (FrameEvent) -> M) {
+    let fk = scoped_key(sub.core.prefix, "")
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_RAF, fk) {
+            sub.routed.push(f(decode_frame(sub.core.payload)))
+        }
+        return
+    }
+    decl_host_sub(mut sub, HK_RAF, move fk, [])
+}
+
+/// Receives the one-shot frame snapshot for `Cmds.request_frame(key)`.
+pub fn Subs.frame<M>(mut sub: Subs<M>, key: str, f: (FrameEvent) -> M) {
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_RAF_ONCE, key) {
+            sub.routed.push(f(decode_frame(sub.core.payload)))
+        }
+        return
+    }
+    sub.core.wants_host = true
+}
+
+/// Subscribes to cross-island broadcasts on `topic` (replaying any sticky value on subscribe).
+pub fn Subs.broadcast<M>(mut sub: Subs<M>, topic: str, f: (move str) -> M) {
+    let fk = scoped_key(sub.core.prefix, topic)
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_BROADCAST, fk) {
+            let r = WireIn.new(sub.core.payload)
+            let data = r.str() ?? ""
+            sub.routed.push(f(move data))
+        }
+        return
+    }
+    let w = WireOut.with_capacity(4u64 + topic.len())
+    w.str(topic)
+    decl_host_sub(mut sub, HK_BROADCAST, move fk, w.into_vec())
+}
+
+/// Subscribes to all cross-island broadcasts on the document bus (replaying sticky values).
+pub fn Subs.broadcasts<M>(mut sub: Subs<M>, f: (move BroadcastMsg) -> M) {
+    let fk = scoped_key(sub.core.prefix, "")
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_BROADCAST_ALL, fk) {
+            let r = WireIn.new(sub.core.payload)
+            let topic = r.str() ?? ""
+            let data = r.str() ?? ""
+            sub.routed.push(f(BroadcastMsg { topic: move topic, data: move data }))
+        }
+        return
+    }
+    decl_host_sub(mut sub, HK_BROADCAST_ALL, move fk, [])
+}
+
+/// Receives messages sent back from the opt-in AudioWorklet capability (`Cmds.audio`).
+/// Does not trigger loading `stelc-host.js`.
+pub fn Subs.audio_msg<M>(mut sub: Subs<M>, f: (move str) -> M) {
+    if sub.core.is_route {
+        if sub.core.target is .Host { kind, key: _ } && kind == HK_AUDIO_MSG {
+            sub.routed.push(f(std.text.from_utf8_lossy(sub.core.payload)))
+        }
+    }
+}
+
+/// Receives WebGL2 context loss/restore callbacks from `Cmds.gpu` for any canvas selector.
+/// Does not trigger loading `stelc-host.js`.
+pub fn Subs.gpu_context<M>(mut sub: Subs<M>, f: (move GpuContextEvent) -> M) {
+    if sub.core.is_route {
+        if sub.core.target is .Host { kind, key } && kind == HK_GPU_CONTEXT {
+            let lost = !sub.core.payload.is_empty() && sub.core.payload[0u64] == 1u8
+            sub.routed.push(f(GpuContextEvent { selector: key.clone(), lost }))
+        }
+    }
+}
+
+/// Receives measured word rects from `Cmds.text_words(key, "split\n...")`.
+pub fn Subs.text_words<M>(mut sub: Subs<M>, key: str, f: (move Vec<WordRect>) -> M) {
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_TEXT_WORDS, key) {
+            let r = WireIn.new(sub.core.payload)
+            let raw_n = (r.u32() ?? 0u32).to_u64()
+            let n = if raw_n > MAX_MEASURED_RECTS { MAX_MEASURED_RECTS } else { raw_n }
+            let out: Vec<WordRect> = []
+            for _i in 0..n {
+                if r.remaining() < 24u64 { break }
+                let index = r.u32() ?? 0u32
+                let rect = decode_rect(mut r)
+                let .Ok(text) = try { r.str()? } else { break }
+                out.push(WordRect { index, rect, text: move text })
+            }
+            sub.routed.push(f(move out))
+        }
+        return
+    }
+    sub.core.wants_host = true
+}
+
+// ── Feature mask & declarative subscription diffing ──────────────────────────
+
+priv fn format_feat_mask(fm: u8) -> str {
+    if fm == 0u8 { return "" }
+    let out = ""
+    if (fm & FEAT_MOTION) != 0u8 { out.push("motion") }
+    if (fm & FEAT_NET) != 0u8 {
+        if !out.is_empty() { out.push(",") }
+        out.push("net")
+    }
+    if (fm & FEAT_HOST) != 0u8 {
+        if !out.is_empty() { out.push(",") }
+        out.push("host")
+    }
+    out
+}
+
+/// Diffs declarative `stelc-host.js` subscriptions against `store.active_host_subs`.
+/// Emits nothing (and never triggers loading `stelc-host.js`) when both are empty.
+priv fn emit_host_subs(mut store: Store, decls: [HostSubDecl], mut ops: OpBuffer) {
+    if store.active_host_subs.is_empty() && decls.is_empty() { return }
+    for i in 0..store.active_host_subs.len() {
+        let cur = store.active_host_subs[i]
+        let keep = for j in 0..decls.len() {
+            if decls[j] == cur { break true }
+        } else { false }
+        if !keep {
+            let w = WireOut.with_capacity(8u64 + cur.key.len())
+            w.u8(cur.kind); w.str(cur.key)
+            ops.cmd_host(HC_SUB_DEL, w.view_of())
+        }
+    }
+    let next: Vec<HostSubDecl> = Vec.with_capacity<HostSubDecl>(decls.len())
+    for j in 0..decls.len() {
+        let d = decls[j]
+        let exists = for i in 0..store.active_host_subs.len() {
+            if store.active_host_subs[i] == d { break true }
+        } else { false }
+        if !exists {
+            let w = WireOut.with_capacity(12u64 + d.key.len() + d.spec.len())
+            w.u8(d.kind); w.str(d.key); w.bytes(d.spec)
+            ops.cmd_host(HC_SUB_SET, w.view_of())
+        }
+        next.push(HostSubDecl { kind: d.kind, key: d.key.clone(), spec: d.spec.clone() })
+    }
+    store.active_host_subs = move next
+}

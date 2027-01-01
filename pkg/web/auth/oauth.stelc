@@ -1,0 +1,89 @@
+/// Pure OAuth 2.0 authorization-code + PKCE (`S256`, RFC 7636) helpers.
+namespace web.auth
+
+priv const MIN_PKCE_ENTROPY_BYTES: u64 = 32u64
+priv const MAX_PKCE_ENTROPY_BYTES: u64 = 96u64
+
+/// OAuth 2.0 client endpoints and requested scopes.
+@derive(Eq, Show)
+pub struct OAuthConfig {
+    pub client_id: str
+    pub authorize_url: str
+    pub token_url: str
+    pub redirect_uri: str
+    pub scopes: Vec<str> = []
+}
+
+/// Encodes caller-supplied `entropy` (32..=96 bytes) into an RFC 7636 PKCE verifier
+/// (43..=128 unpadded base64url characters).
+pub fn pkce_verifier(entropy: [u8]) -> str fails { Error } {
+    if entropy.len() < MIN_PKCE_ENTROPY_BYTES || entropy.len() > MAX_PKCE_ENTROPY_BYTES {
+        fail .InvalidToken
+    }
+    base64url_encode(entropy)
+}
+
+/// Computes the RFC 7636 `S256` code challenge `base64url(SHA-256(verifier))`.
+pub fn pkce_challenge_s256(verifier: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(verifier)
+    base64url_encode(digest)
+}
+
+priv fn push_query_param(mut out: str, key: str, value: str) {
+    if !out.is_empty() {
+        let last = out.byte(out.len() - 1u64)
+        if last != '?' && last != '&' {
+            out.push("&")
+        }
+    }
+    out.push(key)
+    out.push("=")
+    std.enc.push_percent(mut out, value, .Component)
+}
+
+/// Builds an OAuth 2.0 authorization URL with `response_type=code` and PKCE `S256`.
+/// Strips any `#...` fragment from `config.authorize_url` (RFC 6749 section 3.1).
+/// All parameter values are RFC 3986 percent-encoded; `scopes` are space-joined.
+pub fn authorize_url(config: OAuthConfig, state: str, challenge: str) -> str {
+    let base_end = config.authorize_url.find("#") ?? config.authorize_url.len()
+    let out = config.authorize_url[0u64..base_end].clone()
+    if !out.contains("?") {
+        out.push("?")
+    }
+    push_query_param(mut out, "response_type", "code")
+    push_query_param(mut out, "client_id", config.client_id)
+    push_query_param(mut out, "redirect_uri", config.redirect_uri)
+    push_query_param(mut out, "state", state)
+    push_query_param(mut out, "code_challenge", challenge)
+    push_query_param(mut out, "code_challenge_method", "S256")
+    if !config.scopes.is_empty() {
+        push_query_param(mut out, "scope", std.text.join(config.scopes, " "))
+    }
+    out
+}
+
+/// Builds an `application/x-www-form-urlencoded` body for the authorization-code token
+/// exchange. Omits `client_secret` when empty (for public PKCE clients).
+pub fn token_exchange_form(
+    config: OAuthConfig,
+    code: str,
+    verifier: str,
+    client_secret: str = "",
+) -> str {
+    let form = web.Form.new()
+    form.add("grant_type", "authorization_code")
+    form.add("client_id", config.client_id)
+    form.add("code", code)
+    form.add("redirect_uri", config.redirect_uri)
+    form.add("code_verifier", verifier)
+    if !client_secret.is_empty() {
+        form.add("client_secret", client_secret)
+    }
+    form.to_urlencoded()
+}
+
+/// Returns true when both `expected` and `got` are non-empty and equal in constant time.
+pub fn verify_state(expected: str, got: str) -> bool {
+    if expected.is_empty() || got.is_empty() { return false }
+    ct_eq_str(got, expected)
+}

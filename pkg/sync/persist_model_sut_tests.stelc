@@ -1,0 +1,726 @@
+/// Conformance `verify.Sut` wrapping the real `Room`, `Overlay`, and `ServerCore`
+/// for `PersistModel`.
+namespace sync
+
+priv fn pm_cid(id: u8) -> ClientId {
+    if id == 0u8 { ClientId.new(0u64, 0u64) } else { ClientId.new(500u64, id.to_u64()) }
+}
+
+priv fn pm_cid_tag(c: ClientId) -> u8 {
+    if c.is_zero() { 0u8 } else { c.lo.to_u8() }
+}
+
+priv fn pm_pkt_to_req(pkt: PMPkt) -> PushRequest<PMOp> {
+    let ops: Vec<PushOp<PMOp>> = []
+    for i in 0u64..pkt.len.to_u64() {
+        let e = pkt.ops[i]
+        ops.push(PushOp { id: e.id.to_u64(), op: PMOp { uid: e.uid, kind: e.kind } })
+    }
+    PushRequest { client: pm_cid(pkt.cid), schema: 1u32, ops: move ops }
+}
+
+priv fn pm_req_to_pkt(req: PushRequest<PMOp>) -> PMPkt {
+    let pkt = pm_pkt_empty()
+    pkt.cid = pm_cid_tag(req.client)
+    for i in 0u64..req.ops.len() {
+        if i < 4u64 {
+            let po = req.ops[i]
+            pkt.ops[i] = PMEntry { id: po.id.to_u8(), uid: po.op.uid, kind: po.op.kind }
+            pkt.len += 1u8
+        }
+    }
+    pkt
+}
+
+priv fn pm_rej_mask(resp: PushResponse) -> u8 {
+    let m: u8 = 0u8
+    for i in 0u64..resp.rejected.len() {
+        m = m | pm_bit(resp.rejected[i].id.to_u8())
+    }
+    m
+}
+
+priv struct RealPersistSut {
+    priv cfg: PersistModel,
+    priv srv: ServerCore<PMDoc, PMOp, PMOp>,
+    priv srv_hist: [u8; 10],
+    priv srv_gen_through: [u8; 6],
+    priv srv_rej: [u8; 6],
+    priv srv_pruned: u8,
+    priv room: Room<PMDoc, PMOp>,
+    priv mounted: bool,
+    priv dirty: bool,
+    priv saved: PMSnap,
+    priv dead_len: u8,
+    priv dead: [PMPkt; 2],
+    priv push_req: Option<(AttemptId, PushRequest<PMOp>)>,
+    priv push_resp: Option<(AttemptId, PMPkt, PushResponse)>,
+    priv push_gap: Option<(AttemptId, PMPkt)>,
+    priv pull_req: Option<(AttemptId, PullRequest)>,
+    priv pull_resp: Option<(AttemptId, PullRequest, PullResponse<PMDoc, PMOp>, PMPullResp)>,
+    priv next_uid: u8,
+    priv next_cid: u8,
+    priv expected_uids: u8,
+    priv discarded_uids: u8,
+    priv flicker_exempt_uids: u8,
+    priv rotated_since_save: bool,
+    priv dup_exempt: bool,
+    priv saw_post_restore_push: bool,
+    priv saw_zero_cid_net: bool,
+    priv saw_flicker: bool,
+    priv crashes_left: u8,
+    priv faults_left: u8,
+    priv saves_left: u8,
+}
+
+priv fn real_persist_sut_new(cfg: PersistModel) -> RealPersistSut {
+    let cid = if cfg.start_mounted { 1u8 } else { 0u8 }
+    let next_cid = if cfg.start_mounted { 2u8 } else { 1u8 }
+    RealPersistSut {
+        cfg,
+        srv: ServerCore.new(PMDoc { mask: 0u8, dup: false }),
+        srv_hist: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        srv_gen_through: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        srv_rej: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        srv_pruned: 0u8,
+        room: Room.new(pm_cid(cid), PMDoc { mask: 0u8, dup: false }),
+        mounted: cfg.start_mounted,
+        dirty: false,
+        saved: pm_snap_empty(),
+        dead_len: 0u8,
+        dead: [pm_pkt_empty(), pm_pkt_empty()],
+        push_req: .None,
+        push_resp: .None,
+        push_gap: .None,
+        pull_req: .None,
+        pull_resp: .None,
+        next_uid: 1u8,
+        next_cid,
+        expected_uids: 0u8,
+        discarded_uids: 0u8,
+        flicker_exempt_uids: 0u8,
+        rotated_since_save: false,
+        dup_exempt: false,
+        saw_post_restore_push: false,
+        saw_zero_cid_net: false,
+        saw_flicker: false,
+        crashes_left: cfg.max_crashes,
+        faults_left: cfg.max_faults,
+        saves_left: cfg.max_saves,
+    }
+}
+
+priv fn sut_push_dead(mut sut: RealPersistSut, pkt: PMPkt) {
+    if pkt.len > 0u8 && sut.dead_len < 2u8 {
+        sut.dead[sut.dead_len.to_u64()] = pkt
+        sut.dead_len += 1u8
+    }
+}
+
+priv fn sut_remove_dead(mut sut: RealPersistSut, idx: u8) -> PMPkt {
+    let pkt = sut.dead[idx.to_u64()]
+    if idx == 0u8 && sut.dead_len == 2u8 {
+        sut.dead[0u64] = sut.dead[1u64]
+    }
+    sut.dead_len -= 1u8
+    sut.dead[sut.dead_len.to_u64()] = pm_pkt_empty()
+    pkt
+}
+
+priv fn sut_sync_inflight(mut sut: RealPersistSut) {
+    if sut.room.in_flight_push_id().is_none() {
+        sut.push_req = .None
+        sut.push_resp = .None
+        sut.push_gap = .None
+    }
+    if sut.room.in_flight_pull_id().is_none() {
+        sut.pull_req = .None
+        sut.pull_resp = .None
+    }
+}
+
+priv fn sut_absorb(mut sut: RealPersistSut, move st: Step<PMOp>) {
+    let rmax = sut.room.restored_max_op_id()
+    let Step { effects, .. } = move st
+    for ef in move effects {
+        match ef {
+            .Push { attempt, request } => {
+                if request.client.is_zero() { sut.saw_zero_cid_net = true }
+                if rmax > 0u64 {
+                    for i in 0u64..request.ops.len() {
+                        if request.ops[i].id > rmax { sut.saw_post_restore_push = true }
+                    }
+                }
+                sut.push_req = .Some((attempt, move request))
+                sut.push_resp = .None
+                sut.push_gap = .None
+            },
+            .Pull { attempt, request } => {
+                if request.client.is_zero() { sut.saw_zero_cid_net = true }
+                sut.pull_req = .Some((attempt, request))
+                sut.pull_resp = .None
+            },
+            _ => {},
+        }
+    }
+    sut_sync_inflight(mut sut)
+}
+
+priv fn sut_exec_push(mut sut: RealPersistSut, req: PushRequest<PMOp>) -> Option<PushResponse> {
+    let user = UserId.new(1u64)
+    let cid_tag = pm_cid_tag(req.client).to_u64()
+    let prev_seq = sut.srv.seq()
+    let prev_doc = sut.srv.state().mask
+    let prev_th = sut.srv.through_for(user, req.client)
+    let res: Result<PushOutcome, ServerError> = try {
+        sut.srv.push(PMPolicy {}, user, req)?
+    }
+    match res {
+        .Ok(out) => {
+            // Mirror intermediate srv_hist entries for each newly committed Good op.
+            let seq = prev_seq
+            let doc = prev_doc
+            let th = prev_th
+            for i in 0u64..req.ops.len() {
+                let po = req.ops[i]
+                if po.id <= th { continue }
+                if po.op.kind is .Good {
+                    doc = doc | pm_bit(po.op.uid)
+                    seq += 1u64
+                    if seq < 10u64 { sut.srv_hist[seq] = doc }
+                }
+                th = po.id
+            }
+            sut.srv_rej[cid_tag] = sut.srv_rej[cid_tag] | pm_rej_mask(out.response)
+            .Some(out.response)
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn sut_note_rot(mut sut: RealPersistSut, prev_cid: u8, prev_rmax: u8) {
+    let cur_cid = pm_cid_tag(sut.room.client_id())
+    let cur_rmax = sut.room.restored_max_op_id().to_u8()
+    if prev_cid != 0u8 && cur_cid != prev_cid {
+        sut.rotated_since_save = true
+        sut.dirty = true
+    } else if cur_rmax != prev_rmax {
+        sut.dirty = true
+    }
+}
+
+priv fn sut_check_flicker(mut sut: RealPersistSut) {
+    let want = sut.expected_uids & (255u8 ^ (sut.discarded_uids | sut.flicker_exempt_uids))
+    if (sut.room.get().mask & want) != want {
+        sut.saw_flicker = true
+    }
+}
+
+impl verify.Sut<PMState, PMAct> for RealPersistSut {
+    fn reset(mut sut: Self) {
+        let cfg = sut.cfg
+        sut = real_persist_sut_new(cfg)
+    }
+
+    fn apply(mut sut: Self, a: PMAct) fails { verify.Refused } {
+        let user = UserId.new(1u64)
+        match a {
+            .Mount => {
+                let cid = sut.next_cid
+                sut.next_cid += 1u8
+                sut.mounted = true
+                if sut.room.client_id().is_zero() {
+                    sut.room.set_initial_client_id(pm_cid(cid))
+                } else if sut.room.restored_max_op_id() > 0u64 || sut.room.is_awaiting_reconcile() {
+                    sut.room.set_next_client_id(pm_cid(cid))
+                }
+                let st = sut.room.start()
+                sut_absorb(mut sut, move st)
+            },
+            .SubmitGood | .SubmitBad => {
+                let kind: PMOpKind = if a is .SubmitGood { .Good } else { .Bad }
+                let uid = sut.next_uid
+                sut.next_uid += 1u8
+                sut.dirty = true
+                if kind is .Good { sut.expected_uids = sut.expected_uids | pm_bit(uid) }
+                let op = PMOp { uid, kind }
+                if !sut.mounted {
+                    let _ = sut.room.enqueue(op)
+                } else {
+                    let (_id, st) = sut.room.submit(op)
+                    sut_absorb(mut sut, move st)
+                }
+            },
+            .SaveSnapshot => {
+                sut.saves_left -= 1u8
+                let sn = sut.room.to_snapshot()
+                let pend: [PMEntry; 4] = [pm_entry_zero(), pm_entry_zero(), pm_entry_zero(), pm_entry_zero()]
+                let plen = sn.pending.len().to_u8()
+                for i in 0u64..sn.pending.len() {
+                    pend[i] = PMEntry {
+                        id: sn.pending[i].id.raw.to_u8(),
+                        uid: sn.pending[i].op.uid,
+                        kind: sn.pending[i].op.kind,
+                    }
+                }
+                let rmax: u8 = if plen == 0u8 {
+                    0u8
+                } else {
+                    let last = pend[(plen - 1u8).to_u64()].id
+                    let sr = sn.restored_max_op_id.to_u8()
+                    if (sn.awaiting_reconcile || sr > 0u8) && sr < last { sr } else { last }
+                }
+                let eff_pushed = if sn.pulled_through > sn.pushed_through { sn.pulled_through } else { sn.pushed_through }
+                sut.saved = PMSnap {
+                    has: true,
+                    cid: pm_cid_tag(sn.client_id),
+                    gen: sn.gen.to_u8(),
+                    base_seq: sn.base_seq.to_u8(),
+                    base_doc: sn.base.mask,
+                    pulled: sn.pulled_through.to_u8(),
+                    pushed: eff_pushed.to_u8(),
+                    next_op: sn.next_op_id.to_u8(),
+                    restored_max: rmax,
+                    need_snap: sn.need_snapshot,
+                    pending_len: plen,
+                    pending: pend,
+                }
+                sut.dirty = false
+                sut.rotated_since_save = false
+            },
+            .CrashAndReload => {
+                sut.crashes_left -= 1u8
+                if sut.push_req is .Some((_a, req)) {
+                    sut_push_dead(mut sut, pm_req_to_pkt(req))
+                }
+                if sut.rotated_since_save { sut.dup_exempt = true }
+                let fresh = sut.next_cid
+                sut.next_cid += 1u8
+                let sv = sut.saved
+                let is_dirty = sv.pending_len > 0u8
+                let pvec: Vec<Pending<PMOp>> = []
+                let exp: u8 = 0u8
+                for i in 0u64..sv.pending_len.to_u64() {
+                    let e = sv.pending[i]
+                    if e.kind is .Good { exp = exp | pm_bit(e.uid) }
+                    pvec.push(Pending { id: OpId.new(e.id.to_u64()), op: PMOp { uid: e.uid, kind: e.kind }, acked: false })
+                }
+                let snap = RoomSnapshot<PMDoc, PMOp> {
+                    client_id: pm_cid(if is_dirty { sv.cid } else { fresh }),
+                    entity_counter: 0u64,
+                    config: RoomConfig {},
+                    base: PMDoc { mask: sv.base_doc, dup: false },
+                    pending: move pvec,
+                    next_op_id: if is_dirty { sv.next_op.to_u64() } else { 1u64 },
+                    needs_refresh: false,
+                    gen: sv.gen.to_u64(),
+                    base_seq: sv.base_seq.to_u64(),
+                    pulled_through: if is_dirty { sv.pulled.to_u64() } else { 0u64 },
+                    pushed_through: if is_dirty { sv.pushed.to_u64() } else { 0u64 },
+                    wanted_seq: sv.base_seq.to_u64(),
+                    pull_dirty: true,
+                    need_snapshot: sv.need_snap,
+                    next_attempt: 1u64,
+                    in_flight_push: .None,
+                    in_flight_pull: .None,
+                    live_kind: 0u8, live_attempt: 0u64,
+                    push_failures: 0u32, pull_failures: 0u32, live_failures: 0u32,
+                    push_backoff: false, pull_backoff: false, last_error: .None,
+                    pause_kind: 0u8, pause_error: .None, pause_schema: 0u32,
+                    awaiting_reconcile: is_dirty,
+                    restored_max_op_id: if is_dirty { sv.restored_max.to_u64() } else { 0u64 },
+                }
+                sut.room = Room.from_snapshot(move snap)
+                if is_dirty {
+                    sut.room.set_next_client_id(pm_cid(fresh))
+                }
+                sut.mounted = true
+                sut.dirty = false
+                sut.push_req = .None
+                sut.push_resp = .None
+                sut.push_gap = .None
+                sut.pull_req = .None
+                sut.pull_resp = .None
+                sut.expected_uids = exp
+                sut.discarded_uids = 0u8
+                sut.flicker_exempt_uids = 0u8
+                sut.rotated_since_save = false
+                let st = sut.room.start()
+                sut_absorb(mut sut, move st)
+            },
+            .DeliverPush => {
+                let .Some((att, req)) = std.mem.replace(mut sut.push_req, .None) else { fail verify.Refused {} }
+                let pkt = pm_req_to_pkt(req)
+                match sut_exec_push(mut sut, req) {
+                    .Some(resp) => { sut.push_resp = .Some((att, pkt, move resp)) },
+                    .None => { sut.push_gap = .Some((att, pkt)) },
+                }
+            },
+            .DeliverDeadPush { idx } => {
+                let pkt = sut_remove_dead(mut sut, idx)
+                let _ = sut_exec_push(mut sut, pm_pkt_to_req(pkt))
+            },
+            .DupDeadPush { idx } => {
+                sut.faults_left -= 1u8
+                let pkt = sut.dead[idx.to_u64()]
+                let _ = sut_exec_push(mut sut, pm_pkt_to_req(pkt))
+            },
+            .DupLivePush => {
+                sut.faults_left -= 1u8
+                let .Some((_a, req)) = sut.push_req else { fail verify.Refused {} }
+                let _ = sut_exec_push(mut sut, req.clone())
+            },
+            .DeliverPushOk => {
+                let .Some((att, _pkt, resp)) = std.mem.replace(mut sut.push_resp, .None) else { fail verify.Refused {} }
+                let prev_cid = pm_cid_tag(sut.room.client_id())
+                let prev_rmax = sut.room.restored_max_op_id().to_u8()
+                let st = sut.room.on_push_ok(att, resp)
+                sut_absorb(mut sut, move st)
+                sut.dirty = true
+                sut_note_rot(mut sut, prev_cid, prev_rmax)
+                sut_check_flicker(mut sut)
+            },
+            .DeliverPushGapErr => {
+                let .Some((att, _pkt)) = std.mem.replace(mut sut.push_gap, .None) else { fail verify.Refused {} }
+                let prev_cid = pm_cid_tag(sut.room.client_id())
+                let prev_rmax = sut.room.restored_max_op_id().to_u8()
+                let st = sut.room.on_push_err(att, .Conflict)
+                sut_absorb(mut sut, move st)
+                sut_note_rot(mut sut, prev_cid, prev_rmax)
+            },
+            .DeliverPushErr => {
+                sut.faults_left -= 1u8
+                let att = if std.mem.replace(mut sut.push_req, .None) is .Some((a0, req)) {
+                    sut_push_dead(mut sut, pm_req_to_pkt(req))
+                    a0
+                } else if std.mem.replace(mut sut.push_resp, .None) is .Some((a1, _p, _r)) {
+                    a1
+                } else {
+                    fail verify.Refused {}
+                }
+                let prev_cid = pm_cid_tag(sut.room.client_id())
+                let prev_rmax = sut.room.restored_max_op_id().to_u8()
+                let st = sut.room.on_push_err(att, .Timeout)
+                sut_absorb(mut sut, move st)
+                sut_note_rot(mut sut, prev_cid, prev_rmax)
+            },
+            .DeliverPull => {
+                let .Some((att, req)) = std.mem.replace(mut sut.pull_req, .None) else { fail verify.Refused {} }
+                let resp = sut.srv.pull(PMPolicy {}, user, req) catch { _ => fail verify.Refused {} }
+                let kind: PMPullKind = if resp.body is .Snapshot { .. } { .Snapshot } else { .Changes }
+                let meta = PMPullResp {
+                    kind,
+                    gen: resp.gen.to_u8(),
+                    seq: resp.seq.to_u8(),
+                    from_seq: req.since.to_u8(),
+                    through: resp.through.to_u8(),
+                    doc: sut.srv.state().mask,
+                }
+                sut.pull_resp = .Some((att, req, move resp, meta))
+            },
+            .DeliverPullStale => {
+                sut.faults_left -= 1u8
+                let .Some((att, req)) = std.mem.replace(mut sut.pull_req, .None) else { fail verify.Refused {} }
+                let pulled = sut.room.pulled_through()
+                let bseq = sut.room.base_seq()
+                let (seq, th) = if pulled > 0u64 { (bseq, pulled - 1u64) } else { (bseq - 1u64, pulled) }
+                let g = sut.room.gen()
+                let resp = PullResponse<PMDoc, PMOp> {
+                    seq, through: th, body: .Snapshot { state: PMDoc { mask: 0u8, dup: false } }, gen: g,
+                }
+                let meta = PMPullResp {
+                    kind: .Snapshot, gen: g.to_u8(), seq: seq.to_u8(), from_seq: 0u8, through: th.to_u8(), doc: 0u8,
+                }
+                sut.pull_resp = .Some((att, req, move resp, meta))
+            },
+            .DeliverPullStaleGen => {
+                sut.faults_left -= 1u8
+                let .Some((att, req)) = std.mem.replace(mut sut.pull_req, .None) else { fail verify.Refused {} }
+                let seq = sut.srv.tail_from()
+                let th = sut.srv_gen_through[pm_cid_tag(req.client).to_u64()].to_u64()
+                let doc = sut.srv_hist[seq]
+                let g = sut.srv.gen()
+                let resp = PullResponse<PMDoc, PMOp> {
+                    seq, through: th, body: .Snapshot { state: PMDoc { mask: doc, dup: false } }, gen: g,
+                }
+                let meta = PMPullResp {
+                    kind: .Snapshot, gen: g.to_u8(), seq: seq.to_u8(), from_seq: 0u8, through: th.to_u8(), doc,
+                }
+                sut.pull_resp = .Some((att, req, move resp, meta))
+            },
+            .DeliverPullWrongGenChanges => {
+                sut.faults_left -= 1u8
+                let .Some((att, req)) = std.mem.replace(mut sut.pull_req, .None) else { fail verify.Refused {} }
+                let g = sut.room.gen() + 1u64
+                let bseq = sut.room.base_seq()
+                let th = sut.room.pulled_through()
+                let resp = PullResponse<PMDoc, PMOp> {
+                    seq: bseq + 1u64, through: th, body: .Changes { from_seq: bseq, events: [] }, gen: g,
+                }
+                let meta = PMPullResp {
+                    kind: .Changes, gen: g.to_u8(), seq: (bseq + 1u64).to_u8(), from_seq: bseq.to_u8(), through: th.to_u8(), doc: 0u8,
+                }
+                sut.pull_resp = .Some((att, req, move resp, meta))
+            },
+            .DeliverPullOk => {
+                let .Some((att, _req, resp, _meta)) = std.mem.replace(mut sut.pull_resp, .None) else { fail verify.Refused {} }
+                let prev_cid = pm_cid_tag(sut.room.client_id())
+                let prev_rmax = sut.room.restored_max_op_id().to_u8()
+                let prev_seq = sut.room.base_seq()
+                let prev_gen = sut.room.gen()
+                let prev_pend = sut.room.pending_len()
+                let prev_pulled = sut.room.pulled_through()
+                let prev_pushed = sut.room.pushed_through()
+                let prev_need = sut.room.needs_snapshot()
+                let prev_next = sut.room.next_op_id()
+                let prev_await = sut.room.is_awaiting_reconcile()
+                let prev_pushed_gen = sut.room.pushed_gen
+                let resp_gen = resp.gen
+                let resp_th = resp.through
+                let is_snap = resp.body is .Snapshot { .. }
+                let will_apply = sut.room.will_apply_pull(resp)
+                let will_fence = if is_snap && will_apply && is_gen_changed(sut.room, resp_gen)
+                    && prev_pushed_gen == 0u64 && prev_pushed > prev_pulled && resp_th < prev_pushed
+                {
+                    let cap = pull_drop_cap(sut.room, resp_th)
+                    let pv = sut.room.overlay.pending_view()
+                    let cnt: u64 = 0u64
+                    let last: u64 = 0u64
+                    for i in 0u64..pv.len() {
+                        if pv[i].id.raw > cap { cnt += 1u64; last = pv[i].id.raw }
+                    }
+                    cnt > 0u64 && last > resp_th.saturating_add(cnt)
+                } else {
+                    false
+                }
+                if will_fence && (sut.dead_len > 0u8 || sut.srv.through_for(user, pm_cid(prev_cid)) > resp_th) {
+                    sut.dup_exempt = true
+                }
+                let st = sut.room.on_pull_ok(att, move resp)
+                sut_absorb(mut sut, move st)
+                if sut.room.base_seq() != prev_seq || sut.room.gen() != prev_gen
+                    || sut.room.pending_len() != prev_pend || sut.room.pulled_through() != prev_pulled
+                    || sut.room.pushed_through() != prev_pushed || sut.room.needs_snapshot() != prev_need
+                    || sut.room.next_op_id() != prev_next || sut.room.is_awaiting_reconcile() != prev_await
+                    || pm_cid_tag(sut.room.client_id()) != prev_cid
+                    || sut.room.restored_max_op_id().to_u8() != prev_rmax
+                {
+                    sut.dirty = true
+                }
+                sut_note_rot(mut sut, prev_cid, prev_rmax)
+                sut_check_flicker(mut sut)
+            },
+            .DeliverPullErr => {
+                sut.faults_left -= 1u8
+                let att = if std.mem.replace(mut sut.pull_req, .None) is .Some((a0, _)) {
+                    a0
+                } else if std.mem.replace(mut sut.pull_resp, .None) is .Some((a1, _, _, _)) {
+                    a1
+                } else {
+                    fail verify.Refused {}
+                }
+                let st = sut.room.on_pull_err(att, .Timeout)
+                sut_absorb(mut sut, move st)
+            },
+            .GenBump => {
+                sut.faults_left -= 1u8
+                let _ = sut.srv.bump_gen()
+                let seq = sut.srv.seq()
+                if seq < 10u64 { sut.srv_hist[seq] = sut.srv.state().mask }
+                for i in 0u8..6u8 {
+                    sut.srv_gen_through[i.to_u64()] = sut.srv.through_for(user, pm_cid(i)).to_u8()
+                }
+            },
+            .PruneClientCursor => {
+                sut.faults_left -= 1u8
+                let cid = sut.room.client_id()
+                let tag = pm_cid_tag(cid)
+                let _ = sut.srv.delete_client(user, cid)
+                sut.srv_rej[tag.to_u64()] = 0u8
+                sut.srv_pruned = sut.srv_pruned | pm_bit(tag)
+                sut.dup_exempt = true
+            },
+            .FirePushRetry => {
+                let pc = pm_cid_tag(sut.room.client_id())
+                let pr = sut.room.restored_max_op_id().to_u8()
+                let st = sut.room.on_timer(.PushRetry)
+                sut_absorb(mut sut, move st)
+                sut_note_rot(mut sut, pc, pr)
+            },
+            .FirePullRetry => {
+                let pc = pm_cid_tag(sut.room.client_id())
+                let pr = sut.room.restored_max_op_id().to_u8()
+                let st = sut.room.on_timer(.PullRetry)
+                sut_absorb(mut sut, move st)
+                sut_note_rot(mut sut, pc, pr)
+            },
+            .FireFallbackPoll => {
+                let pc = pm_cid_tag(sut.room.client_id())
+                let pr = sut.room.restored_max_op_id().to_u8()
+                let st = sut.room.on_timer(.FallbackPoll)
+                sut_absorb(mut sut, move st)
+                sut_note_rot(mut sut, pc, pr)
+            },
+            .DiscardHead => {
+                sut.faults_left -= 1u8
+                let was_await = sut.room.is_awaiting_reconcile()
+                let had_flight = sut.room.has_in_flight_push() || sut.dead_len > 0u8
+                    || sut.srv.through_for(user, sut.room.client_id()) > sut.room.pushed_through()
+                let pre_pushed = sut.room.pushed_through()
+                let acked_good: u8 = 0u8
+                if !was_await {
+                    let pv = sut.room.overlay.pending_view()
+                    for i in 0u64..pv.len() {
+                        if pv[i].id.raw <= pre_pushed && pv[i].op.kind is .Good {
+                            acked_good = acked_good | pm_bit(pv[i].op.uid)
+                        }
+                    }
+                }
+                let cand = pm_cid(sut.next_cid)
+                let st = sut.room.discard_head(cand) catch { SameClientId {} => fail verify.Refused {} }
+                if !was_await {
+                    if had_flight { sut.dup_exempt = true }
+                    sut.flicker_exempt_uids = sut.flicker_exempt_uids | acked_good
+                    sut.next_cid += 1u8
+                    for i in 0u64..st.outcomes.len() {
+                        if st.outcomes[i] is .Discarded { op, .. } {
+                            if op.kind is .Good {
+                                sut.discarded_uids = sut.discarded_uids | pm_bit(op.uid)
+                            }
+                        }
+                    }
+                    sut.dirty = true
+                    sut.rotated_since_save = true
+                    sut.push_req = .None
+                    sut.push_resp = .None
+                    sut.push_gap = .None
+                    sut.pull_req = .None
+                    sut.pull_resp = .None
+                }
+                sut_absorb(mut sut, move st)
+            },
+            .HmrRestore => {
+                sut.faults_left -= 1u8
+                if sut.push_req is .Some((_a, req)) {
+                    sut_push_dead(mut sut, pm_req_to_pkt(req))
+                }
+                let pc = pm_cid_tag(sut.room.client_id())
+                let pr = sut.room.restored_max_op_id().to_u8()
+                sut.push_req = .None
+                sut.push_resp = .None
+                sut.push_gap = .None
+                sut.pull_req = .None
+                sut.pull_resp = .None
+                let empty: Vec<AttemptId> = []
+                let st = sut.room.restore(empty)
+                sut_absorb(mut sut, move st)
+                sut_note_rot(mut sut, pc, pr)
+            },
+            .IdleTick => {},
+        }
+    }
+
+    fn observe(sut: Self) -> PMState {
+        let user = UserId.new(1u64)
+        let sn = sut.room.to_snapshot()
+        let pend: [PMEntry; 4] = [pm_entry_zero(), pm_entry_zero(), pm_entry_zero(), pm_entry_zero()]
+        for i in 0u64..sn.pending.len() {
+            pend[i] = PMEntry {
+                id: sn.pending[i].id.raw.to_u8(),
+                uid: sn.pending[i].op.uid,
+                kind: sn.pending[i].op.kind,
+            }
+        }
+        let (pstage, ppkt, prth, prrej, prgen): (PMPushStage, PMPkt, u8, u8, u8) = match sut.push_resp {
+            .Some((_a, pkt, resp)) => (.RespOk, pkt, resp.through.to_u8(), pm_rej_mask(resp), resp.gen.to_u8()),
+            .None => match sut.push_gap {
+                .Some((_a, pkt)) => (.RespGap, pkt, 0u8, 0u8, 0u8),
+                .None => match sut.push_req {
+                    .Some((_a, req)) => (.Req, pm_req_to_pkt(req), 0u8, 0u8, 0u8),
+                    .None => (.Idle, pm_pkt_empty(), 0u8, 0u8, 0u8),
+                },
+            },
+        }
+        let (qstage, qcid, qsince, qgen, qforce, qresp): (PMPullStage, u8, u8, u8, bool, PMPullResp) = match sut.pull_resp {
+            .Some((_a, req, _r, meta)) => (.Resp, pm_cid_tag(req.client), req.since.to_u8(), req.gen.to_u8(), req.force_snapshot, meta),
+            .None => match sut.pull_req {
+                .Some((_a, req)) => (.Req, pm_cid_tag(req.client), req.since.to_u8(), req.gen.to_u8(), req.force_snapshot, pm_pull_resp_empty()),
+                .None => (.Idle, 0u8, 0u8, 0u8, false, pm_pull_resp_empty()),
+            },
+        }
+        let c = PMClient {
+            mounted: sut.mounted,
+            cid: pm_cid_tag(sn.client_id),
+            fresh_cid: pm_cid_tag(sn.fresh_client_id),
+            gen: sn.gen.to_u8(),
+            base_seq: sn.base_seq.to_u8(),
+            base_doc: sn.base.mask,
+            view_doc: sut.room.get().mask,
+            pulled: sn.pulled_through.to_u8(),
+            pushed: sn.pushed_through.to_u8(),
+            pushed_gen: sn.pushed_gen.to_u8(),
+            next_op: sn.next_op_id.to_u8(),
+            pending_len: sn.pending.len().to_u8(),
+            pending: pend,
+            awaiting_reconcile: sn.awaiting_reconcile,
+            restored_max: sn.restored_max_op_id.to_u8(),
+            pull_dirty: sn.pull_dirty,
+            push_acked_during_pull: sn.push_acked_during_pull,
+            need_snap: sn.need_snapshot,
+            wanted_seq: sn.wanted_seq.to_u8(),
+            push_stage: pstage,
+            push_pkt: ppkt,
+            push_resp_through: prth,
+            push_resp_rej: prrej,
+            push_resp_gen: prgen,
+            pull_stage: qstage,
+            pull_req_cid: qcid,
+            pull_req_since: qsince,
+            pull_req_gen: qgen,
+            pull_req_force: qforce,
+            pull_resp: qresp,
+            push_backoff: sn.push_backoff,
+            pull_backoff: sn.pull_backoff,
+            push_failed: sn.push_failures > 0u32,
+            pull_failed: sn.pull_failures > 0u32,
+            dirty: sut.dirty,
+        }
+        let th: [u8; 6] = [
+            sut.srv.through_for(user, pm_cid(0u8)).to_u8(),
+            sut.srv.through_for(user, pm_cid(1u8)).to_u8(),
+            sut.srv.through_for(user, pm_cid(2u8)).to_u8(),
+            sut.srv.through_for(user, pm_cid(3u8)).to_u8(),
+            sut.srv.through_for(user, pm_cid(4u8)).to_u8(),
+            sut.srv.through_for(user, pm_cid(5u8)).to_u8(),
+        ]
+        PMState {
+            srv_gen: sut.srv.gen().to_u8(),
+            srv_seq: sut.srv.seq().to_u8(),
+            srv_tail_from: sut.srv.tail_from().to_u8(),
+            srv_doc: sut.srv.state().mask,
+            srv_dup: sut.srv.state().dup,
+            srv_hist: sut.srv_hist,
+            srv_through: th,
+            srv_gen_through: sut.srv_gen_through,
+            srv_rej: sut.srv_rej,
+            srv_pruned: sut.srv_pruned,
+            saved: sut.saved,
+            dead_len: sut.dead_len,
+            dead: sut.dead,
+            c,
+            next_uid: sut.next_uid,
+            next_cid: sut.next_cid,
+            expected_uids: sut.expected_uids,
+            discarded_uids: sut.discarded_uids,
+            flicker_exempt_uids: sut.flicker_exempt_uids,
+            rotated_since_save: sut.rotated_since_save,
+            dup_exempt: sut.dup_exempt,
+            saw_post_restore_push: sut.saw_post_restore_push,
+            saw_zero_cid_net: sut.saw_zero_cid_net,
+            saw_flicker: sut.saw_flicker,
+            crashes_left: sut.crashes_left,
+            faults_left: sut.faults_left,
+            saves_left: sut.saves_left,
+        }
+    }
+}

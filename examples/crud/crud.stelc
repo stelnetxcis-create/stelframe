@@ -1,0 +1,16 @@
+/// Task tracker: a client-side-routed CRUD app in one zero-import `wasm32` island.
+///
+/// Mount it on a page that answers every app URL with the same HTML, passing `Props`
+/// (`path`, optional `user`, and optional `seed` row count). Changes live in memory;
+/// only loading (`GET /api/items`) talks to a server.
+namespace crud
+
+pub fn app() -> web.App<State, Msg, Props> {
+    web.App.from("crud", init, draw, on).on_mount(on_mount).listen(listen)
+}
+
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch(app(), op, h, arg, input, mut out)
+}

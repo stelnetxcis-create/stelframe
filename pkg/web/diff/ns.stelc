@@ -1,0 +1,51 @@
+/// DOM namespace tracking helpers for `Reconciler` (HTML, SVG, MathML, and `<foreignObject>`).
+namespace web
+
+priv fn elem_ns(parent_ns: u8, t: Tree, tag: StrSpan) -> u8 {
+    if Tree.span_eq_str(t, tag, "svg") { web.internal.NS_SVG }
+    else if Tree.span_eq_str(t, tag, "math") { web.internal.NS_MATH }
+    else { parent_ns }
+}
+
+priv fn child_ns(ns: u8, t: Tree, tag: StrSpan) -> u8 {
+    if ns == web.internal.NS_SVG && Tree.span_eq_str(t, tag, "foreignObject") { web.internal.NS_HTML } else { ns }
+}
+
+priv fn emit_el_in_ns(mut ops: OpBuffer, h: u32, parent_ns: u8, t: Tree, tag: StrSpan, key_id: u64) -> u8 {
+    let ns = elem_ns(parent_ns, t, tag)
+    let lo = tag.off.to_u64()
+    let hi = lo + tag.len.to_u64()
+    if ns == web.internal.NS_HTML { ops.create_el_b(h, t.strs.view_of()[lo..hi], key_id) }
+    else { ops.create_el_ns_b(h, ns, t.strs.view_of()[lo..hi], key_id) }
+    ns
+}
+
+priv fn span_eq_ci(t: Tree, sp: StrSpan, lower: str) -> bool {
+    let n = sp.len.to_u64()
+    if n != lower.len() { return false }
+    let lo = sp.off.to_u64()
+    for i in 0..n {
+        if to_lower_ascii(t.strs.byte(lo + i)) != lower.byte(i) { return false }
+    }
+    true
+}
+
+priv fn find_sandbox_attr(t: Tree, n: Node) -> Option<StrSpan> {
+    let ao = n.attr_off.to_u64()
+    for i in 0..n.attr_len.to_u64() {
+        let a = t.attrs[ao + i]
+        if span_eq_ci(t, a.name, "sandbox") { return .Some(a.val) }
+    }
+    .None
+}
+
+/// Prevents reusing an `<iframe>` when its `sandbox` attribute differs in presence or value,
+/// so an element holding a prior `srcdoc` cannot be unsandboxed or weakened in place.
+priv fn same_iframe_sandbox(ot: Tree, a: Node, nt: Tree, b: Node) -> bool {
+    if !span_eq_ci(ot, a.text, "iframe") { return true }
+    match (find_sandbox_attr(ot, a), find_sandbox_attr(nt, b)) {
+        (.None, .None) => true,
+        (.Some(sa), .Some(sb)) => tree_span_eq(ot, sa, nt, sb),
+        _ => false,
+    }
+}

@@ -1,0 +1,341 @@
+/// Opt-in binary-safe IndexedDB key-value API (`caps: []`, zero `unsafe`, zero FFI).
+/// Commands and replies multiplex over `OP_CMD_HOST` (47) and `IN_HOST` (11) into lazy
+/// `js/stelc-host.js` so apps that never call them pay zero bytes in `stelc-boot*.min.js`.
+///
+/// Values travel as raw bytes through the BWOP binary arena (`WireOut.bytes`) with no base64
+/// overhead and no UTF-8 re-encoding.
+namespace web
+
+/// Maximum UTF-8 byte length of an IndexedDB database or object store name.
+pub const MAX_IDB_NAME_BYTES: u64 = 128u64
+/// Maximum UTF-8 byte length of an IndexedDB key or prefix.
+pub const MAX_IDB_KEY_BYTES: u64 = 1024u64
+/// Maximum byte length of a single value (and combined values in one `Cmds.idb_batch`).
+pub const MAX_IDB_VALUE_BYTES: u64 = 16_777_216u64
+/// Maximum number of operations in one atomic `Cmds.idb_batch` transaction.
+pub const MAX_IDB_BATCH_OPS: u64 = 1024u64
+/// Maximum number of keys returned by one `Cmds.idb_keys` call.
+pub const MAX_IDB_KEYS: u32 = 4096u32
+
+// Outbound `HC_IDB` sub-operations (must match `js/stelc-host.js`).
+priv const IDB_OP_GET: u8 = 0u8
+priv const IDB_OP_PUT: u8 = 1u8
+priv const IDB_OP_DELETE: u8 = 2u8
+priv const IDB_OP_BATCH: u8 = 3u8
+priv const IDB_OP_KEYS: u8 = 4u8
+priv const IDB_OP_CLEAR: u8 = 5u8
+priv const IDB_OP_INVALID: u8 = 255u8
+
+// Inbound `HK_IDB_REPLY` tags (must match `js/stelc-host.js`).
+priv const IDB_REP_NONE: u8 = 0u8
+priv const IDB_REP_SOME: u8 = 1u8
+priv const IDB_REP_OK: u8 = 2u8
+priv const IDB_REP_KEYS: u8 = 3u8
+priv const IDB_ERR_UNAVAILABLE: u8 = 4u8
+priv const IDB_ERR_QUOTA: u8 = 5u8
+priv const IDB_ERR_BLOCKED: u8 = 6u8
+priv const IDB_ERR_ABORTED: u8 = 7u8
+priv const IDB_ERR_INVALID: u8 = 8u8
+priv const IDB_ERR_FAILED: u8 = 9u8
+
+/// Options for `Cmds.idb_get`, `Cmds.idb_put`, `Cmds.idb_delete`, `Cmds.idb_batch`, and `Cmds.idb_clear`.
+///
+/// Each database is opened at version `1` and creates `store` (default `"kv"`) on initial creation.
+/// Use distinct database names when you need independent object stores.
+@derive(Eq, Show)
+pub struct IdbOptions {
+    pub store: str = "kv"
+    /// Per-value (and per-batch total) byte limit, clamped to `MAX_IDB_VALUE_BYTES` (16 MiB).
+    pub max_bytes: u64 = 16_777_216u64
+}
+
+/// Options for `Cmds.idb_keys`.
+@derive(Eq, Show)
+pub struct IdbKeysOptions {
+    pub store: str = "kv"
+    /// Maximum number of matching keys to return, clamped to `MAX_IDB_KEYS` (4,096).
+    /// Passing `0` returns an empty list after confirming the database is accessible.
+    pub limit: u32 = 4096u32
+}
+
+/// One mutation inside an atomic `Cmds.idb_batch` `readwrite` transaction.
+@derive(Eq, Show)
+pub enum IdbOp {
+    Put(str, Vec<u8>)
+    Delete(str)
+}
+
+/// Successful reply delivered to `Subs.idb`.
+@derive(Eq, Show)
+pub enum IdbReply {
+    /// Result of `Cmds.idb_get`. `.None` means the key is absent; `.Some([])` means an explicit
+    /// zero-byte value was stored.
+    Value(Option<Vec<u8>>)
+    /// Result of `Cmds.idb_put`, `Cmds.idb_delete`, `Cmds.idb_batch`, or `Cmds.idb_clear` after
+    /// the `readwrite` transaction has committed (`tx.oncomplete`, using the browser's default
+    /// transaction durability).
+    Ok
+    /// Result of `Cmds.idb_keys`: matching string keys in ascending UTF-16 code-unit order.
+    Keys(Vec<str>)
+}
+
+/// Failure delivered to `Subs.idb` when an IndexedDB operation cannot complete.
+@derive(Eq, Show)
+pub enum IdbError {
+    /// `indexedDB` is absent, disabled, or blocked by origin/privacy policy (`SecurityError`).
+    Unavailable
+    /// Browser storage quota was exceeded (`QuotaExceededError`).
+    QuotaExceeded
+    /// Opening or upgrading the database was blocked by another open connection (`onblocked`)
+    /// or timed out waiting for `indexedDB.open` to settle (10 s).
+    Blocked
+    /// The transaction aborted before committing (`AbortError` / `onabort`).
+    Aborted
+    /// Empty or oversized database/store name or key, oversized value/batch, or `DataError`.
+    Invalid
+    /// Any other IndexedDB failure with a bounded diagnostic message.
+    Failed(str)
+}
+
+priv fn valid_idb_name(s: str) -> bool {
+    !s.is_empty() && s.len() <= MAX_IDB_NAME_BYTES
+}
+
+priv fn valid_idb_key(s: str) -> bool {
+    !s.is_empty() && s.len() <= MAX_IDB_KEY_BYTES
+}
+
+priv fn clamp_idb_max(v: u64) -> u64 {
+    if v > MAX_IDB_VALUE_BYTES { MAX_IDB_VALUE_BYTES } else { v }
+}
+
+priv fn push_idb_invalid<M>(mut c: Cmds<M>, reply_key: str) {
+    if reply_key.is_empty() { return }
+    let w = WireOut.with_capacity(5u64 + reply_key.len())
+    w.str(reply_key)
+    w.u8(IDB_OP_INVALID)
+    push_host_cmd(mut c, HC_IDB, w.into_vec())
+}
+
+/// Reads the raw bytes stored under `key` in `db`.
+/// Receive `Result<IdbReply, IdbError>` (`.Ok(.Value(opt))`) via `Subs.idb(reply_key, ...)`.
+/// Pass a non-empty `reply_key` to receive the reply; an empty `reply_key` suppresses the reply.
+pub fn Cmds.idb_get<M>(
+    mut c: Cmds<M>,
+    reply_key: str,
+    db: str,
+    key: str,
+    o: IdbOptions = IdbOptions {},
+) {
+    if !valid_idb_name(db) || !valid_idb_name(o.store) || !valid_idb_key(key) {
+        push_idb_invalid(mut c, reply_key)
+        return
+    }
+    let cap = clamp_idb_max(o.max_bytes)
+    let w = WireOut.with_capacity(21u64 + reply_key.len() + db.len() + o.store.len() + key.len())
+    w.str(reply_key)
+    w.u8(IDB_OP_GET)
+    w.str(db)
+    w.str(o.store)
+    w.str(key)
+    w.u32(cap.to_u32())
+    push_host_cmd(mut c, HC_IDB, w.into_vec())
+}
+
+/// Stores raw `value` bytes under `key` in `db`, replying `.Ok(.Ok)` via `Subs.idb(reply_key, ...)`
+/// only after the `readwrite` transaction commits (`tx.oncomplete`).
+/// Pass `""` for `reply_key` for a fire-and-forget write with no reply event.
+pub fn Cmds.idb_put<M>(
+    mut c: Cmds<M>,
+    reply_key: str,
+    db: str,
+    key: str,
+    value: [u8],
+    o: IdbOptions = IdbOptions {},
+) {
+    let cap = clamp_idb_max(o.max_bytes)
+    if !valid_idb_name(db) || !valid_idb_name(o.store) || !valid_idb_key(key) || value.len() > cap {
+        push_idb_invalid(mut c, reply_key)
+        return
+    }
+    let w = WireOut.with_capacity(21u64 + reply_key.len() + db.len() + o.store.len() + key.len() + value.len())
+    w.str(reply_key)
+    w.u8(IDB_OP_PUT)
+    w.str(db)
+    w.str(o.store)
+    w.str(key)
+    w.bytes(value)
+    push_host_cmd(mut c, HC_IDB, w.into_vec())
+}
+
+/// Deletes `key` from `db`, replying `.Ok(.Ok)` via `Subs.idb(reply_key, ...)` after commit.
+/// Pass `""` for `reply_key` for a fire-and-forget delete with no reply event.
+pub fn Cmds.idb_delete<M>(
+    mut c: Cmds<M>,
+    reply_key: str,
+    db: str,
+    key: str,
+    o: IdbOptions = IdbOptions {},
+) {
+    if !valid_idb_name(db) || !valid_idb_name(o.store) || !valid_idb_key(key) {
+        push_idb_invalid(mut c, reply_key)
+        return
+    }
+    let w = WireOut.with_capacity(17u64 + reply_key.len() + db.len() + o.store.len() + key.len())
+    w.str(reply_key)
+    w.u8(IDB_OP_DELETE)
+    w.str(db)
+    w.str(o.store)
+    w.str(key)
+    push_host_cmd(mut c, HC_IDB, w.into_vec())
+}
+
+/// Applies `ops` atomically inside a single `readwrite` IndexedDB transaction.
+/// If any operation fails or exceeds limits, the whole transaction aborts without partial writes.
+/// Replies `.Ok(.Ok)` via `Subs.idb(reply_key, ...)` after `tx.oncomplete` (or skips reply if `""`).
+pub fn Cmds.idb_batch<M>(
+    mut c: Cmds<M>,
+    reply_key: str,
+    db: str,
+    ops: [IdbOp],
+    o: IdbOptions = IdbOptions {},
+) {
+    if !valid_idb_name(db) || !valid_idb_name(o.store) || ops.len() > MAX_IDB_BATCH_OPS {
+        push_idb_invalid(mut c, reply_key)
+        return
+    }
+    let cap = clamp_idb_max(o.max_bytes)
+    let total_val: u64 = 0u64
+    let est: u64 = 17u64 + reply_key.len() + db.len() + o.store.len()
+    for i in 0..ops.len() {
+        match ops[i] {
+            .Put(k, v) => {
+                if !valid_idb_key(k) || v.len() > cap - total_val {
+                    push_idb_invalid(mut c, reply_key)
+                    return
+                }
+                total_val += v.len()
+                est += 9u64 + k.len() + v.len()
+            },
+            .Delete(k) => {
+                if !valid_idb_key(k) {
+                    push_idb_invalid(mut c, reply_key)
+                    return
+                }
+                est += 5u64 + k.len()
+            },
+        }
+    }
+    let w = WireOut.with_capacity(est)
+    w.str(reply_key)
+    w.u8(IDB_OP_BATCH)
+    w.str(db)
+    w.str(o.store)
+    w.u32(ops.len().to_u32())
+    for i in 0..ops.len() {
+        match ops[i] {
+            .Put(k, v) => { w.u8(0u8); w.str(k); w.bytes(v) },
+            .Delete(k) => { w.u8(1u8); w.str(k) },
+        }
+    }
+    push_host_cmd(mut c, HC_IDB, w.into_vec())
+}
+
+/// Lists string keys in `db` starting with `prefix` (empty `prefix` lists all string keys),
+/// in ascending UTF-16 code-unit order, up to `o.limit` (capped at `MAX_IDB_KEYS`).
+/// Receive `.Ok(.Keys(keys))` via `Subs.idb(reply_key, ...)`.
+pub fn Cmds.idb_keys<M>(
+    mut c: Cmds<M>,
+    reply_key: str,
+    db: str,
+    prefix: str = "",
+    o: IdbKeysOptions = IdbKeysOptions {},
+) {
+    if !valid_idb_name(db) || !valid_idb_name(o.store) || prefix.len() > MAX_IDB_KEY_BYTES {
+        push_idb_invalid(mut c, reply_key)
+        return
+    }
+    let limit = if o.limit > MAX_IDB_KEYS { MAX_IDB_KEYS } else { o.limit }
+    let w = WireOut.with_capacity(21u64 + reply_key.len() + db.len() + o.store.len() + prefix.len())
+    w.str(reply_key)
+    w.u8(IDB_OP_KEYS)
+    w.str(db)
+    w.str(o.store)
+    w.str(prefix)
+    w.u32(limit)
+    push_host_cmd(mut c, HC_IDB, w.into_vec())
+}
+
+/// Removes every entry from `o.store` in `db`, replying `.Ok(.Ok)` via `Subs.idb(reply_key, ...)`
+/// after commit (or skips reply if `reply_key` is `""`).
+pub fn Cmds.idb_clear<M>(
+    mut c: Cmds<M>,
+    reply_key: str,
+    db: str,
+    o: IdbOptions = IdbOptions {},
+) {
+    if !valid_idb_name(db) || !valid_idb_name(o.store) {
+        push_idb_invalid(mut c, reply_key)
+        return
+    }
+    let w = WireOut.with_capacity(13u64 + reply_key.len() + db.len() + o.store.len())
+    w.str(reply_key)
+    w.u8(IDB_OP_CLEAR)
+    w.str(db)
+    w.str(o.store)
+    push_host_cmd(mut c, HC_IDB, w.into_vec())
+}
+
+priv fn decode_idb_reply(payload: [u8]) -> Result<IdbReply, IdbError> fails { WireError } {
+    let r = WireIn.new(payload)
+    let tag = r.u8()?
+    let res: Result<IdbReply, IdbError> = if tag == IDB_REP_NONE {
+        .Ok(.Value(.None))
+    } else if tag == IDB_REP_SOME {
+        if r.remaining() > 4u64 + MAX_IDB_VALUE_BYTES { fail .BadData }
+        let data = r.bytes()?
+        if data.len() > MAX_IDB_VALUE_BYTES { fail .BadData }
+        .Ok(.Value(.Some(move data)))
+    } else if tag == IDB_REP_OK {
+        .Ok(.Ok)
+    } else if tag == IDB_REP_KEYS {
+        let count = r.u32()?.to_u64()
+        if count > MAX_IDB_KEYS.to_u64() { fail .BadData }
+        if count > r.remaining() / 4u64 { fail .UnexpectedEof }
+        let keys = Vec.with_capacity<str>(count)
+        for _i in 0..count {
+            keys.push(r.str()?)
+        }
+        .Ok(.Keys(move keys))
+    } else if tag == IDB_ERR_UNAVAILABLE {
+        .Err(.Unavailable)
+    } else if tag == IDB_ERR_QUOTA {
+        .Err(.QuotaExceeded)
+    } else if tag == IDB_ERR_BLOCKED {
+        .Err(.Blocked)
+    } else if tag == IDB_ERR_ABORTED {
+        .Err(.Aborted)
+    } else if tag == IDB_ERR_INVALID {
+        .Err(.Invalid)
+    } else if tag == IDB_ERR_FAILED {
+        let msg = r.str()?
+        .Err(.Failed(move msg))
+    } else {
+        fail .BadTag
+    }
+    if r.remaining() != 0u64 { fail .BadData }
+    res
+}
+
+/// Receives the one-shot reply for `Cmds.idb_*` commands issued with `reply_key`.
+/// Truncated, malformed, invalid-UTF-8, unknown-tag, oversized, or trailing-byte payloads are dropped.
+pub fn Subs.idb<M>(mut sub: Subs<M>, reply_key: str, send: (move Result<IdbReply, IdbError>) -> M) {
+    if sub.core.is_route {
+        if host_hit(sub.core.target, HK_IDB_REPLY, reply_key) {
+            let .Ok(res) = try { decode_idb_reply(sub.core.payload)? } else { return }
+            sub.routed.push(send(move res))
+        }
+        return
+    }
+    sub.core.wants_host = true
+}

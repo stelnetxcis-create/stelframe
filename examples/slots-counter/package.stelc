@@ -1,0 +1,13 @@
+/// Freestanding, zero-import `wasm32-unknown-unknown` counter island built on `web.slots`.
+Package {
+    name: "slots_counter"
+    src: "."
+    entry: "slots_counter.bw_call"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web" },
+        Dep { name: "web.slots" },
+    ]
+}

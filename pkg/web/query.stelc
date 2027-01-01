@@ -1,0 +1,266 @@
+/// `Query<T, E>` — single-slot typed async query with in-flight dedup, same-request reuse,
+/// abort-on-change, SSR seeding, `Query.listen`, and once-on-arrival decoding.
+/// Pure, `std.Storable`, and `Wire`. All fields are private so `is_waiting()` always matches
+/// `active_request().is_some()`.
+namespace web
+
+/// Options for `Query.load`.
+@derive(Copy, Eq, Show)
+pub struct LoadOptions {
+    /// When `true`, keeps the previous request's value visible (with `is_previous() == true`)
+    /// while a different request loads. Defaults to `false` so stale data from another
+    /// identity (e.g. user A) never flashes as the new one (user B).
+    pub keep_previous: bool = false
+}
+
+/// An HTTP reply tagged with the `RequestId` that produced it.
+/// Emitted by `Query.listen` and checked by `Query.receive` / `Query.receive_with` so a late
+/// or queued reply from an older request can never apply after `load` switched requests.
+@derive(Eq, Show)
+pub struct Query.Reply {
+    priv id: RequestId
+    priv result: Result<Response, NetError>
+}
+
+pub fn Query.Reply.new(id: RequestId, move result: Result<Response, NetError>) -> Query.Reply {
+    Query.Reply { id, result: move result }
+}
+
+pub fn Query.Reply.id(r: Query.Reply) -> RequestId { r.id }
+
+/// Pre-encoded wire form of `Request` stored by `Query` for `refresh()` and HMR snapshots.
+/// Flattening `Method` and `Body` at the `load`/`seeded` call site lets `--lto full` drop
+/// unused `Body` encoders (such as `Form.to_urlencoded`) and `Method` variants.
+@derive(Eq, Show, Wire)
+priv struct SavedRequest {
+    pub method: str
+    pub url: str
+    pub content_type: str
+    pub body: Vec<u8>
+    pub headers: Vec<(str, str)>
+    pub timeout_ms: u32
+}
+
+priv fn saved_from_request(move req: Request) -> SavedRequest {
+    let Request { method, url, body, headers, timeout_ms } = req
+    let (ct, bytes) = encode_request_body(move body)
+    SavedRequest {
+        method: method.as_str(),
+        url: move url,
+        content_type: move ct,
+        body: move bytes,
+        headers: move headers,
+        timeout_ms,
+    }
+}
+
+/// Request identity compares method, URL, and encoded body (including content type),
+/// intentionally ignoring `headers` and `timeout_ms` so a rotated auth token or adjusted
+/// timeout does not reset cached data.
+priv fn saved_same_identity(a: SavedRequest, b: SavedRequest) -> bool {
+    a.method == b.method && a.url == b.url && a.content_type == b.content_type && a.body == b.body
+}
+
+priv fn saved_fire<M>(r: SavedRequest, mut c: Cmds<M>) -> RequestId {
+    cmds_fetch_raw(mut c, r.method.clone(), r.url.clone(), r.content_type.clone(), r.body.clone(), r.headers.clone(), r.timeout_ms)
+}
+
+@derive(Eq, Show, Wire)
+pub struct Query<T, E = NetError> {
+    priv state: Remote<T, E>
+    priv active: Option<RequestId>
+    priv last_req: Option<SavedRequest>
+    priv previous: bool
+}
+
+impl<T, E> Default for Query<T, E> {
+    fn default() -> Self { Query.idle<T, E>() }
+}
+
+pub fn Query.idle<T, E>() -> Query<T, E> {
+    Query { state: Remote.idle<T, E>(), active: .None, last_req: .None, previous: false }
+}
+
+/// Creates a `Ready` query from SSR data bound to `req`, so an initial `load(req)` for the
+/// same request identity does not refetch and later `refresh()` calls can re-issue it.
+pub fn Query.seeded<T, E>(move value: T, move req: Request) -> Query<T, E> {
+    Query {
+        state: Remote.ready<T, E>(move value),
+        active: .None,
+        last_req: .Some(saved_from_request(move req)),
+        previous: false,
+    }
+}
+
+/// Ensures `req` is loaded.
+/// - Identity is `method + url + body` (ignoring `headers`, which are still updated for future
+///   `refresh()` calls).
+/// - Same identity: no-op if already in flight or already `Ready` (and not `is_previous()`);
+///   retries if `Failed`, `Initial`, or showing previous data.
+/// - Different identity: aborts any in-flight request, clears prior data by default (pass
+///   `keep_previous: true` to retain it with `is_previous() == true`), and starts `req`.
+pub fn Query.load<T: Storable, E: Storable, M>(
+    mut q: Query<T, E>,
+    move req: Request,
+    mut c: Cmds<M>,
+    o: LoadOptions = LoadOptions {},
+) {
+    let next = saved_from_request(move req)
+    let same = match q.last_req {
+        .Some(prev) => saved_same_identity(prev, next),
+        .None => false,
+    }
+    if same {
+        q.last_req = .Some(move next)
+        if q.active is .Some(_) {
+            if q.previous && !o.keep_previous {
+                q.state = Remote.loading<T, E>()
+                q.previous = false
+            }
+            return
+        }
+        if !q.previous && q.state is .Ready { .. } {
+            return
+        }
+        let .Some(cur) = q.last_req else { return }
+        let id = saved_fire(cur, mut c)
+        q.active = .Some(id)
+        if q.previous && !o.keep_previous {
+            q.state = Remote.loading<T, E>()
+            q.previous = false
+        } else {
+            q.state.begin()
+        }
+        return
+    }
+    if q.active is .Some(old) {
+        c.abort(old)
+    }
+    let id = saved_fire(next, mut c)
+    q.active = .Some(id)
+    q.last_req = .Some(move next)
+    if o.keep_previous && q.state.value().is_some() {
+        q.previous = true
+        q.state.begin()
+    } else {
+        q.previous = false
+        q.state = Remote.loading<T, E>()
+    }
+}
+
+/// Forces a refetch of the last `Request` if present, aborting and superseding any
+/// in-flight request so refreshing after a write never keeps stale data.
+pub fn Query.refresh<T: Storable, E: Storable, M>(mut q: Query<T, E>, mut c: Cmds<M>) {
+    let .Some(req) = q.last_req else { return }
+    if q.active is .Some(old) {
+        c.abort(old)
+    }
+    let id = saved_fire(req, mut c)
+    q.active = .Some(id)
+    q.state.begin()
+}
+
+/// Aborts the active request (if any) and clears `waiting`, keeping the current value or error.
+pub fn Query.cancel<T: Storable, E: Storable, M>(mut q: Query<T, E>, mut c: Cmds<M>) {
+    if q.active is .Some(id) {
+        c.abort(id)
+        q.active = .None
+    }
+    q.state.stop()
+}
+
+/// Replaces the query value directly, aborting any in-flight request and clearing `is_previous()`.
+pub fn Query.set<T, E, M>(mut q: Query<T, E>, move value: T, mut c: Cmds<M>) {
+    if q.active is .Some(id) {
+        c.abort(id)
+        q.active = .None
+    }
+    q.previous = false
+    q.state.succeed(move value)
+}
+
+/// Subscribes to the currently active request's reply via `Subs.response`, taking precedence
+/// over any catch-all `Subs.responses` regardless of call order. Also marks the app as needing
+/// the net runtime during SSR so `data-bw-feat="net"` is emitted before `on_mount` runs.
+pub fn Query.listen<T, E, M>(q: Query<T, E>, mut sub: Subs<M>, f: (move Query.Reply) -> M) {
+    if !sub.core.is_route {
+        sub.core.wants_net = true
+        return
+    }
+    if q.active is .Some(id) {
+        if sub.core.target is .Fetch { id: got } && got == id {
+            sub.core.fetch_claimed = true
+            let res = decode_fetch_payload(sub.core.payload)
+            sub.routed.push(f(Query.Reply { id, result: move res }))
+        }
+    }
+}
+
+/// Applies `reply` when its `RequestId` matches the active request, decoding JSON once.
+/// On `.Err(.Aborted)` (e.g. a fetch lost during HMR `RESTORE`), calls `stop()` when a value
+/// is already present (`Ready` or `Failed { prev: .Some }`), or `fail(.Aborted)` otherwise so
+/// a lost initial load never hangs silently blank. Returns `false` for stale/unmatched IDs.
+pub fn Query.receive<T: std.Json + Storable>(
+    mut q: Query<T, NetError>,
+    reply: Query.Reply,
+) -> bool {
+    if q.active != .Some(reply.id) { return false }
+    q.active = .None
+    match reply.result {
+        .Ok(resp) => match resp.json<T>() {
+            .Ok(v) => {
+                q.previous = false
+                q.state.succeed(move v)
+            },
+            .Err(e) => q.state.fail(move e),
+        },
+        .Err(.Aborted) => {
+            if q.state.value().is_some() {
+                q.state.stop()
+            } else {
+                q.state.fail(.Aborted)
+            }
+        },
+        .Err(e) => q.state.fail(e.clone()),
+    }
+    true
+}
+
+/// Like `Query.receive`, using a custom `decode` function for non-JSON payloads or custom `E`.
+/// On `.Err(.Aborted)`, calls `stop()` if a value is already present; otherwise passes
+/// `.Err(.Aborted)` to `decode` so a lost initial load transitions to `Failed` with custom `E`.
+pub fn Query.receive_with<T: Storable, E: Storable>(
+    mut q: Query<T, E>,
+    reply: Query.Reply,
+    decode: (Result<Response, NetError>) -> Result<T, E>,
+) -> bool {
+    if q.active != .Some(reply.id) { return false }
+    q.active = .None
+    if reply.result is .Err(.Aborted) && q.state.value().is_some() {
+        q.state.stop()
+        return true
+    }
+    match decode(reply.result) {
+        .Ok(v) => {
+            q.previous = false
+            q.state.succeed(move v)
+        },
+        .Err(e) => q.state.fail(move e),
+    }
+    true
+}
+
+pub fn Query.state<T, E>(q: Query<T, E>) -> view Remote<T, E> from { q } {
+    q.state
+}
+
+pub fn Query.value<T, E>(q: Query<T, E>) -> Option<view T> from { q } {
+    q.state.value()
+}
+
+pub fn Query.is_waiting<T, E>(q: Query<T, E>) -> bool { q.state.is_waiting() }
+pub fn Query.is_loading<T, E>(q: Query<T, E>) -> bool { q.state.is_loading() }
+pub fn Query.is_refreshing<T, E>(q: Query<T, E>) -> bool { q.state.is_refreshing() }
+/// True while `value()` belongs to an older request identity retained via `keep_previous: true`.
+pub fn Query.is_previous<T, E>(q: Query<T, E>) -> bool { q.previous }
+pub fn Query.active_request<T, E>(q: Query<T, E>) -> Option<RequestId> { q.active }

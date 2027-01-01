@@ -1,0 +1,211 @@
+/// Identifiers and pure, deterministic backoff math (`caps: []`).
+namespace sync
+
+/// Monotonic per-client operation sequence number (starts at `1`).
+///
+/// Distinct from [[AttemptId]]: retries of a push or pull allocate a new `AttemptId` while keeping
+/// the same `OpId` so the server can deduplicate cleanly.
+@derive(Copy, Eq, Ord, Hash, std.Show, std.Json)
+pub struct OpId {
+    pub raw: u64,
+}
+
+/// Constructs an [[OpId]] from a raw sequence number.
+@inline
+pub fn OpId.new(raw: u64) -> OpId {
+    OpId { raw }
+}
+
+/// Monotonic per-room transport attempt identifier for an in-flight push, pull, or live stream.
+@derive(Copy, Eq, Ord, Hash, std.Show)
+pub struct AttemptId {
+    pub raw: u64,
+}
+
+/// Constructs an [[AttemptId]] from a raw counter value.
+@inline
+pub fn AttemptId.new(raw: u64) -> AttemptId {
+    AttemptId { raw }
+}
+
+/// 128-bit client instance identifier supplied by the host when opening or resetting a [[Room]]
+/// (for example from `crypto.getRandomValues` — never an SSR nonce).
+///
+/// Every new tab or full state reset MUST supply a fresh `ClientId`; reusing one after a reset
+/// causes the server to discard new operations as already-processed duplicates.
+@derive(Copy, Eq, Ord, Hash, std.Show, std.Json)
+pub struct ClientId {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+/// Constructs a 128-bit [[ClientId]] from two 64-bit halves.
+@inline
+pub fn ClientId.new(hi: u64, lo: u64) -> ClientId {
+    ClientId { hi, lo }
+}
+
+/// Returns `true` when both halves are zero.
+@inline
+pub fn ClientId.is_zero(c: ClientId) -> bool {
+    c.hi == 0u64 && c.lo == 0u64
+}
+
+/// Formats `c` as 32 lowercase hexadecimal characters (for `?client=...` query parameters).
+pub fn ClientId.to_hex(c: ClientId) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    push_hex_u64(mut out, c.hi)
+    push_hex_u64(mut out, c.lo)
+    out.to_str() ?? ""
+}
+
+/// Parses a 32-character ASCII hexadecimal [[ClientId]].
+pub fn ClientId.from_hex(s: str) -> ClientId fails { std.Malformed } {
+    if s.len() != 32u64 {
+        fail std.Malformed { at: s.len() }
+    }
+    let hi: u64 = parse_hex_u64(s, 0u64)?
+    let lo: u64 = parse_hex_u64(s, 16u64)?
+    ClientId { hi, lo }
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    let digits: str = "0123456789abcdef"
+    for i in 0u64..16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        let nib: u64 = (v >> shift) & 0xfu64
+        out.push_byte(digits.byte(nib))
+    }
+}
+
+priv fn parse_hex_nibble(b: u8, at: u64) -> u64 fails { std.Malformed } {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_u64()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 97u8 + 10u8).to_u64()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 65u8 + 10u8).to_u64()
+    } else {
+        fail std.Malformed { at }
+    }
+}
+
+priv fn parse_hex_u64(s: str, offset: u64) -> u64 fails { std.Malformed } {
+    let acc: u64 = 0u64
+    for i in 0u64..16u64 {
+        let nib: u64 = parse_hex_nibble(s.byte(offset + i), offset + i)?
+        acc = (acc << 4u64) | nib
+    }
+    acc
+}
+
+/// 128-bit entity identifier derived deterministically from `(ClientId, counter)` with zero
+/// `Random` capability.
+@derive(Copy, Eq, Ord, Hash, std.Show, std.Json)
+pub struct EntityId {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+/// Constructs an [[EntityId]] from two 64-bit halves.
+@inline
+pub fn EntityId.new(hi: u64, lo: u64) -> EntityId {
+    EntityId { hi, lo }
+}
+
+/// Formats `id` as 32 lowercase hexadecimal characters.
+pub fn EntityId.to_hex(id: EntityId) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    push_hex_u64(mut out, id.hi)
+    push_hex_u64(mut out, id.lo)
+    out.to_str() ?? ""
+}
+
+/// Parses a 32-character ASCII hexadecimal [[EntityId]].
+pub fn EntityId.from_hex(s: str) -> EntityId fails { std.Malformed } {
+    if s.len() != 32u64 {
+        fail std.Malformed { at: s.len() }
+    }
+    let hi: u64 = parse_hex_u64(s, 0u64)?
+    let lo: u64 = parse_hex_u64(s, 16u64)?
+    EntityId { hi, lo }
+}
+
+/// Derives a 128-bit [[EntityId]] from `(client, counter)`.
+///
+/// Because `splitmix64` is a bijection on `u64`, this mapping is strictly injective in `counter`
+/// for any fixed `client` and strictly bijective in `client` for any fixed `counter`.
+@inline
+pub fn EntityId.derive(client: ClientId, counter: u64) -> EntityId {
+    let k_hi: u64 = splitmix64(counter)
+    let k_lo: u64 = splitmix64(counter ^ 0x9e37_79b9_7f4a_7c15u64)
+    EntityId {
+        hi: splitmix64(client.hi ^ k_hi),
+        lo: splitmix64(client.lo ^ k_lo),
+    }
+}
+
+/// Authenticated user identifier used by [[ServerCore]] for authorization and `(user, client)`
+/// deduplication.
+@derive(Copy, Eq, Ord, Hash, std.Show, std.Json)
+pub struct UserId {
+    pub raw: u64,
+}
+
+/// Constructs a [[UserId]].
+@inline
+pub fn UserId.new(raw: u64) -> UserId {
+    UserId { raw }
+}
+
+/// Bijective 64-bit SplitMix64 finalizer (used for entity-id derivation and deterministic jitter).
+@overflow(wrap)
+@inline
+pub fn splitmix64(x: u64) -> u64 {
+    let z: u64 = x + 0x9e37_79b9_7f4a_7c15u64
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+/// Pure, bounded exponential backoff configuration (milliseconds).
+///
+/// Implemented directly here because `pkg/schedule` declares `caps: [.Clock]` in Stelc 0.0.26 and
+/// cannot be depended on by a `caps: []` package.
+@derive(Copy, Eq, std.Show)
+pub struct BackoffConfig {
+    /// Initial delay for `attempt == 1` in milliseconds.
+    pub base_ms: u64 = 250u64,
+    /// Hard upper bound on the returned delay in milliseconds.
+    pub max_ms: u64 = 30_000u64,
+    /// Symmetric-downward jitter percentage in `0..=100` (clamped to `100`).
+    /// For example `25` picks deterministically in `[0.75 * capped, capped]`.
+    pub jitter_pct: u8 = 25u8,
+}
+
+/// Computes a bounded, deterministically jittered retry delay in milliseconds (`0..=cfg.max_ms`).
+///
+/// `attempt` is 1-based (`0` is treated as `1`). Never overflows, allocates, or traps.
+pub fn backoff_ms(config: BackoffConfig, attempt: u32, seed: u64) -> u64 {
+    if config.max_ms == 0u64 || config.base_ms == 0u64 {
+        return 0u64
+    }
+    let step: u64 = if attempt <= 1u32 { 0u64 } else { (attempt - 1u32).to_u64() }
+    let capped: u64 = if step >= 63u64 || config.base_ms > (config.max_ms >> step) {
+        config.max_ms
+    } else {
+        let raw: u64 = config.base_ms << step
+        if raw > config.max_ms { config.max_ms } else { raw }
+    }
+    let pct: u64 = if config.jitter_pct > 100u8 { 100u64 } else { config.jitter_pct.to_u64() }
+    if pct == 0u64 {
+        return capped
+    }
+    let spread: u64 = (capped / 100u64) * pct + ((capped % 100u64) * pct) / 100u64
+    if spread == 0u64 {
+        return capped
+    }
+    let mix: u64 = splitmix64(seed ^ splitmix64(attempt.to_u64()))
+    let sub: u64 = if spread == std.u64.MAX { mix } else { mix % (spread + 1u64) }
+    capped - sub
+}

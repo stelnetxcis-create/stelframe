@@ -1,0 +1,13 @@
+/// Shared `caps: []` v4 App: SSR on native, hydrated on zero-import wasm32-unknown-unknown.
+Package {
+    name: "todo.ui"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "sync" }
+        Dep { name: "web.sync" }
+        Dep { name: "motion", source: .Stelc }
+        Dep { name: "todo" }
+    ]
+}

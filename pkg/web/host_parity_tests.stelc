@@ -1,0 +1,88 @@
+/// Tests for `WindowKeyEvent.in_widget`, `Cmds.boot_islands`, and `Subs` timer inspection.
+namespace web
+
+priv enum HpMsg {
+    Key(WindowKeyEvent)
+    Tick
+    Child(u32)
+}
+
+priv fn route_win_key(key: str, mods: u8, cf: u8) -> Vec<HpMsg> {
+    let w = WireOut.new()
+    w.str(key)
+    w.u8(mods)
+    w.u8(cf)
+    let sub = subs_route<HpMsg>(.Host { kind: HK_WIN_KEY, key: scoped_key("", "k") }, w.into_vec())
+    sub.window_key("k") { move e => .Key(move e) }
+    subs_finish_route(move sub)
+}
+
+test "WindowKeyEvent.in_widget defaults false and decodes bit 3 independently" {
+    let def = WindowKeyEvent {}
+    assert !def.in_editable
+    assert !def.in_control
+    assert !def.in_dialog
+    assert !def.in_widget
+
+    // Ordinary control (bit 1 only): in_control = true, in_widget = false.
+    let m1 = route_win_key("ArrowRight", 0u8, 2u8)
+    assert m1.len() == 1u64
+    let .Key(e1) = m1[0u64] else { assert false; return }
+    assert e1.key.key == "ArrowRight"
+    assert !e1.in_editable && e1.in_control && !e1.in_dialog && !e1.in_widget
+
+    // Widget only (bit 3 = 8): in_widget = true, others false.
+    let m2 = route_win_key("ArrowLeft", 0u8, 8u8)
+    assert m2.len() == 1u64
+    let .Key(e2) = m2[0u64] else { assert false; return }
+    assert !e2.in_editable && !e2.in_control && !e2.in_dialog && e2.in_widget
+
+    // Editable + control + dialog + widget (1 | 2 | 4 | 8 = 15).
+    let m3 = route_win_key("Escape", 1u8, 15u8)
+    assert m3.len() == 1u64
+    let .Key(e3) = m3[0u64] else { assert false; return }
+    assert e3.in_editable && e3.in_control && e3.in_dialog && e3.in_widget
+}
+
+test "Cmds.boot_islands decodes queued boot_island commands in order" {
+    let c = Cmds.new<HpMsg>()
+    assert c.boot_islands().is_empty()
+
+    c.set_title("Ignore")
+    c.boot_island("player", topic: "play", data: "track-1")
+    c.broadcast("theme", "dark")
+    c.boot_island("drawer")
+    let _ = c.fetch(Request.get("/api/ping"))
+
+    let reqs = c.boot_islands()
+    assert reqs.len() == 2u64
+    assert reqs[0u64] == BootRequest { name: "player", topic: "play", data: "track-1" }
+    assert reqs[1u64] == BootRequest { name: "drawer", topic: "", data: "" }
+
+    c.clear()
+    assert c.boot_islands().is_empty()
+}
+
+test "Subs.new, timer_ms, and has_timer inspect declared timers in scope" {
+    let sub = Subs.new<HpMsg>()
+    assert !sub.has_timer("toast")
+    assert sub.timer_ms("toast") is .None
+
+    sub.after("toast", std.time.millis(3000), .Tick)
+    sub.every("beat", std.time.millis(250), .Tick)
+    sub.scope<HpMsg, u32>("child", { move n => .Child(n) }) { cs =>
+        cs.after("toast", std.time.millis(500), 1u32)
+        cs.after("only-child", std.time.seconds(2), 2u32)
+        assert cs.has_timer("toast")
+        assert cs.timer_ms("toast") == .Some(500u32)
+        assert cs.timer_ms("only-child") == .Some(2000u32)
+        assert !cs.has_timer("beat")
+    }
+
+    assert sub.has_timer("toast")
+    assert sub.timer_ms("toast") == .Some(3000u32)
+    assert sub.has_timer("beat")
+    assert sub.timer_ms("beat") == .Some(250u32)
+    assert !sub.has_timer("only-child")
+    assert sub.timer_ms("only-child") is .None
+}

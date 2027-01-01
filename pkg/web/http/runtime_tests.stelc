@@ -1,0 +1,208 @@
+/// Unit tests for `web.http.serve_runtime` and `web.http.serve_runtime_prefix`.
+namespace web.http
+
+priv fn parse_rt_req(raw: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 4096u64) {
+        .Whole { req } => .Some(http.Request.from_wire(req, move rx)),
+        _ => .None,
+    }
+}
+
+test "serve_runtime serves hashed bundle with immutable cache and rewritten body" {
+    let .Some(req) = parse_rt_req("GET /assets/${web.runtime.BOOT_PROD_HASHED_NAME} HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    let .Some(resp) = serve_runtime(req, web.runtime.BOOT_PROD_HASHED_NAME) else {
+        assert false; return
+    }
+    assert resp.status == 200u16
+    assert resp.content_type == "text/javascript; charset=utf-8"
+    assert resp.header("X-Content-Type-Options") == .Some("nosniff")
+    assert resp.header("ETag") == .Some("\"${web.runtime.BOOT_PROD_HASH}\"")
+    assert resp.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+    assert resp.header("Vary") == .Some("Accept-Encoding")
+    assert resp.header("Content-Encoding") is .None
+    assert std.bytes.eq(resp.body.as_bytes(), web.runtime.BOOT_PROD_HASHED_JS)
+}
+
+test "serve_runtime serves unhashed bundle with must-revalidate and raw body" {
+    let .Some(req) = parse_rt_req("GET /assets/stelc-boot-prod.min.js HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    let .Some(resp) = serve_runtime(req, web.runtime.BOOT_PROD_NAME) else {
+        assert false; return
+    }
+    assert resp.status == 200u16
+    assert resp.content_type == "text/javascript; charset=utf-8"
+    assert resp.header("X-Content-Type-Options") == .Some("nosniff")
+    assert resp.header("ETag") == .Some("\"${web.runtime.BOOT_PROD_RAW_HASH}\"")
+    assert resp.header("Cache-Control") == .Some("public, max-age=0, must-revalidate")
+    assert std.bytes.eq(resp.body.as_bytes(), web.runtime.BOOT_PROD_JS)
+}
+
+test "serve_runtime handles If-None-Match exact, weak, wildcard, and list" {
+    let h = web.runtime.TAP_HASH
+    let nm = web.runtime.TAP_HASHED_NAME
+    let hits: [str; 4] = [
+        "\"${h}\"",
+        "W/\"${h}\"",
+        "*",
+        "\"deadbeef0000\", W/\"${h}\", \"other\"",
+    ]
+    for i in 0..hits.len() {
+        let .Some(req) = parse_rt_req("GET /assets/${nm} HTTP/1.1\r\nHost: example.com\r\nIf-None-Match: ${hits[i]}\r\n\r\n") else {
+            assert false; return
+        }
+        let .Some(resp) = serve_runtime(req, nm) else { assert false; return }
+        assert resp.status == 304u16
+        assert resp.body.as_bytes().is_empty()
+        assert resp.header("ETag") == .Some("\"${h}\"")
+        assert resp.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+        assert resp.header("Vary") == .Some("Accept-Encoding")
+    }
+
+    let .Some(miss_req) = parse_rt_req("GET /assets/${nm} HTTP/1.1\r\nHost: example.com\r\nIf-None-Match: \"000000000000\"\r\n\r\n") else {
+        assert false; return
+    }
+    let .Some(miss) = serve_runtime(miss_req, nm) else { assert false; return }
+    assert miss.status == 200u16
+    assert !miss.body.as_bytes().is_empty()
+}
+
+test "serve_runtime handles HEAD, compression with encoding-specific ETag, and 405" {
+    let nm = web.runtime.TAP_HASHED_NAME
+    let h = web.runtime.TAP_HASH
+
+    let .Some(head_req) = parse_rt_req("HEAD /assets/${nm} HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    let .Some(head_resp) = serve_runtime(head_req, nm) else { assert false; return }
+    assert head_resp.status == 200u16
+    assert head_resp.body.as_bytes().is_empty()
+    assert head_resp.body.len() == web.runtime.TAP_LEN
+    assert head_resp.content_type == "text/javascript; charset=utf-8"
+    assert head_resp.header("X-Content-Type-Options") == .Some("nosniff")
+    assert head_resp.header("ETag") == .Some("\"${h}\"")
+    assert head_resp.header("Content-Encoding") is .None
+    assert head_resp.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+    assert head_resp.header("Vary") == .Some("Accept-Encoding")
+    let head_tx = std.bytes.Bytes.new()
+    http.write_response(mut head_tx, move head_resp, b"", false, .HeadOnly)
+    let head_wire = std.text.from_utf8_lossy(head_tx.view_of())
+    assert head_wire.contains("Content-Length: ${web.runtime.TAP_LEN}\r\n")
+    assert head_wire.ends_with("\r\n\r\n")
+
+    let .Some(br_req) = parse_rt_req("GET /assets/${nm} HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip, br\r\n\r\n") else {
+        assert false; return
+    }
+    let .Some(br_resp) = serve_runtime(br_req, nm) else { assert false; return }
+    assert br_resp.status == 200u16
+    assert br_resp.header("Content-Encoding") == .Some("br")
+    assert br_resp.header("ETag") == .Some("\"${h}-br\"")
+    assert br_resp.header("Vary") == .Some("Accept-Encoding")
+    let br_len = br_resp.body.as_bytes().len()
+    assert br_len < web.runtime.TAP_JS.len()
+    let decoded = brotli.decompress(br_resp.body.as_bytes(), 65536u64)?
+    assert std.bytes.eq(decoded, web.runtime.TAP_JS)
+
+    let .Some(br_head_req) = parse_rt_req("HEAD /assets/${nm} HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip, br\r\n\r\n") else {
+        assert false; return
+    }
+    let .Some(br_head) = serve_runtime(br_head_req, nm) else { assert false; return }
+    assert br_head.status == 200u16
+    assert br_head.body.as_bytes().is_empty()
+    assert br_head.body.len() == br_len
+    assert br_head.header("Content-Encoding") == .Some("br")
+    assert br_head.header("ETag") == .Some("\"${h}-br\"")
+    let br_head_tx = std.bytes.Bytes.new()
+    http.write_response(mut br_head_tx, move br_head, b"", false, .HeadOnly)
+    let br_head_wire = std.text.from_utf8_lossy(br_head_tx.view_of())
+    assert br_head_wire.contains("Content-Length: ${br_len}\r\n")
+    assert br_head_wire.ends_with("\r\n\r\n")
+
+    let .Some(br_304_req) = parse_rt_req("GET /assets/${nm} HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: br\r\nIf-None-Match: \"${h}-br\"\r\n\r\n") else {
+        assert false; return
+    }
+    let .Some(br_304) = serve_runtime(br_304_req, nm) else { assert false; return }
+    assert br_304.status == 304u16
+    assert br_304.body.as_bytes().is_empty()
+    assert br_304.header("Vary") == .Some("Accept-Encoding")
+
+    let .Some(gz_req) = parse_rt_req("GET /assets/${nm} HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip, br;q=0\r\n\r\n") else {
+        assert false; return
+    }
+    let .Some(gz_resp) = serve_runtime(gz_req, nm) else { assert false; return }
+    assert gz_resp.status == 200u16
+    assert gz_resp.header("Content-Encoding") == .Some("gzip")
+    assert gz_resp.header("ETag") == .Some("\"${h}-gz\"")
+    let gz_len = gz_resp.body.as_bytes().len()
+    assert gz_len < web.runtime.TAP_JS.len()
+
+    let .Some(gz_head_req) = parse_rt_req("HEAD /assets/${nm} HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip, br;q=0\r\n\r\n") else {
+        assert false; return
+    }
+    let .Some(gz_head) = serve_runtime(gz_head_req, nm) else { assert false; return }
+    assert gz_head.status == 200u16
+    assert gz_head.body.as_bytes().is_empty()
+    assert gz_head.body.len() == gz_len
+    assert gz_head.header("Content-Encoding") == .Some("gzip")
+    assert gz_head.header("ETag") == .Some("\"${h}-gz\"")
+
+    let .Some(post_req) = parse_rt_req("POST /assets/${nm} HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n") else {
+        assert false; return
+    }
+    let .Some(post_resp) = serve_runtime(post_req, nm) else { assert false; return }
+    assert post_resp.status == 405u16
+    assert post_resp.header("Allow") == .Some("GET, HEAD")
+}
+
+test "serve_runtime rejects traversal and unknown names; serve_runtime_prefix matches prefix" {
+    let .Some(req) = parse_rt_req("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    assert serve_runtime(req, "") is .None
+    assert serve_runtime(req, "../stelc-tap.min.js") is .None
+    assert serve_runtime(req, "..\\stelc-tap.min.js") is .None
+    assert serve_runtime(req, "sub/stelc-tap.min.js") is .None
+    assert serve_runtime(req, "unknown.js") is .None
+
+    let nm = web.runtime.TAP_HASHED_NAME
+    let .Some(ok_req) = parse_rt_req("GET /assets/${nm}?v=1 HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    let .Some(ok_resp) = serve_runtime_prefix(ok_req) else { assert false; return }
+    assert ok_resp.status == 200u16
+    assert serve_runtime_prefix(ok_req, "/assets//") is .Some(_)
+    assert serve_runtime_prefix(ok_req, "/assets///") is .Some(_)
+
+    let .Some(root_req) = parse_rt_req("GET /${nm} HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    assert serve_runtime_prefix(root_req, "//") is .Some(_)
+    assert serve_runtime_prefix(root_req, "/") is .Some(_)
+    assert serve_runtime_prefix(root_req, "") is .Some(_)
+
+    let .Some(custom_req) = parse_rt_req("GET /static/${nm} HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    assert serve_runtime_prefix(custom_req, "/static") is .Some(_)
+    assert serve_runtime_prefix(custom_req, "/assets/") is .None
+
+    let .Some(near_req) = parse_rt_req("GET /assets2/${nm} HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    assert serve_runtime_prefix(near_req, "/assets") is .None
+
+    let .Some(nested_req) = parse_rt_req("GET /assets/sub/${nm} HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    assert serve_runtime_prefix(nested_req) is .None
+
+    let .Some(trav_req) = parse_rt_req("GET /assets/../stelc-tap.min.js HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false; return
+    }
+    assert serve_runtime_prefix(trav_req) is .None
+}

@@ -1,0 +1,162 @@
+/// Server tests: `/api/meta` contract parity, `Id`/`Op`/`Event`/`State` JSON,
+/// atomic SQLite `sql.tx_write` sync adapter (push, pull, dedup, rejection receipts, gap,
+/// schema mismatch, user isolation, tail truncation -> snapshot, 0-JS form ops), and highlighting.
+namespace todo.server
+
+test "contract/api.stelc matches @derive(http.Api) Todos.Http.contract()" {
+    let c = Todos.Http.contract()
+    let meta = c.find("meta")
+    assert meta is .Some(_)
+    if meta is .Some(ep) { assert ep.method is .Get; assert ep.path == todo.API_META_PATH }
+    assert c.openapi().contains("/api/meta")
+}
+
+test "Id hex/JSON, Event, State round-trip and overflow-safe fmt_bytes" {
+    let id = todo.Id.new(0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64)
+    let hex = id.to_hex()
+    assert hex.len() == 32u64
+    assert todo.Id.from_hex(hex) == .Some(id)
+    assert todo.Id.from_hex("short") is .None
+    assert std.json.decode<todo.Id>(std.json.encode(id))? == id
+
+    let item = todo.Todo { id, title: "Hi", done: false, created_at: 42i64 }
+    let ev: todo.Event = .Created(item.clone())
+    assert std.json.decode<todo.Event>(std.json.encode(ev))? == .Created(item.clone())
+    assert std.json.decode<todo.Event>(std.json.encode(todo.Event.ClearedDone))? == .ClearedDone
+
+    let st = todo.State.from_vec([item])
+    let st2 = std.json.decode<todo.State>(std.json.encode(st))?
+    assert st2 == st
+
+    assert fmt_bytes(512u64) == "512 B"
+    assert fmt_bytes(1536u64) == "1.5 KB"
+    assert !fmt_bytes(0xffff_ffff_ffff_ffffu64).is_empty()
+}
+
+test "sqlite sync_push/sync_pull: ordering, dedup, rejection receipts, gap, schema, isolation" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_db(true)?
+        let (gen0, seq0, seeded) = db_snapshot()
+        assert gen0 == 1u64
+        assert seq0 == 0u64
+        assert seeded.len() == 4u64
+        init_db(true)?
+        assert db_snapshot().2.len() == 4u64
+
+        let c1 = sync.ClientId.new(1u64, 2u64)
+        let id1 = todo.Id.from_entity(sync.EntityId.derive(c1, 1u64))
+        let id_bad = todo.Id.from_entity(sync.EntityId.derive(c1, 2u64))
+
+        // Batch: Create + immediate SetDone + invalid empty-title Create.
+        let req1 = sync.PushRequest<todo.Op> {
+            client: c1,
+            schema: todo.SYNC_SCHEMA,
+            ops: [
+                .{ id: 1u64, op: .Create { id: id1, title: "  Ship sync  " } },
+                .{ id: 2u64, op: .SetDone { id: id1, done: true } },
+                .{ id: 3u64, op: .Create { id: id_bad, title: "   " } },
+            ],
+        }
+        let out1 = sync_push(DEFAULT_USER, req1)?
+        assert out1.response.through == 3u64
+        assert out1.response.rejected.len() == 1u64
+        assert out1.response.rejected[0u64].id == 3u64
+        assert out1.poke == .Some(sync.Poke { seq: 2u64 })
+
+        // Idempotent retry after dropped 200 replays the exact same rejection receipt and emits no poke.
+        let out1_retry = sync_push(DEFAULT_USER, req1)?
+        assert out1_retry.response == out1.response
+        assert out1_retry.poke is .None
+
+        // Pull returns incremental Changes (seq 1..=2) with through=3.
+        let pull1 = sync_pull(DEFAULT_USER, .{ client: c1, schema: todo.SYNC_SCHEMA, since: 0u64, force_snapshot: false })?
+        assert pull1.seq == 2u64
+        assert pull1.through == 3u64
+        if pull1.body is .Changes { from_seq, events } {
+            assert from_seq == 0u64
+            assert events.len() == 2u64
+            if events[0u64].event is .Created(t) {
+                assert t.title == "Ship sync"
+                assert t.created_at > 0i64
+            } else { assert false }
+        } else { assert false }
+
+        // Gap (op 5 when expecting 4) fails atomically without advancing through.
+        let got_gap = false
+        let _ = sync_push(DEFAULT_USER, .{
+            client: c1,
+            schema: todo.SYNC_SCHEMA,
+            ops: [.{ id: 5u64, op: .ClearDone }],
+        }) catch {
+            sync.ServerError.Gap { .. } => { got_gap = true; sync.PushOutcome { response: .{ through: 0u64, rejected: [] }, poke: .None } },
+            e => fail e,
+        }
+        assert got_gap
+        assert db_snapshot().1 == 2u64
+
+        // Schema mismatch fails cleanly on pull.
+        let got_schema = false
+        let empty_evs: Vec<sync.StampedEvent<todo.Event>> = []
+        let _: sync.PullResponse<todo.State, todo.Event> = sync_pull(DEFAULT_USER, .{ client: c1, schema: 99u32, since: 0u64, force_snapshot: false }) catch {
+            sync.ServerError.SchemaMismatch { .. } => { got_schema = true; sync.PullResponse { seq: 0u64, through: 0u64, body: sync.PullBody.Changes { from_seq: 0u64, events: move empty_evs } } },
+            e => fail e,
+        }
+        assert got_schema
+
+        // (user, client) watermark isolation: different user with same ClientId starts at through=0.
+        let u2 = sync.UserId { raw: 2u64 }
+        let pull_u2 = sync_pull(u2, .{ client: c1, schema: todo.SYNC_SCHEMA, since: 2u64, force_snapshot: false })?
+        assert pull_u2.through == 0u64
+    }
+}
+
+test "sqlite tail truncation returns Snapshot with through and 0-JS form ops emit pokes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_db(false)?
+        let c1 = sync.ClientId.new(7u64, 8u64)
+        let id1 = todo.Id.new(0u64, 101u64)
+        let id2 = todo.Id.new(0u64, 102u64)
+        let id3 = todo.Id.new(0u64, 103u64)
+
+        let out = sync_push(DEFAULT_USER, .{
+            client: c1,
+            schema: todo.SYNC_SCHEMA,
+            ops: [
+                .{ id: 1u64, op: .Create { id: id1, title: "A" } },
+                .{ id: 2u64, op: .Create { id: id2, title: "B" } },
+                .{ id: 3u64, op: .Create { id: id3, title: "C" } },
+            ],
+        }, 2u64)?
+        assert out.poke == .Some(sync.Poke { seq: 3u64 })
+
+        // since=0 is older than tail_from=1 -> Snapshot with through=3.
+        let snap = sync_pull(DEFAULT_USER, .{ client: c1, schema: todo.SYNC_SCHEMA, since: 0u64, force_snapshot: false })?
+        assert snap.seq == 3u64
+        assert snap.through == 3u64
+        if snap.body is .Snapshot { state } {
+            assert state.items.len() == 3u64
+        } else { assert false }
+
+        // since=1 is still inside the 2-event tail -> Changes.
+        let delta = sync_pull(DEFAULT_USER, .{ client: c1, schema: todo.SYNC_SCHEMA, since: 1u64, force_snapshot: false })?
+        assert delta.body is .Changes { .. }
+
+        // 0-JS form ops share the same atomic log and emit pokes.
+        assert sync_apply_form_op(.SetDone { id: id1, done: true })? == .Some(sync.Poke { seq: 4u64 })
+        assert sync_apply_form_op(.ClearDone)? == .Some(sync.Poke { seq: 5u64 })
+        assert sync_apply_form_op(.Delete { id: id2 })? == .Some(sync.Poke { seq: 6u64 })
+        let (_gen_end, seq_end, items) = db_snapshot()
+        assert seq_end == 6u64
+        assert items.len() == 1u64
+        assert items[0u64].id == id3
+    }
+}
+
+test "pkg/syntax highlights Stelc source into escaped spans without trailing newlines" {
+    let (html, lines) = highlight_source("stelc", "pub fn hi() -> str {\n    \"<ok>\"\n}\n")
+    assert lines >= 3u64
+    assert html.contains("tk-kw")
+    assert html.contains("&lt;ok&gt;")
+    assert !html.contains("<ok>")
+    assert !html.contains("</span></span>\n")
+}

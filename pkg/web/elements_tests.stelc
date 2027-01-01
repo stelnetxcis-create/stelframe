@@ -1,0 +1,229 @@
+/// Tests for zero-`Attrs` `View` fast paths and semantic HTML helpers across SSR, VDOM, and routing.
+namespace web
+
+/// Renders `body` through the VDOM `Tree` path and formats it via `render_tree_html`
+/// to verify exact parity with `SsrSink` (`render_html`).
+priv fn el_render_tree(body: (mut View<()>) -> ()) -> str {
+    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
+    body(mut v)
+    let out = std.bytes.Bytes.new()
+    render_tree_html(v.core.tree, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn el_assert_parity(expected: str, body: (mut View<()>) -> ()) {
+    let ssr = render_html(body)
+    let vdom = el_render_tree(body)
+    assert ssr == expected
+    assert vdom == expected
+}
+
+test "zero-Attrs fast paths match SSR and VDOM output" {
+    el_assert_parity(
+        "<div><section class=\"card active\"><span class=\"badge\">new</span><p>plain</p><hr><br class=\"gap\"><wbr></section></div>",
+    ) { v =>
+        v.tag("div") { v =>
+            v.cls("section", "card") { v =>
+                v.class("active")
+                v.cls_text("span", "badge", "new")
+                v.cls_text("p", "", "plain")
+                v.void_tag("hr")
+                v.void_tag("br", "gap")
+                v.void_tag("wbr")
+            }
+        }
+    }
+
+    // Empty class on `cls` omits the `class` attribute; text and class values are escaped.
+    el_assert_parity(
+        "<div><span class=\"a&quot;b\">&lt;ok&gt;</span></div>",
+    ) { v =>
+        v.cls("div", "") { v =>
+            v.cls_text("span", "a\"b", "<ok>")
+        }
+    }
+}
+
+test "table helpers render identically in SSR and VDOM" {
+    el_assert_parity(
+        "<table class=\"grid\"><thead><tr><th>Name</th></tr></thead><tbody><tr><td>Ada</td></tr></tbody><tfoot><tr><td>1</td></tr></tfoot></table>",
+    ) { v =>
+        v.table(Attrs { class: "grid" }) { v =>
+            v.thead { v => v.tr { v => v.th { v => v.text("Name") } } }
+            v.tbody { v => v.tr { v => v.td { v => v.text("Ada") } } }
+            v.tfoot { v => v.tr { v => v.td { v => v.text("1") } } }
+        }
+    }
+}
+
+test "select and option helpers emit selected in SSR and VDOM" {
+    el_assert_parity(
+        "<select class=\"pick\"><option value=\"a\">Alpha</option><option value=\"b\" selected>Beta</option><option value=\"c\">Gamma</option></select>",
+    ) { v =>
+        v.select(Attrs { class: "pick" }) { v =>
+            v.option("a", "Alpha")
+            v.option("b", "Beta", true)
+            v.option("c", "Gamma", false)
+        }
+    }
+
+    // Parent `v.value(...)` still selects the matching option when `selected` is omitted.
+    el_assert_parity(
+        "<select><option value=\"x\">X</option><option value=\"y\" selected>Y</option></select>",
+    ) { v =>
+        v.select { v =>
+            v.value("y")
+            v.option("x", "X")
+            v.option("y", "Y")
+        }
+    }
+}
+
+test "disclosure and list helpers render identically in SSR and VDOM" {
+    el_assert_parity(
+        "<details><summary>Closed</summary></details><details class=\"faq\" open><summary>Open</summary><dl><dt>K</dt><dd>V</dd></dl><ol><li>One</li></ol></details>",
+    ) { v =>
+        v.details { v =>
+            v.summary { v => v.text("Closed") }
+        }
+        v.details(Attrs { class: "faq" }, true) { v =>
+            v.summary { v => v.text("Open") }
+            v.dl { v =>
+                v.dt { v => v.text("K") }
+                v.dd { v => v.text("V") }
+            }
+            v.ol { v =>
+                v.li { v => v.text("One") }
+            }
+        }
+    }
+}
+
+test "typography and structure helpers render identically in SSR and VDOM" {
+    el_assert_parity(
+        "<h4>4</h4><h5>5</h5><h6>6</h6><kbd>Esc</kbd><code>x</code><pre>y</pre><blockquote>q</blockquote><figure><figcaption>c</figcaption></figure><small>s</small><strong>b</strong><em>i</em><mark>m</mark><time datetime=\"2026-12-30\">now</time><hr class=\"rule\"><br>",
+    ) { v =>
+        v.h4 { v => v.text("4") }
+        v.h5 { v => v.text("5") }
+        v.h6 { v => v.text("6") }
+        v.kbd { v => v.text("Esc") }
+        v.code { v => v.text("x") }
+        v.pre { v => v.text("y") }
+        v.blockquote { v => v.text("q") }
+        v.figure { v => v.figcaption { v => v.text("c") } }
+        v.small { v => v.text("s") }
+        v.strong { v => v.text("b") }
+        v.em { v => v.text("i") }
+        v.mark { v => v.text("m") }
+        v.time { v =>
+            v.attr("datetime", "2026-12-30")
+            v.text("now")
+        }
+        v.hr(Attrs { class: "rule" })
+        v.br()
+    }
+}
+
+test "tap_button emits type=button, data-bw-tap, children, and sets has_tap in render_page" {
+    let expected = "<button class=\"copy\" type=\"button\" data-bw-tap=\"copy\" data-bw-copy=\"hello\" data-bw-done=\"Copied\"><span class=\"ico\">*</span>Copy</button>"
+    el_assert_parity(expected) { v =>
+        v.tap_button(.Copy { text: "hello" }, Attrs { class: "copy" }) { v =>
+            v.cls_text("span", "ico", "*")
+            v.text("Copy")
+        }
+    }
+
+    let rendered = render_page(Head { title: "Tap" }) { v =>
+        v.tap_button(.Copy { text: "hello" }) { v =>
+            v.cls_text("span", "ico", "*")
+            v.text("Copy")
+        }
+    }
+    assert rendered.has_tap
+    assert rendered.island_count == 0u64
+    assert rendered.html.contains("<button type=\"button\" data-bw-tap=\"copy\"")
+}
+
+@derive(Default, Eq, Show)
+priv struct ElState {
+    pub clicks: i64 = 0i64
+    pub choice: str = "a"
+}
+
+impl Wire for ElState {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.ElState:v1") }
+    fn put(x: Self, mut out: WireOut) {
+        out.i64(x.clicks)
+        out.str(x.choice)
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        let clicks = src.i64()?
+        let choice = src.str()?
+        ElState { clicks, choice }
+    }
+}
+
+@derive(Eq, Show)
+priv enum ElMsg {
+    Save
+    Pick(str)
+}
+
+priv fn el_on(mut s: ElState, move msg: ElMsg, mut _c: Cmds<ElMsg>) {
+    match move msg {
+        .Save => s.clicks += 1i64,
+        .Pick(val) => s.choice = move val,
+    }
+}
+
+priv fn el_draw(s: ElState, mut v: View<ElMsg>) {
+    v.cls("div", "wrap") { v =>
+        v.cls_text("span", "count", "${s.clicks}")
+        v.button_with("save", .Save, ButtonOptions { class: "btn", label: "Save item" }) { v =>
+            v.cls_text("span", "ico", "+")
+            v.text("Save")
+        }
+        v.select(Attrs { key: "pick" }) { v =>
+            v.on_change { move val => .Pick(move val) }
+            v.option("a", "Alpha", s.choice == "a")
+            v.option("b", "Beta", s.choice == "b")
+        }
+        v.void_tag("hr")
+    }
+}
+
+priv fn el_islands(mut b: Mounts) {
+    b.mount(App.new("el", el_draw, el_on))
+}
+
+priv fn el_send_dom(h: u64, key: str, ev_code: u8, payload: [u8]) -> Vec<u8> {
+    let ew = WireOut.new()
+    ew.u8(web.internal.IN_DOM)
+    ew.u32(2u32)
+    ew.u8(ev_code)
+    ew.u64(wire_mix(wire_mix(Id.root().child(key).raw(), 0u64), ev_code.to_u64()))
+    ew.bytes(payload)
+    call_abi(el_islands, web.internal.HOST_EVENT, h, 1u32, ew.into_vec())
+}
+
+test "button_with, on_change, and option adopt and reconcile through host ABI" {
+    let ssr = render_html { v => v.mount(App.new("el", el_draw, el_on)) }
+    assert ssr.contains("<button class=\"btn\" aria-label=\"Save item\" type=\"button\"><span class=\"ico\">+</span>Save</button>")
+    assert ssr.contains("<option value=\"a\" selected>Alpha</option><option value=\"b\">Beta</option>")
+
+    // div, span.count, button, span.ico, select, option(a), option(b), hr = 8 elements.
+    // "0", "+", "Save", "Alpha", "Beta" = 5 text nodes.
+    let (h, adopt) = html_adopt(el_islands, "el")
+    assert count_op(adopt, web.internal.OP_ADOPT_EL) == 8u32
+    assert count_op(adopt, web.internal.OP_ADOPT_TEXT) == 5u32
+
+    // Clicking `button_with` routes `.Save` and updates `span.count` from "0" to "1".
+    let empty: [u8; 0] = []
+    let click_patch = el_send_dom(h, "save", EV_CLICK, empty)
+    assert count_op(click_patch, web.internal.OP_SET_TEXT) == 1u32
+
+    // Firing `change` on `select` routes `.Pick("b")` and toggles `selected` on both options.
+    let ev_bytes = encode_raw<InputEvent>(InputEvent { value: "b", checked: false, composing: false })
+    let change_patch = el_send_dom(h, "pick", EV_CHANGE, ev_bytes)
+    assert count_op(change_patch, web.internal.OP_SET_PROP_BOOL) == 2u32
+}

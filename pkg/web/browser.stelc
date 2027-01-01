@@ -1,0 +1,679 @@
+/// Opt-in browser hooks, observers, DOM events, and `stelc-host.js` wire helpers.
+/// Kept in `namespace web` with `caps: []`, zero `unsafe`, and zero `fn` pointers in `Store`.
+/// All commands and declarative subscriptions multiplex over a single `OP_CMD_HOST` (47)
+/// opcode and `IN_HOST` (11) event frame so apps that never call them never load `stelc-host.js`.
+namespace web
+
+priv const HOST_CMD_EXT: u8 = 8u8
+
+// Outbound `OP_CMD_HOST` sub-opcodes (must match `js/stelc-host.js`).
+priv const HC_SUB_SET: u8 = 1u8
+priv const HC_SUB_DEL: u8 = 2u8
+priv const HC_DIALOG: u8 = 3u8
+priv const HC_POPOVER: u8 = 4u8
+priv const HC_SCROLL_INTO_VIEW: u8 = 5u8
+priv const HC_SCROLL_TO: u8 = 6u8
+priv const HC_FOCUS: u8 = 7u8
+priv const HC_POINTER_CAPTURE: u8 = 8u8
+priv const HC_DOC_ATTR: u8 = 9u8
+priv const HC_DOC_STYLE: u8 = 10u8
+priv const HC_TITLE: u8 = 11u8
+priv const HC_MEASURE: u8 = 12u8
+priv const HC_MEASURE_VIEWPORT: u8 = 13u8
+priv const HC_MEASURE_ALL: u8 = 14u8
+priv const HC_STORAGE_GET: u8 = 15u8
+priv const HC_STORAGE_SET: u8 = 16u8
+priv const HC_STORAGE_REMOVE: u8 = 17u8
+priv const HC_CLIPBOARD_WRITE: u8 = 18u8
+priv const HC_CLOCK: u8 = 19u8
+priv const HC_BROADCAST: u8 = 20u8
+priv const HC_BOOT_ISLAND: u8 = 21u8
+priv const HC_SET_STYLE: u8 = 22u8
+priv const HC_SET_STYLE_ALL: u8 = 23u8
+priv const HC_SET_ATTR: u8 = 24u8
+priv const HC_SET_ATTR_ALL: u8 = 25u8
+priv const HC_STYLE_LINK: u8 = 26u8
+priv const HC_TEXT_WORDS: u8 = 27u8
+priv const HC_RAF_ONCE: u8 = 28u8
+priv const HC_WS_SEND: u8 = 29u8
+priv const HC_WS_CLOSE: u8 = 30u8
+priv const HC_READ_FILES: u8 = 31u8
+priv const HC_DOWNLOAD: u8 = 32u8
+priv const HC_SANDBOX_HTML: u8 = 33u8
+priv const HC_INTL: u8 = 34u8
+priv const HC_IDB: u8 = 35u8
+
+// Inbound `IN_HOST` / `HostSubDecl` kinds (must match `js/stelc-host.js`).
+priv const HK_RESIZE: u8 = 1u8
+priv const HK_INTERSECT: u8 = 2u8
+priv const HK_MEDIA: u8 = 3u8
+priv const HK_FONTS_READY: u8 = 4u8
+priv const HK_WIN_RESIZE: u8 = 5u8
+priv const HK_WIN_SCROLL: u8 = 6u8
+priv const HK_WIN_BLUR: u8 = 7u8
+priv const HK_WIN_KEY: u8 = 8u8
+priv const HK_WIN_POINTER_DOWN: u8 = 9u8
+priv const HK_WIN_WHEEL: u8 = 10u8
+priv const HK_WIN_TOUCH_START: u8 = 11u8
+priv const HK_RAF: u8 = 12u8
+priv const HK_BROADCAST: u8 = 13u8
+priv const HK_BROADCAST_ALL: u8 = 14u8
+priv const HK_PAGE_RESTORE: u8 = 15u8
+priv const HK_SOCKET: u8 = 16u8
+
+priv const HK_MEASURE: u8 = 32u8
+priv const HK_VIEWPORT: u8 = 33u8
+priv const HK_MEASURE_ALL: u8 = 34u8
+priv const HK_STORAGE: u8 = 35u8
+priv const HK_CLIPBOARD: u8 = 36u8
+priv const HK_CLOCK: u8 = 37u8
+priv const HK_AUDIO_MSG: u8 = 38u8
+priv const HK_GPU_CONTEXT: u8 = 39u8
+priv const HK_TEXT_WORDS: u8 = 40u8
+priv const HK_RAF_ONCE: u8 = 41u8
+priv const HK_FILES_REPLY: u8 = 42u8
+priv const HK_INTL_REPLY: u8 = 43u8
+priv const HK_IDB_REPLY: u8 = 44u8
+
+// ── Element targeting & options ──────────────────────────────────────────────
+
+/// Explicit DOM element target for browser commands and observers.
+@derive(Eq, Show)
+pub enum Target {
+    /// Keyed element inside this island (from `Id.root().child(...)` or `v.child_id(...)`).
+    Id(Id)
+    /// This island's root wrapper element.
+    Root
+    /// First element matching a CSS selector inside this island's root.
+    Select(str)
+    /// First element matching a CSS selector across the whole `document`.
+    Doc(str)
+}
+
+priv fn put_target(mut out: WireOut, t: Target) {
+    match t {
+        .Id(id) => { out.u8(0u8); out.u64(id.raw()) },
+        .Root => out.u8(1u8),
+        .Select(sel) => { out.u8(2u8); out.str(sel) },
+        .Doc(sel) => { out.u8(3u8); out.str(sel) },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScrollAlign { Start, Center, End, Nearest }
+
+pub fn ScrollAlign.code(a: ScrollAlign) -> u8 {
+    match a {
+        .Start => 0u8,
+        .Center => 1u8,
+        .End => 2u8,
+        .Nearest => 3u8,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScrollIntoViewOptions {
+    pub block: ScrollAlign = .Nearest
+    pub inline: ScrollAlign = .Nearest
+    pub smooth: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScrollToOptions {
+    pub smooth: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct FocusOptions {
+    pub prevent_scroll: bool = false
+    /// Sets `tabindex="-1"` when the target has no `tabindex` attribute (for focusing sections).
+    pub ensure_tabindex: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueryOptions {
+    /// When `true`, queries `document.querySelectorAll`; otherwise queries this island's root.
+    pub doc: bool = false
+}
+
+@derive(Eq, Show)
+pub struct IntersectOptions {
+    pub threshold: f32 = 0.0
+    pub root_margin: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct WindowKeyOptions {
+    pub keyup: bool = false
+    pub capture: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum StorageKind { Local, Session }
+
+pub fn StorageKind.code(k: StorageKind) -> u8 {
+    match k {
+        .Local => 0u8,
+        .Session => 1u8,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct StorageOptions {
+    pub kind: StorageKind = .Local
+}
+
+@derive(Eq, Show)
+pub struct ClipboardOptions {
+    /// When non-empty, delivers the write outcome (`bool`) to `Subs.clipboard(reply_key, ...)`.
+    pub reply_key: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct BroadcastOptions {
+    /// When `true`, stores the latest payload for `topic` and replays it to future subscribers.
+    pub sticky: bool = false
+}
+
+@derive(Eq, Show)
+pub struct BootIslandOptions {
+    /// Optional broadcast topic emitted after the target island finishes booting.
+    pub topic: str = ""
+    /// Optional broadcast payload paired with `topic`.
+    pub data: str = ""
+}
+
+/// Decoded `Cmds.boot_island` request returned by `Cmds.boot_islands`.
+@derive(Eq, Show)
+pub struct BootRequest {
+    pub name: str = ""
+    pub topic: str = ""
+    pub data: str = ""
+}
+
+// ── Value & event types ──────────────────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+}
+
+@derive(Eq, Show)
+pub struct MeasuredRect {
+    pub rect: Rect = Rect {}
+    pub id: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub scroll_x: f32 = 0.0
+    pub scroll_y: f32 = 0.0
+    pub scroll_h: f32 = 0.0
+    pub dpr: f32 = 1.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResizeEvent {
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub dpr: f32 = 1.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct IntersectEvent {
+    pub visible: bool = false
+    pub ratio: f32 = 0.0
+}
+
+@derive(Eq, Show)
+pub struct CloseEvent {
+    pub return_value: str = ""
+}
+
+impl Wire for CloseEvent {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.CloseEvent") }
+    fn put(x: Self, mut out: WireOut) { out.str(x.return_value) }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        if src.remaining() == 0u64 { return CloseEvent {} }
+        CloseEvent { return_value: src.str()? }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ToggleEvent {
+    pub open: bool = false
+}
+
+impl Wire for ToggleEvent {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.ToggleEvent") }
+    fn put(x: Self, mut out: WireOut) { out.bool(x.open) }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        if src.remaining() == 0u64 { return ToggleEvent {} }
+        ToggleEvent { open: src.bool()? }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScrollEvent {
+    pub top: f32 = 0.0
+    pub left: f32 = 0.0
+    pub scroll_h: f32 = 0.0
+    pub client_h: f32 = 0.0
+}
+
+impl Wire for ScrollEvent {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.ScrollEvent") }
+    fn put(x: Self, mut out: WireOut) {
+        out.f32(x.top); out.f32(x.left); out.f32(x.scroll_h); out.f32(x.client_h)
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        if src.remaining() < 16u64 { return ScrollEvent {} }
+        ScrollEvent {
+            top: src.f32()?,
+            left: src.f32()?,
+            scroll_h: src.f32()?,
+            client_h: src.f32()?,
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct WindowKeyEvent {
+    pub key: KeyEvent = KeyEvent {}
+    /// True when the event target is `input`, `textarea`, `select`, or `contenteditable`.
+    pub in_editable: bool = false
+    /// True when the event target is inside a `button`, `a[href]`, `summary`, or editable element.
+    pub in_control: bool = false
+    /// True when the event target is inside `dialog`, `[popover]`, or `[role="dialog"]`.
+    pub in_dialog: bool = false
+    /// True when the event target is editable or inside a widget that owns arrow/navigation keys
+    /// (such as `slider`, `spinbutton`, `radio`, `listbox`, `combobox`, `menu*`, `tree*`, `grid*`,
+    /// `img`, `application`, `scrollbar`, `svg`/`canvas` `[role="button"]`, or any element marked
+    /// `[data-bw-keys]`). Unlike `in_control`, this stays `false` for ordinary `button`, `a[href]`,
+    /// `summary`, and `[role="tab"]` elements.
+    pub in_widget: bool = false
+}
+
+/// Local wall-clock snapshot returned by `Cmds.clock` (never drifts across system sleep).
+@derive(Copy, Eq, Show)
+pub struct ClockEvent {
+    pub epoch_ms: i64 = 0i64
+    /// `Date.getTimezoneOffset()` in minutes (UTC minus local time).
+    pub tz_offset_min: i32 = 0i32
+    pub hour: u8 = 0u8
+    pub minute: u8 = 0u8
+    pub second: u8 = 0u8
+    pub ms: u16 = 0u16
+}
+
+/// Per-frame timing and viewport snapshot delivered by `Subs.animation_frame` and `Subs.frame`.
+@derive(Copy, Eq, Show)
+pub struct FrameEvent {
+    pub now_ms: f64 = 0.0
+    pub dt_ms: f32 = 0.0
+    pub dpr: f32 = 1.0
+    pub vw: f32 = 0.0
+    pub vh: f32 = 0.0
+    pub scroll_y: f32 = 0.0
+}
+
+/// Cross-island broadcast message delivered by `Subs.broadcasts`.
+@derive(Eq, Show)
+pub struct BroadcastMsg {
+    pub topic: str = ""
+    pub data: str = ""
+}
+
+/// WebGL2 context loss/restore notification delivered by `Subs.gpu_context`.
+@derive(Eq, Show)
+pub struct GpuContextEvent {
+    pub selector: str = ""
+    pub lost: bool = false
+}
+
+/// Measured word span returned by `Cmds.text_words` (`split`) via `Subs.text_words`.
+@derive(Eq, Show)
+pub struct WordRect {
+    pub index: u32 = 0u32
+    pub rect: Rect = Rect {}
+    pub text: str = ""
+}
+
+// ── Additional element event descriptors (BW_EXT bundles) ────────────────────
+
+pub const EV_LOST_POINTER_CAPTURE: u8 = 8u8
+pub const EV_CLOSE: u8 = 38u8
+pub const EV_TOGGLE: u8 = 39u8
+pub const EV_SCROLL: u8 = 40u8
+pub const EV_CONTEXT_MENU: u8 = 41u8
+
+pub const LOST_POINTER_CAPTURE: On<PointerEvent> = On { code: 8u8 }
+/// Non-bubbling `<dialog>` `close` event (delegated in capture phase on the island root).
+pub const CLOSE: On<CloseEvent> = On { code: 38u8 }
+/// Non-bubbling `<details>` / `[popover]` `toggle` event (delegated in capture phase).
+pub const TOGGLE: On<ToggleEvent> = On { code: 39u8 }
+/// Non-bubbling element `scroll` event (delegated in capture phase).
+pub const SCROLL: On<ScrollEvent> = On { code: 40u8 }
+/// Element `contextmenu` event; pass `prevent: true` to suppress the native menu.
+pub const CONTEXT_MENU: On<PointerEvent> = On { code: 41u8 }
+
+/// Sends `msg` when the open `<dialog>` element fires `close`.
+pub fn View.on_close<M>(mut v: View<M>, move msg: M) {
+    if ViewCore.register_handler(mut v.core, EV_CLOSE, 0u8) {
+        v.routed.push(move msg)
+    }
+}
+
+/// Sends `f(ev)` when the open element fires `scroll`.
+pub fn View.on_scroll<M>(mut v: View<M>, f: (ScrollEvent) -> M) {
+    if ViewCore.register_handler(mut v.core, EV_SCROLL, 0u8) {
+        let .Ok(ev) = try { decode_raw<ScrollEvent>(v.core.payload)? } else { return }
+        v.routed.push(f(ev))
+    }
+}
+
+// ── Imperative `Cmds` (lazy `stelc-host.js`) ─────────────────────────────────
+
+priv fn push_host_cmd<M>(mut c: Cmds<M>, sub_op: u8, move payload: Vec<u8>) {
+    c.host.push(HostCmd {
+        kind: HOST_CMD_EXT,
+        key: "",
+        method: "",
+        url: "",
+        content_type: "",
+        body: move payload,
+        id: sub_op.to_u64(),
+        flag: false,
+    })
+}
+
+priv fn cmd_dialog<M>(mut c: Cmds<M>, id: Id, mode: u8, return_value: str) {
+    let w = WireOut.with_capacity(16u64 + return_value.len())
+    w.u64(id.raw()); w.u8(mode); w.str(return_value)
+    push_host_cmd(mut c, HC_DIALOG, w.into_vec())
+}
+
+/// Opens a keyed `<dialog>` in the top layer as a modal (`showModal()`).
+pub fn Cmds.show_modal<M>(mut c: Cmds<M>, id: Id) { cmd_dialog(mut c, id, 0u8, "") }
+
+/// Opens a keyed `<dialog>` non-modally (`show()`).
+pub fn Cmds.show_dialog<M>(mut c: Cmds<M>, id: Id) { cmd_dialog(mut c, id, 1u8, "") }
+
+/// Closes a keyed `<dialog>` (`close(return_value)`).
+pub fn Cmds.close_dialog<M>(mut c: Cmds<M>, id: Id, return_value: str = "") {
+    cmd_dialog(mut c, id, 2u8, return_value)
+}
+
+priv fn cmd_popover<M>(mut c: Cmds<M>, id: Id, mode: u8) {
+    let w = WireOut.with_capacity(9u64)
+    w.u64(id.raw()); w.u8(mode)
+    push_host_cmd(mut c, HC_POPOVER, w.into_vec())
+}
+
+/// Shows a keyed `[popover]` element (`showPopover()`).
+pub fn Cmds.show_popover<M>(mut c: Cmds<M>, id: Id) { cmd_popover(mut c, id, 0u8) }
+
+/// Hides a keyed `[popover]` element (`hidePopover()`).
+pub fn Cmds.hide_popover<M>(mut c: Cmds<M>, id: Id) { cmd_popover(mut c, id, 1u8) }
+
+/// Toggles a keyed `[popover]` element (`togglePopover()`).
+pub fn Cmds.toggle_popover<M>(mut c: Cmds<M>, id: Id) { cmd_popover(mut c, id, 2u8) }
+
+/// Scrolls `target` into view with optional block/inline alignment and smooth behavior.
+pub fn Cmds.scroll_into_view<M>(mut c: Cmds<M>, target: Target, o: ScrollIntoViewOptions = ScrollIntoViewOptions {}) {
+    let w = WireOut.with_capacity(16u64)
+    put_target(mut w, target)
+    w.u8(o.block.code()); w.u8(o.inline.code()); w.bool(o.smooth)
+    push_host_cmd(mut c, HC_SCROLL_INTO_VIEW, w.into_vec())
+}
+
+/// Scrolls the window to `(x, y)` in CSS pixels.
+pub fn Cmds.scroll_to<M>(mut c: Cmds<M>, x: f32, y: f32, o: ScrollToOptions = ScrollToOptions {}) {
+    let w = WireOut.with_capacity(9u64)
+    w.f32(x); w.f32(y); w.bool(o.smooth)
+    push_host_cmd(mut c, HC_SCROLL_TO, w.into_vec())
+}
+
+/// Focuses `target` with optional `prevent_scroll` and `ensure_tabindex`.
+pub fn Cmds.focus_target<M>(mut c: Cmds<M>, target: Target, o: FocusOptions = FocusOptions {}) {
+    let flags: u8 = (if o.prevent_scroll { 1u8 } else { 0u8 }) | (if o.ensure_tabindex { 2u8 } else { 0u8 })
+    let w = WireOut.with_capacity(16u64)
+    put_target(mut w, target); w.u8(flags)
+    push_host_cmd(mut c, HC_FOCUS, w.into_vec())
+}
+
+priv fn cmd_pointer_capture<M>(mut c: Cmds<M>, target: Target, pointer_id: i32, capture: bool) {
+    let w = WireOut.with_capacity(16u64)
+    put_target(mut w, target); w.i32(pointer_id); w.bool(capture)
+    push_host_cmd(mut c, HC_POINTER_CAPTURE, w.into_vec())
+}
+
+/// Captures pointer `pointer_id` on `target` (`setPointerCapture`).
+pub fn Cmds.set_pointer_capture<M>(mut c: Cmds<M>, target: Target, pointer_id: i32) {
+    cmd_pointer_capture(mut c, target, pointer_id, true)
+}
+
+/// Releases pointer `pointer_id` from `target` (`releasePointerCapture`).
+pub fn Cmds.release_pointer_capture<M>(mut c: Cmds<M>, target: Target, pointer_id: i32) {
+    cmd_pointer_capture(mut c, target, pointer_id, false)
+}
+
+priv fn is_safe_cmd_attr_name(name: str) -> bool {
+    is_safe_attr_name(name) && !eq_ci(name, "sandbox")
+}
+
+/// Sets an attribute on `document.documentElement` (e.g. `data-color-scheme`).
+/// Refuses `on*` event handlers, `srcdoc`, `sandbox`, and invalid attribute names.
+pub fn Cmds.set_doc_attr<M>(mut c: Cmds<M>, name: str, value: str) {
+    if !is_safe_cmd_attr_name(name) { return }
+    let w = WireOut.with_capacity(12u64 + name.len() + value.len())
+    w.str(name); w.bool(true); w.str(value)
+    push_host_cmd(mut c, HC_DOC_ATTR, w.into_vec())
+}
+
+/// Removes an attribute from `document.documentElement`.
+/// Refuses `on*` event handlers, `srcdoc`, `sandbox`, and invalid attribute names.
+pub fn Cmds.remove_doc_attr<M>(mut c: Cmds<M>, name: str) {
+    if !is_safe_cmd_attr_name(name) { return }
+    let w = WireOut.with_capacity(12u64 + name.len())
+    w.str(name); w.bool(false); w.str("")
+    push_host_cmd(mut c, HC_DOC_ATTR, w.into_vec())
+}
+
+/// Sets an inline CSS property (including custom properties such as `--theme-gap`) on
+/// `document.documentElement`. Passing an empty `value` removes the property.
+pub fn Cmds.set_doc_style<M>(mut c: Cmds<M>, prop: str, value: str) {
+    if prop.is_empty() { return }
+    let w = WireOut.with_capacity(8u64 + prop.len() + value.len())
+    w.str(prop); w.str(value)
+    push_host_cmd(mut c, HC_DOC_STYLE, w.into_vec())
+}
+
+/// Updates `document.title`.
+pub fn Cmds.set_title<M>(mut c: Cmds<M>, title: str) {
+    let w = WireOut.with_capacity(4u64 + title.len())
+    w.str(title)
+    push_host_cmd(mut c, HC_TITLE, w.into_vec())
+}
+
+/// Measures `target.getBoundingClientRect()` once; receive the reply via `Subs.measured(key, ...)`.
+pub fn Cmds.measure<M>(mut c: Cmds<M>, key: str, target: Target) {
+    let w = WireOut.with_capacity(16u64 + key.len())
+    w.str(key); put_target(mut w, target)
+    push_host_cmd(mut c, HC_MEASURE, w.into_vec())
+}
+
+/// Measures window dimensions, scroll offsets, and `devicePixelRatio` once;
+/// receive the reply via `Subs.viewport(key, ...)`.
+pub fn Cmds.measure_viewport<M>(mut c: Cmds<M>, key: str) {
+    let w = WireOut.with_capacity(4u64 + key.len())
+    w.str(key)
+    push_host_cmd(mut c, HC_MEASURE_VIEWPORT, w.into_vec())
+}
+
+/// Measures every element matching `selector` (scoped to the island root unless `doc: true`);
+/// receive the reply via `Subs.measured_all(key, ...)`.
+pub fn Cmds.measure_all<M>(mut c: Cmds<M>, key: str, selector: str, o: QueryOptions = QueryOptions {}) {
+    let w = WireOut.with_capacity(12u64 + key.len() + selector.len())
+    w.str(key); w.str(selector); w.bool(o.doc)
+    push_host_cmd(mut c, HC_MEASURE_ALL, w.into_vec())
+}
+
+/// Reads `key` from `localStorage` (or `sessionStorage`); receive via `Subs.storage(key, ...)`.
+/// Storage exceptions (e.g. blocked cookies/private mode) resolve cleanly to `.None`.
+pub fn Cmds.storage_get<M>(mut c: Cmds<M>, key: str, o: StorageOptions = StorageOptions {}) {
+    let w = WireOut.with_capacity(8u64 + key.len())
+    w.u8(o.kind.code()); w.str(key)
+    push_host_cmd(mut c, HC_STORAGE_GET, w.into_vec())
+}
+
+/// Writes `value` under `key` in `localStorage` (or `sessionStorage`), ignoring quota/security errors.
+pub fn Cmds.storage_set<M>(mut c: Cmds<M>, key: str, value: str, o: StorageOptions = StorageOptions {}) {
+    let w = WireOut.with_capacity(12u64 + key.len() + value.len())
+    w.u8(o.kind.code()); w.str(key); w.str(value)
+    push_host_cmd(mut c, HC_STORAGE_SET, w.into_vec())
+}
+
+/// Removes `key` from `localStorage` (or `sessionStorage`), ignoring security errors.
+pub fn Cmds.storage_remove<M>(mut c: Cmds<M>, key: str, o: StorageOptions = StorageOptions {}) {
+    let w = WireOut.with_capacity(8u64 + key.len())
+    w.u8(o.kind.code()); w.str(key)
+    push_host_cmd(mut c, HC_STORAGE_REMOVE, w.into_vec())
+}
+
+/// Writes `text` to the system clipboard (`navigator.clipboard.writeText`).
+/// Pass `reply_key` to receive `true`/`false` via `Subs.clipboard(reply_key, ...)`.
+pub fn Cmds.clipboard_write<M>(mut c: Cmds<M>, text: str, o: ClipboardOptions = ClipboardOptions {}) {
+    let w = WireOut.with_capacity(8u64 + o.reply_key.len() + text.len())
+    w.str(o.reply_key); w.str(text)
+    push_host_cmd(mut c, HC_CLIPBOARD_WRITE, w.into_vec())
+}
+
+/// Reads the current wall-clock time once; receive the reply via `Subs.clock(key, ...)`.
+pub fn Cmds.clock<M>(mut c: Cmds<M>, key: str) {
+    let w = WireOut.with_capacity(4u64 + key.len())
+    w.str(key)
+    push_host_cmd(mut c, HC_CLOCK, w.into_vec())
+}
+
+/// Requests a single `requestAnimationFrame` callback; receive via `Subs.frame(key, ...)`.
+pub fn Cmds.request_frame<M>(mut c: Cmds<M>, key: str) {
+    let w = WireOut.with_capacity(4u64 + key.len())
+    w.str(key)
+    push_host_cmd(mut c, HC_RAF_ONCE, w.into_vec())
+}
+
+/// Publishes `(topic, data)` to the per-document cross-island broadcast bus on a microtask.
+pub fn Cmds.broadcast<M>(mut c: Cmds<M>, topic: str, data: str, o: BroadcastOptions = BroadcastOptions {}) {
+    let w = WireOut.with_capacity(9u64 + topic.len() + data.len())
+    w.str(topic); w.str(data); w.bool(o.sticky)
+    push_host_cmd(mut c, HC_BROADCAST, w.into_vec())
+}
+
+/// Boots the first `[data-bw-island]` matching `name` via `window.__bwBoot` if not yet hydrated,
+/// then optionally emits `(o.topic, o.data)` on the per-document broadcast bus.
+pub fn Cmds.boot_island<M>(mut c: Cmds<M>, name: str, o: BootIslandOptions = BootIslandOptions {}) {
+    let w = WireOut.with_capacity(12u64 + name.len() + o.topic.len() + o.data.len())
+    w.str(name); w.str(o.topic); w.str(o.data)
+    push_host_cmd(mut c, HC_BOOT_ISLAND, w.into_vec())
+}
+
+/// Returns all queued `Cmds.boot_island` requests in emission order (useful in pure reducer tests).
+pub fn Cmds.boot_islands<M>(c: Cmds<M>) -> Vec<BootRequest> {
+    let out: Vec<BootRequest> = []
+    for i in 0..c.host.len() {
+        let hc = c.host[i]
+        if hc.kind == HOST_CMD_EXT && hc.id == HC_BOOT_ISLAND.to_u64() {
+            let r = WireIn.new(hc.body)
+            let .Ok(name) = try { r.str()? } else { continue }
+            let .Ok(topic) = try { r.str()? } else { continue }
+            let .Ok(data) = try { r.str()? } else { continue }
+            out.push(BootRequest { name: move name, topic: move topic, data: move data })
+        }
+    }
+    out
+}
+
+/// Sets an inline CSS property on `target`. Passing an empty `value` removes the property.
+pub fn Cmds.set_style<M>(mut c: Cmds<M>, target: Target, prop: str, value: str) {
+    if prop.is_empty() { return }
+    let w = WireOut.with_capacity(20u64 + prop.len() + value.len())
+    put_target(mut w, target); w.str(prop); w.str(value)
+    push_host_cmd(mut c, HC_SET_STYLE, w.into_vec())
+}
+
+/// Sets an inline CSS property on every element matching `selector` (island root unless `doc: true`).
+/// Passing an empty `value` removes the property.
+pub fn Cmds.set_style_all<M>(mut c: Cmds<M>, selector: str, prop: str, value: str, o: QueryOptions = QueryOptions {}) {
+    if selector.is_empty() || prop.is_empty() { return }
+    let w = WireOut.with_capacity(13u64 + selector.len() + prop.len() + value.len())
+    w.str(selector); w.bool(o.doc); w.str(prop); w.str(value)
+    push_host_cmd(mut c, HC_SET_STYLE_ALL, w.into_vec())
+}
+
+/// Sets an attribute on `target`. Refuses `on*`, `srcdoc`, `sandbox`, invalid names, and unsafe URL values.
+pub fn Cmds.set_attr<M>(mut c: Cmds<M>, target: Target, name: str, value: str) {
+    if !is_safe_cmd_attr_name(name) { return }
+    if is_url_attr(name) && !is_safe_url(value) { return }
+    let w = WireOut.with_capacity(21u64 + name.len() + value.len())
+    put_target(mut w, target); w.str(name); w.bool(true); w.str(value)
+    push_host_cmd(mut c, HC_SET_ATTR, w.into_vec())
+}
+
+/// Removes an attribute from `target`. Refuses `on*`, `srcdoc`, `sandbox`, and invalid names.
+pub fn Cmds.remove_attr<M>(mut c: Cmds<M>, target: Target, name: str) {
+    if !is_safe_cmd_attr_name(name) { return }
+    let w = WireOut.with_capacity(21u64 + name.len())
+    put_target(mut w, target); w.str(name); w.bool(false); w.str("")
+    push_host_cmd(mut c, HC_SET_ATTR, w.into_vec())
+}
+
+/// Sets an attribute on every element matching `selector` (island root unless `doc: true`).
+/// Refuses `on*`, `srcdoc`, `sandbox`, invalid names, and unsafe URL values.
+pub fn Cmds.set_attr_all<M>(mut c: Cmds<M>, selector: str, name: str, value: str, o: QueryOptions = QueryOptions {}) {
+    if selector.is_empty() || !is_safe_cmd_attr_name(name) { return }
+    if is_url_attr(name) && !is_safe_url(value) { return }
+    let w = WireOut.with_capacity(14u64 + selector.len() + name.len() + value.len())
+    w.str(selector); w.bool(o.doc); w.str(name); w.bool(true); w.str(value)
+    push_host_cmd(mut c, HC_SET_ATTR_ALL, w.into_vec())
+}
+
+/// Removes an attribute from every element matching `selector` (island root unless `doc: true`).
+/// Refuses `on*`, `srcdoc`, `sandbox`, and invalid names.
+pub fn Cmds.remove_attr_all<M>(mut c: Cmds<M>, selector: str, name: str, o: QueryOptions = QueryOptions {}) {
+    if selector.is_empty() || !is_safe_cmd_attr_name(name) { return }
+    let w = WireOut.with_capacity(14u64 + selector.len() + name.len())
+    w.str(selector); w.bool(o.doc); w.str(name); w.bool(false); w.str("")
+    push_host_cmd(mut c, HC_SET_ATTR_ALL, w.into_vec())
+}
+
+/// Upserts `<link id="..." rel="stylesheet" href="...">` in `document.head`.
+/// Accepts `http:`, `https:`, and non-protocol-relative URLs without ASCII control bytes.
+pub fn Cmds.load_style<M>(mut c: Cmds<M>, id: str, href: str) {
+    if id.is_empty() || !is_safe_load_url(href) { return }
+    let clean = href.trim()
+    let w = WireOut.with_capacity(9u64 + id.len() + clean.len())
+    w.str(id); w.bool(true); w.str(clean)
+    push_host_cmd(mut c, HC_STYLE_LINK, w.into_vec())
+}
+
+/// Removes the `<link>` element with `id` (ignores non-`LINK` elements).
+pub fn Cmds.unload_style<M>(mut c: Cmds<M>, id: str) {
+    if id.is_empty() { return }
+    let w = WireOut.with_capacity(9u64 + id.len())
+    w.str(id); w.bool(false); w.str("")
+    push_host_cmd(mut c, HC_STYLE_LINK, w.into_vec())
+}
+
+/// Runs a word-splitting FX command (`split`, `pose`, `text`, or `restore`).
+/// `split` replies with measured `Vec<WordRect>` via `Subs.text_words(key, ...)`.
+pub fn Cmds.text_words<M>(mut c: Cmds<M>, key: str, cmd: str) {
+    let w = WireOut.with_capacity(8u64 + key.len() + cmd.len())
+    w.str(key); w.str(cmd)
+    push_host_cmd(mut c, HC_TEXT_WORDS, w.into_vec())
+}

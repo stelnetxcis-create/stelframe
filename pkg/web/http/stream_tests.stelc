@@ -1,0 +1,503 @@
+/// Unit and loopback HTTP/1.1 tests for `pkg/web/http/stream.stelc`.
+namespace web.http
+
+priv fn sample_head() -> web.Head {
+    web.Head {
+        title: "Streamed",
+        styles: ["/assets/app.css"],
+        preload: "/assets/app.wasm",
+        more: [web.Head.Tag.script("/assets/stelc-boot-prod.min.js", true)],
+    }
+}
+
+priv fn assert_common_headers(head: http.ResponseHead, tier: Tier) {
+    assert head.status == 200u16
+    assert (head.header("Content-Type") ?? "") == "text/html; charset=utf-8"
+    assert (head.header("Cache-Control") ?? "") == "private, no-store"
+    assert (head.header("X-Accel-Buffering") ?? "") == "no"
+    assert (head.header("X-Content-Type-Options") ?? "") == "nosniff"
+    assert (head.header("Referrer-Policy") ?? "") == "same-origin"
+    assert (head.header("X-Frame-Options") ?? "") == "DENY"
+    assert (head.header("Content-Security-Policy") ?? "") == csp_for(tier)
+    assert head.header("Content-Encoding") is .None
+}
+
+test "stream_head and stream_outcome set security headers for every tier" {
+    assert_common_headers(stream_head(.Static), .Static)
+    assert_common_headers(stream_head(.Tap), .Tap)
+    assert_common_headers(stream_head(.Island), .Island)
+
+    let out = stream_outcome(.Island, http.FlightId.new(42u64))
+    match out {
+        .Pull { head, flight } => {
+            assert flight.raw() == 42u64
+            assert_common_headers(head, .Island)
+        },
+        _ => assert false,
+    }
+}
+
+test "stream_head honors StreamOptions and fails closed on empty or CRLF overrides" {
+    let custom = stream_head(.Tap, StreamOptions {
+        status: 201u16,
+        cache_control: "no-store",
+        referrer_policy: "no-referrer",
+        csp: "default-src 'none'",
+    })
+    assert custom.status == 201u16
+    assert (custom.header("Cache-Control") ?? "") == "no-store"
+    assert (custom.header("Referrer-Policy") ?? "") == "no-referrer"
+    assert (custom.header("Content-Security-Policy") ?? "") == "default-src 'none'"
+    assert (custom.header("X-Accel-Buffering") ?? "") == "no"
+
+    let bad = stream_head(.Island, StreamOptions {
+        cache_control: "no-store\r\nX-Injected: 1",
+        referrer_policy: "",
+        csp: "default-src *\nSet-Cookie: a=b",
+    })
+    assert (bad.header("Cache-Control") ?? "") == "private, no-store"
+    assert (bad.header("Referrer-Policy") ?? "") == "same-origin"
+    assert (bad.header("Content-Security-Policy") ?? "") == csp_for(.Island)
+    assert bad.header("X-Injected") is .None
+}
+
+test "pull_page flushes head and shell with PullStep.Wait and streams sections in order" {
+    let h = sample_head()
+    let ps = web.PageStream.new(h)
+    ps.chunk { mut v => v.cls_text("header", "", "Nav") }
+    ps.open_tag("main", [("class", "shell")])
+
+    let all = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+
+    // First pull flushes <head> + header + <main class="shell"> immediately via Wait.
+    let s1 = pull_page(mut ps, mut out)
+    assert s1 is .Wait
+    let first = std.text.from_utf8_lossy(out.view_of())
+    assert first.starts_with("<!doctype html>")
+    assert first.contains("</head><body><header>Nav</header><main class=\"shell\">")
+    assert !first.contains("</body>")
+    all.push_bytes(out.view_of())
+
+    // Spurious wake while waiting emits nothing and stays Wait.
+    out.clear()
+    assert pull_page(mut ps, mut out) is .Wait
+    assert out.is_empty()
+
+    // Empty chunk emits nothing and stays Wait.
+    ps.chunk { _v => () }
+    out.clear()
+    assert pull_page(mut ps, mut out) is .Wait
+    assert out.is_empty()
+
+    // Second section flushes with Wait.
+    ps.chunk { mut v => v.cls_text("section", "", "Part 1") }
+    out.clear()
+    assert pull_page(mut ps, mut out) is .Wait
+    assert std.text.from_utf8_lossy(out.view_of()) == "<section>Part 1</section>"
+    all.push_bytes(out.view_of())
+
+    // Final section + explicit close + footer + finish returns Done.
+    ps.chunk { mut v => v.cls_text("section", "", "Part 2") }
+    ps.close_tag()
+    ps.chunk { mut v => v.cls_text("footer", "", "End") }
+    ps.finish()
+    out.clear()
+    assert pull_page(mut ps, mut out) is .Done
+    assert std.text.from_utf8_lossy(out.view_of()) == "<section>Part 2</section></main><footer>End</footer></body></html>"
+    all.push_bytes(out.view_of())
+
+    // Pulling again after Done is a clean no-op.
+    out.clear()
+    assert pull_page(mut ps, mut out) is .Done
+    assert out.is_empty()
+
+    let expected = web.page_bytes(h) { mut v =>
+        v.cls_text("header", "", "Nav")
+        v.cls("main", "shell") { mut v =>
+            v.cls_text("section", "", "Part 1")
+            v.cls_text("section", "", "Part 2")
+        }
+        v.cls_text("footer", "", "End")
+    }
+    assert std.bytes.Bytes.into_vec(move all) == expected
+}
+
+priv fn run_sliced_pull(max_bytes: u64) {
+    let h = sample_head()
+    let ps = web.PageStream.new(h)
+    ps.open_tag("main")
+    ps.chunk { mut v => v.cls_text("h1", "", "Title — 日本語") }
+
+    let all = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let saw_more = false
+
+    // Drain initial head + shell in tiny slices until Wait.
+    loop {
+        out.clear()
+        let step = pull_page(mut ps, mut out, max_bytes)
+        assert out.len() <= max_bytes
+        all.push_bytes(out.view_of())
+        match step {
+            .More => { assert out.len() == max_bytes; saw_more = true },
+            .Wait => break,
+            _ => { assert false; break },
+        }
+    }
+    assert saw_more
+
+    // Push a second chunk + empty chunk + finish, drain until Done.
+    ps.chunk { _v => () }
+    ps.chunk { mut v => v.cls_text("p", "body", "0123456789abcdef-streamed-payload") }
+    ps.finish()
+    loop {
+        out.clear()
+        let step = pull_page(mut ps, mut out, max_bytes)
+        assert out.len() <= max_bytes
+        all.push_bytes(out.view_of())
+        match step {
+            .More => assert out.len() == max_bytes,
+            .Done => break,
+            _ => { assert false; break },
+        }
+    }
+
+    let expected = web.page_bytes(h) { mut v =>
+        v.tag("main") { mut v =>
+            v.cls_text("h1", "", "Title — 日本語")
+            v.cls_text("p", "body", "0123456789abcdef-streamed-payload")
+        }
+    }
+    assert std.bytes.Bytes.into_vec(move all) == expected
+}
+
+test "pull_page slices chunks cleanly at 7 bytes, 1 byte, and default on 0" {
+    run_sliced_pull(7u64)
+    run_sliced_pull(1u64)
+
+    // max_bytes == 0 falls back to DEFAULT_STREAM_CHUNK_BYTES (never spins empty More).
+    let h = web.Head { title: "Zero" }
+    let ps = web.PageStream.new(h)
+    ps.finish()
+    let out = std.bytes.Bytes.new()
+    assert pull_page(mut ps, mut out, 0u64) is .Done
+    assert std.bytes.Bytes.into_vec(move out) == web.page_bytes(h) { _v => () }
+}
+
+test "pull_page emits mid-stream error fallback and closes tags cleanly" {
+    let h = web.Head { title: "Error" }
+    let ps = web.PageStream.new(h)
+    ps.open_tag("div", [("class", "wrap")])
+    ps.open_tag("main")
+
+    let all = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    assert pull_page(mut ps, mut out) is .Wait
+    all.push_bytes(out.view_of())
+
+    ps.fail { mut v => v.cls_text("p", "error", "Temporarily unavailable <retry>") }
+    loop {
+        out.clear()
+        let step = pull_page(mut ps, mut out, 7u64)
+        assert out.len() <= 7u64
+        all.push_bytes(out.view_of())
+        if step is .Done { break }
+        assert step is .More
+    }
+
+    let expected = web.page_bytes(h) { mut v =>
+        v.cls("div", "wrap") { mut v =>
+            v.tag("main") { mut v =>
+                v.cls_text("p", "error", "Temporarily unavailable <retry>")
+            }
+        }
+    }
+    assert std.bytes.Bytes.into_vec(move all) == expected
+}
+
+// ── Single-shot Exchange & live loopback BoundServer tests ───────────────────
+
+priv service SyncStreamBox {
+    fn reset()
+    fn pull(mut out: std.bytes.Bytes) -> http.PullStep
+}
+
+priv layer SyncStreamBoxMem: SyncStreamBox {
+    let slot: std.sync.Mutex<web.PageStream> = std.sync.Mutex.new<web.PageStream>(web.PageStream.new(web.Head {}))
+    fn reset() {
+        let ps = web.PageStream.new(web.Head { title: "Sync" })
+        ps.open_tag("main")
+        ps.chunk { mut v => v.cls_text("p", "", "Ready immediately") }
+        ps.finish()
+        std.sync.Mutex.with<web.PageStream, ()>(slot) { mut cur =>
+            cur = move ps
+        }
+    }
+    fn pull(mut out: std.bytes.Bytes) -> http.PullStep {
+        let tmp = std.bytes.Bytes.new()
+        let step = std.sync.Mutex.with<web.PageStream, http.PullStep>(slot) { mut cur =>
+            pull_page(mut cur, mut tmp, 11u64)
+        }
+        out.push_bytes(tmp.view_of())
+        step
+    }
+}
+
+priv layer SyncStreamEx: http.Exchange needs { SyncStreamBox } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/page", 1u32)?
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id != 1u32 { return .Reply(http.Response.status(404u16)) }
+        SyncStreamBox.reset()
+        stream_outcome(.Static, http.FlightId.new(1u64))
+    }
+    fn pull(_meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        SyncStreamBox.pull(mut out)
+    }
+}
+
+test "call_exchange serves a pre-finished multi-slice Outcome.Pull with security headers" {
+    provide { SyncStreamBoxMem, SyncStreamEx } {
+        let res = http.call_exchange(http.TestReq.get("/page"))
+        assert res.status == 200u16
+        assert res.error is .None
+        assert res.closed
+        assert (res.header("Content-Type") ?? "") == "text/html; charset=utf-8"
+        assert (res.header("X-Accel-Buffering") ?? "") == "no"
+        assert (res.header("X-Content-Type-Options") ?? "") == "nosniff"
+        assert (res.header("X-Frame-Options") ?? "") == "DENY"
+        assert (res.header("Referrer-Policy") ?? "") == "same-origin"
+        assert (res.header("Cache-Control") ?? "") == "private, no-store"
+        assert (res.header("Content-Security-Policy") ?? "") == csp_for(.Static)
+        let expected = web.page_bytes(web.Head { title: "Sync" }) { mut v =>
+            v.tag("main") { mut v => v.cls_text("p", "", "Ready immediately") }
+        }
+        assert res.body == expected
+    }
+}
+
+priv service LiveStreamGate {
+    fn start()
+    fn push_body_and_finish()
+    fn pull(mut out: std.bytes.Bytes) -> http.PullStep
+    fn note_close(clean: bool)
+    fn closed_clean() -> bool
+}
+
+priv layer LiveStreamGateMem: LiveStreamGate {
+    let slot: std.sync.Mutex<web.PageStream> = std.sync.Mutex.new<web.PageStream>(web.PageStream.new(web.Head {}))
+    let clean: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0u8)
+
+    fn start() {
+        let ps = web.PageStream.new(sample_head())
+        ps.chunk { mut v => v.cls_text("header", "", "Shell") }
+        ps.open_tag("main", [("class", "app")])
+        std.sync.Mutex.with<web.PageStream, ()>(slot) { mut cur =>
+            cur = move ps
+        }
+    }
+
+    fn push_body_and_finish() {
+        std.sync.Mutex.with<web.PageStream, ()>(slot) { mut cur =>
+            cur.chunk { mut v => v.cls_text("p", "", "Slow DB row") }
+            cur.finish()
+        }
+    }
+
+    fn pull(mut out: std.bytes.Bytes) -> http.PullStep {
+        let tmp = std.bytes.Bytes.new()
+        let step = std.sync.Mutex.with<web.PageStream, http.PullStep>(slot) { mut cur =>
+            pull_page(mut cur, mut tmp)
+        }
+        out.push_bytes(tmp.view_of())
+        step
+    }
+
+    fn note_close(ok: bool) {
+        clean.store(if ok { 1u8 } else { 0u8 }, std.sync.Ordering.Release)
+    }
+
+    fn closed_clean() -> bool {
+        clean.load(std.sync.Ordering.Acquire) == 1u8
+    }
+}
+
+priv layer LiveStreamEx: http.Exchange needs { LiveStreamGate } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/stream", 1u32)?
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id != 1u32 { return .Reply(http.Response.status(404u16)) }
+        LiveStreamGate.start()
+        stream_outcome(.Island, http.FlightId.new(7u64))
+    }
+    fn pull(_meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        LiveStreamGate.pull(mut out)
+    }
+    fn on_close(_meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        LiveStreamGate.note_close(reason is .Closed)
+    }
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u64() }
+            else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_u64() }
+            else { return .None }
+        acc = (acc << 4u64) | d
+    }
+    .Some(acc)
+}
+
+priv fn decode_chunked_body(raw: str) -> Option<(Vec<u8>, u64)> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let chunks: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let crlf = raw.find_from("\r\n", i) ?? n
+        if crlf >= n { return .None }
+        let .Some(sz) = parse_hex_u64(raw[i..crlf]) else { return .None }
+        let data_start = crlf + 2u64
+        if sz == 0u64 {
+            if data_start + 2u64 <= n && raw[data_start..(data_start + 2u64)] == "\r\n" {
+                return .Some((std.bytes.Bytes.into_vec(move out), chunks))
+            }
+            return .None
+        }
+        let data_end = data_start + sz
+        if data_end + 2u64 > n || raw[data_end..(data_end + 2u64)] != "\r\n" {
+            return .None
+        }
+        out.push_str(raw[data_start..data_end])
+        chunks += 1u64
+        i = data_end + 2u64
+    }
+    .None
+}
+
+test "BoundServer flushes head and shell over HTTP/1.1 chunked before body is ready" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        LiveStreamGateMem,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 500u64 })?
+        defer handle.release()
+        let port = srv.port()
+        let h_cli = handle.share()
+        defer h_cli.release()
+
+        let (srv_ok, raw_reply, saw_early_shell) = scope {
+            let t_cli = fork {
+                let early = false
+                let res: str = try {
+                    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+                    let c = std.sys.Net.connect(addr, .None)?
+                    defer std.sys.Net.close_quiet(move c)
+                    std.sys.Net.send(c, "GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+
+                    // Read until the flushed <head> + shell arrives BEFORE releasing the body.
+                    let buf = std.bytes.Bytes.new()
+                    while buf.len() < 16_384u64 {
+                        let got = std.sys.Net.recv_upto(c, mut buf, 4096u64)?
+                        if got == 0u64 { break }
+                        let so_far = std.text.from_utf8_lossy(buf.view_of())
+                        if so_far.contains("<main class=\"app\">") {
+                            early = !so_far.contains("Slow DB row") && !so_far.contains("</body>")
+                            break
+                        }
+                    }
+
+                    // Now produce the slow section, finish, and wake the reactor.
+                    LiveStreamGate.push_body_and_finish()
+                    h_cli.wake()
+
+                    while buf.len() < 16_384u64 {
+                        let got = std.sys.Net.recv_upto(c, mut buf, 4096u64)?
+                        if got == 0u64 { break }
+                    }
+                    std.bytes.Bytes.into_str_lossy(move buf)
+                } catch {
+                    std.sys.IoError { .. } => "io-err",
+                }
+                h_cli.shutdown()
+                (res, early)
+            }
+            let s_ok: bool = provide { LiveStreamEx, http.Ticker.None, http.SseHub.None } {
+                let r: Option<()> = try srv.run()
+                r is .Some(())
+            }
+            let (reply, early) = std.tasks.Task.join_ok<(str, bool)>(move t_cli)
+            (s_ok, reply, early)
+        }
+
+        assert srv_ok
+        assert saw_early_shell
+        assert LiveStreamGate.closed_clean()
+
+        let sep = raw_reply.find("\r\n\r\n")?
+        let hdrs = raw_reply[0u64..sep]
+        let wire_body = raw_reply[(sep + 4u64)..raw_reply.len()]
+        assert hdrs.starts_with("HTTP/1.1 200 OK\r\n")
+        assert hdrs.contains("Transfer-Encoding: chunked")
+        assert hdrs.contains("Connection: close")
+        assert hdrs.contains("Content-Type: text/html; charset=utf-8")
+        assert hdrs.contains("X-Accel-Buffering: no")
+        assert hdrs.contains("X-Content-Type-Options: nosniff")
+        assert hdrs.contains("X-Frame-Options: DENY")
+        assert hdrs.contains("Referrer-Policy: same-origin")
+        assert hdrs.contains("Cache-Control: private, no-store")
+        assert hdrs.contains(csp_for(.Island))
+
+        let .Some((decoded, chunk_count)) = decode_chunked_body(wire_body) else {
+            assert false
+            return
+        }
+        assert chunk_count == 2u64
+        let expected = web.page_bytes(sample_head()) { mut v =>
+            v.cls_text("header", "", "Shell")
+            v.cls("main", "app") { mut v =>
+                v.cls_text("p", "", "Slow DB row")
+            }
+        }
+        assert decoded == expected
+    }
+}
+
+test "pull_page clamps max_bytes above 64 KiB and stream_head fails closed on whitespace/status" {
+    let big_b = std.bytes.Bytes.with_capacity(300_000u64)
+    for _ in 0..300_000u64 { big_b.push_byte('x') }
+    let big = std.bytes.Bytes.into_str_lossy(move big_b)
+
+    let ps = web.PageStream.new(sample_head())
+    ps.chunk { mut v => v.cls_text("p", "", big) }
+    ps.finish()
+
+    let out = std.bytes.Bytes.new()
+    let step = pull_page(mut ps, mut out, 1_048_576u64)
+    assert step == .More
+    assert out.len() == MAX_STREAM_CHUNK_BYTES
+
+    let h = stream_head(.Island, StreamOptions {
+        status: 999u16,
+        cache_control: "   ",
+        referrer_policy: "\t",
+        csp: " \t ",
+    })
+    assert h.status == 500u16
+    assert h.headers.get("Cache-Control") == .Some("private, no-store")
+    assert h.headers.get("Referrer-Policy") == .Some("same-origin")
+    assert h.headers.get("Content-Security-Policy") == .Some(csp_for(.Island))
+}

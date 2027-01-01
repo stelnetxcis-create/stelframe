@@ -1,0 +1,495 @@
+/// Shared semantic tokens, `Tone`, `Choice`, DOM-ID helper, and optional `@layer` CSS.
+///
+/// The OKLCH palette, spacing, radius, and border scales mirror `ui.tokens` without
+/// depending on `pkg/ui` (keeping `web.ui` strictly `caps: []` and FFI-free).
+/// Serve `stylesheet()` as a static CSS asset so strict CSP works without inline `<style>`.
+namespace web.ui
+
+/// Semantic feedback and emphasis tone shared across `web.ui` primitives.
+@derive(Copy, Eq, Hash, Show, web.Wire)
+pub enum Tone {
+    Neutral
+    Accent
+    Success
+    Warning
+    Danger
+}
+
+impl Default for Tone {
+    fn default() -> Self { .Neutral }
+}
+
+/// Lowercase attribute token for `data-tone`.
+pub fn Tone.as_str(t: Tone) -> str {
+    match t {
+        .Neutral => "neutral",
+        .Accent => "accent",
+        .Success => "success",
+        .Warning => "warning",
+        .Danger => "danger",
+    }
+}
+
+/// Typed discrete choice for segmented controls, radios, and tabs.
+/// Matches the `ui.Choice` contract so callers share one mental model across targets.
+pub trait Choice {
+    /// Total number of variants.
+    fn count() -> u64
+    /// Zero-based index of `v` in `0..Self.count()`.
+    fn index(v: Self) -> u64
+    /// Variant for `index`, or `.None` when out of range.
+    fn from_index(index: u64) -> Option<Self>
+    /// Display label for `index`, or `""` when out of range.
+    fn label(index: u64) -> str
+}
+
+/// Formats a `web.Id` into the exact HTML `id` referenced by `web.View.aria`
+/// (`.Controls`, `.LabelledBy`, `.DescribedBy`).
+pub fn dom_id(id: web.Id) -> str {
+    id.dom_id()
+}
+
+/// Keyboard-navigation behavior when stepping past the first or last enabled item.
+@derive(Copy, Eq, Hash, Show, web.Wire)
+pub enum EdgeBehavior {
+    Wrap
+    Clamp
+}
+
+impl Default for EdgeBehavior {
+    fn default() -> Self { .Wrap }
+}
+
+/// Stepping direction shared by roving-focus and listbox navigation helpers.
+@derive(Copy, Eq, Show)
+priv enum Direction {
+    Forward
+    Backward
+}
+
+/// True when a key event carries a modifier that should bypass widget navigation
+/// (for example `Alt+ArrowLeft` for browser Back or `Ctrl`/`Meta` shortcuts).
+priv fn has_nav_mod(ev: web.KeyEvent) -> bool {
+    ev.alt || ev.ctrl || ev.meta
+}
+
+priv const TOKENS_CSS: str = r##"@layer bw-ui.tokens {
+  :root,
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bw-surface-sunken: oklch(0.148 0.010 255);
+    --bw-surface-base: oklch(0.180 0.010 255);
+    --bw-surface-raised: oklch(0.212 0.011 255);
+    --bw-surface-overlay: oklch(0.245 0.012 255);
+    --bw-surface-selected: oklch(0.278 0.016 255);
+    --bw-ink: oklch(0.910 0.008 255);
+    --bw-ink-quiet: oklch(0.700 0.012 255);
+    --bw-ink-faint: oklch(0.570 0.012 255);
+    --bw-accent: oklch(0.660 0.170 25);
+    --bw-link: oklch(0.780 0.085 255);
+    --bw-success: oklch(0.780 0.120 150);
+    --bw-warning: oklch(0.780 0.120 80);
+    --bw-danger: oklch(0.780 0.120 25);
+    --bw-border: oklch(0.570 0.012 255 / 0.28);
+    --bw-border-strong: oklch(0.700 0.012 255 / 0.45);
+    --bw-focus-ring: var(--bw-accent);
+    --bw-backdrop: oklch(0.08 0.01 255 / 0.56);
+    --bw-shadow: 0 8px 24px oklch(0.04 0.01 255 / 0.42);
+    --bw-space-xs: 4px;
+    --bw-space-sm: 8px;
+    --bw-space-md: 12px;
+    --bw-space-lg: 16px;
+    --bw-space-xl: 24px;
+    --bw-space-2xl: 32px;
+    --bw-radius-none: 0px;
+    --bw-radius-sm: 4px;
+    --bw-radius-md: 6px;
+    --bw-radius-lg: 8px;
+    --bw-radius-xl: 12px;
+    --bw-border-hairline: 1px;
+    --bw-border-focus: 2px;
+  }
+
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --bw-surface-sunken: oklch(1.000 0.000 255);
+    --bw-surface-base: oklch(0.975 0.006 255);
+    --bw-surface-raised: oklch(0.950 0.008 255);
+    --bw-surface-overlay: oklch(0.925 0.010 255);
+    --bw-surface-selected: oklch(0.890 0.016 255);
+    --bw-ink: oklch(0.250 0.012 255);
+    --bw-ink-quiet: oklch(0.440 0.012 255);
+    --bw-ink-faint: oklch(0.570 0.012 255);
+    --bw-accent: oklch(0.540 0.190 25);
+    --bw-link: oklch(0.480 0.130 255);
+    --bw-success: oklch(0.470 0.110 150);
+    --bw-warning: oklch(0.470 0.100 70);
+    --bw-danger: oklch(0.470 0.110 25);
+    --bw-border: oklch(0.440 0.012 255 / 0.22);
+    --bw-border-strong: oklch(0.250 0.012 255 / 0.36);
+    --bw-backdrop: oklch(0.18 0.01 255 / 0.36);
+    --bw-shadow: 0 8px 24px oklch(0.18 0.01 255 / 0.16);
+  }
+}"##
+
+priv const BASE_CSS: str = r##"@layer bw-ui.base {
+  .bw-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .bw-inline-edit__trigger:focus-visible,
+  .bw-inline-edit__input:focus-visible,
+  .bw-sortable__handle:focus-visible,
+  .bw-sortable__btn:focus-visible,
+  .bw-dialog__close:focus-visible,
+  .bw-popover__trigger:focus-visible,
+  .bw-combobox__input:focus-visible,
+  .bw-segmented__item:focus-visible,
+  .bw-toast__dismiss:focus-visible {
+    outline: var(--bw-border-focus) solid var(--bw-focus-ring);
+    outline-offset: 2px;
+  }
+
+  .bw-inline-edit {
+    display: inline-flex;
+    flex-direction: column;
+    gap: var(--bw-space-xs);
+    min-width: 0;
+  }
+  .bw-inline-edit__trigger {
+    font: inherit;
+    color: inherit;
+    text-align: start;
+    background: transparent;
+    border: var(--bw-border-hairline) solid transparent;
+    border-radius: var(--bw-radius-sm);
+    padding: 2px var(--bw-space-xs);
+    cursor: pointer;
+  }
+  .bw-inline-edit__trigger:hover:not(:disabled) {
+    background: var(--bw-surface-raised);
+    border-color: var(--bw-border);
+  }
+  .bw-inline-edit__input {
+    font: inherit;
+    color: var(--bw-ink);
+    background: var(--bw-surface-sunken);
+    border: var(--bw-border-hairline) solid var(--bw-border-strong);
+    border-radius: var(--bw-radius-sm);
+    padding: 2px var(--bw-space-xs);
+  }
+  .bw-inline-edit__input[aria-invalid="true"] {
+    border-color: var(--bw-danger);
+  }
+  .bw-inline-edit__error {
+    font-size: 0.8125rem;
+    color: var(--bw-danger);
+  }
+
+  .bw-sortable__controls {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--bw-space-xs);
+  }
+  .bw-sortable__handle,
+  .bw-sortable__btn {
+    font: inherit;
+    color: var(--bw-ink-quiet);
+    background: transparent;
+    border: var(--bw-border-hairline) solid transparent;
+    border-radius: var(--bw-radius-sm);
+    padding: 2px var(--bw-space-xs);
+    cursor: grab;
+    touch-action: none;
+  }
+  .bw-sortable__btn {
+    cursor: pointer;
+  }
+  .bw-sortable__handle[aria-pressed="true"] {
+    cursor: grabbing;
+    color: var(--bw-ink);
+    background: var(--bw-surface-selected);
+    border-color: var(--bw-accent);
+  }
+  [data-dragging="true"] {
+    opacity: 0.6;
+  }
+  [data-drop-target="true"] {
+    outline: var(--bw-border-focus) dashed var(--bw-accent);
+    outline-offset: -2px;
+  }
+
+  .bw-dialog {
+    color: var(--bw-ink);
+    background: var(--bw-surface-overlay);
+    border: var(--bw-border-hairline) solid var(--bw-border);
+    border-radius: var(--bw-radius-lg);
+    box-shadow: var(--bw-shadow);
+    padding: 0;
+    width: min(420px, calc(100vw - var(--bw-space-2xl)));
+    max-height: calc(100dvh - var(--bw-space-2xl));
+  }
+  .bw-dialog::backdrop {
+    background: var(--bw-backdrop);
+  }
+  .bw-dialog__header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--bw-space-sm);
+    padding: var(--bw-space-lg) var(--bw-space-lg) var(--bw-space-sm);
+  }
+  .bw-dialog__title {
+    margin: 0;
+    font-size: 1rem;
+    font-weight: 600;
+  }
+  .bw-dialog__description {
+    margin: 0;
+    padding: 0 var(--bw-space-lg) var(--bw-space-sm);
+    color: var(--bw-ink-quiet);
+    font-size: 0.875rem;
+  }
+  .bw-dialog__close {
+    font: inherit;
+    color: var(--bw-ink-quiet);
+    background: transparent;
+    border: 0;
+    border-radius: var(--bw-radius-sm);
+    padding: var(--bw-space-xs) var(--bw-space-sm);
+    cursor: pointer;
+  }
+  .bw-dialog__body {
+    padding: var(--bw-space-sm) var(--bw-space-lg) var(--bw-space-lg);
+  }
+  .bw-dialog__footer {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--bw-space-sm);
+    padding: var(--bw-space-sm) var(--bw-space-lg) var(--bw-space-lg);
+    border-top: var(--bw-border-hairline) solid var(--bw-border);
+  }
+
+  .bw-popover-root {
+    position: relative;
+    display: inline-block;
+  }
+  .bw-popover {
+    color: var(--bw-ink);
+    background: var(--bw-surface-overlay);
+    border: var(--bw-border-hairline) solid var(--bw-border);
+    border-radius: var(--bw-radius-lg);
+    box-shadow: var(--bw-shadow);
+    padding: var(--bw-space-md);
+    /* Keep the UA [popover] centered fallback when CSS Anchor Positioning is unsupported. */
+    margin: auto;
+    max-width: min(320px, calc(100vw - var(--bw-space-xl)));
+  }
+  @supports (position-area: bottom) {
+    .bw-popover-root {
+      anchor-scope: --bw-popover-anchor;
+    }
+    .bw-popover-root > .bw-popover__trigger {
+      anchor-name: --bw-popover-anchor;
+    }
+    .bw-popover-root > .bw-popover {
+      position-anchor: --bw-popover-anchor;
+      inset: auto;
+      margin: 0;
+      position-area: bottom span-right;
+      position-try-fallbacks: flip-block, flip-inline;
+    }
+    .bw-popover-root > .bw-popover[data-side="bottom"],
+    .bw-popover-root > .bw-popover[data-side="top"] {
+      margin-block: var(--bw-space-xs);
+    }
+    .bw-popover-root > .bw-popover[data-side="left"],
+    .bw-popover-root > .bw-popover[data-side="right"] {
+      margin-inline: var(--bw-space-xs);
+    }
+    .bw-popover-root > .bw-popover[data-side="bottom"][data-align="start"] { position-area: bottom span-right; }
+    .bw-popover-root > .bw-popover[data-side="bottom"][data-align="center"] { position-area: bottom center; }
+    .bw-popover-root > .bw-popover[data-side="bottom"][data-align="end"] { position-area: bottom span-left; }
+    .bw-popover-root > .bw-popover[data-side="top"][data-align="start"] { position-area: top span-right; }
+    .bw-popover-root > .bw-popover[data-side="top"][data-align="center"] { position-area: top center; }
+    .bw-popover-root > .bw-popover[data-side="top"][data-align="end"] { position-area: top span-left; }
+    .bw-popover-root > .bw-popover[data-side="left"][data-align="start"] { position-area: left span-bottom; }
+    .bw-popover-root > .bw-popover[data-side="left"][data-align="center"] { position-area: left center; }
+    .bw-popover-root > .bw-popover[data-side="left"][data-align="end"] { position-area: left span-top; }
+    .bw-popover-root > .bw-popover[data-side="right"][data-align="start"] { position-area: right span-bottom; }
+    .bw-popover-root > .bw-popover[data-side="right"][data-align="center"] { position-area: right center; }
+    .bw-popover-root > .bw-popover[data-side="right"][data-align="end"] { position-area: right span-top; }
+  }
+
+  .bw-combobox {
+    position: relative;
+    display: inline-block;
+    min-width: 200px;
+  }
+  .bw-combobox__input {
+    width: 100%;
+    box-sizing: border-box;
+    font: inherit;
+    color: var(--bw-ink);
+    background: var(--bw-surface-sunken);
+    border: var(--bw-border-hairline) solid var(--bw-border-strong);
+    border-radius: var(--bw-radius-md);
+    padding: var(--bw-space-sm) var(--bw-space-md);
+  }
+  .bw-combobox__list {
+    position: absolute;
+    inset-inline: 0;
+    top: calc(100% + var(--bw-space-xs));
+    z-index: 20;
+    list-style: none;
+    margin: 0;
+    padding: var(--bw-space-xs);
+    max-height: 260px;
+    overflow-y: auto;
+    color: var(--bw-ink);
+    background: var(--bw-surface-overlay);
+    border: var(--bw-border-hairline) solid var(--bw-border);
+    border-radius: var(--bw-radius-md);
+    box-shadow: var(--bw-shadow);
+  }
+  .bw-combobox__option {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--bw-space-sm);
+    padding: var(--bw-space-sm);
+    border-radius: var(--bw-radius-sm);
+    cursor: pointer;
+  }
+  .bw-combobox__option[data-active="true"] {
+    background: var(--bw-surface-selected);
+  }
+  .bw-combobox__option[data-selected="true"] .bw-combobox__label {
+    font-weight: 600;
+  }
+  .bw-combobox__option[data-disabled="true"] {
+    color: var(--bw-ink-faint);
+    cursor: not-allowed;
+  }
+  .bw-combobox__hint,
+  .bw-combobox__empty {
+    color: var(--bw-ink-quiet);
+    font-size: 0.8125rem;
+  }
+  .bw-combobox__empty {
+    padding: var(--bw-space-sm);
+  }
+
+  .bw-segmented {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    background: var(--bw-surface-sunken);
+    border: var(--bw-border-hairline) solid var(--bw-border);
+    border-radius: var(--bw-radius-md);
+  }
+  .bw-segmented__item {
+    font: inherit;
+    color: var(--bw-ink-quiet);
+    background: transparent;
+    border: 0;
+    border-radius: var(--bw-radius-sm);
+    padding: var(--bw-space-xs) var(--bw-space-md);
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+  .bw-segmented__item[data-state="selected"] {
+    color: var(--bw-ink);
+    background: var(--bw-surface-selected);
+  }
+  .bw-segmented__item:disabled {
+    color: var(--bw-ink-faint);
+    cursor: not-allowed;
+  }
+
+  .bw-toast-region {
+    position: fixed;
+    inset-block-end: var(--bw-space-lg);
+    inset-inline-end: var(--bw-space-lg);
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    width: min(380px, calc(100vw - var(--bw-space-2xl)));
+    pointer-events: none;
+  }
+  .bw-toast-region__lane {
+    display: flex;
+    flex-direction: column;
+    gap: var(--bw-space-sm);
+  }
+  .bw-toast-region__lane:not(:empty) + .bw-toast-region__lane:not(:empty) {
+    margin-block-start: var(--bw-space-sm);
+  }
+  .bw-toast {
+    pointer-events: auto;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--bw-space-sm);
+    padding: var(--bw-space-md);
+    color: var(--bw-ink);
+    background: var(--bw-surface-overlay);
+    border: var(--bw-border-hairline) solid var(--bw-border);
+    border-inline-start-width: 3px;
+    border-radius: var(--bw-radius-md);
+    box-shadow: var(--bw-shadow);
+  }
+  .bw-toast[data-tone="accent"] { border-inline-start-color: var(--bw-accent); }
+  .bw-toast[data-tone="success"] { border-inline-start-color: var(--bw-success); }
+  .bw-toast[data-tone="warning"] { border-inline-start-color: var(--bw-warning); }
+  .bw-toast[data-tone="danger"] { border-inline-start-color: var(--bw-danger); }
+  .bw-toast__content { min-width: 0; }
+  .bw-toast__title { margin: 0; font-weight: 600; font-size: 0.875rem; }
+  .bw-toast__body { margin: var(--bw-space-xs) 0 0; color: var(--bw-ink-quiet); font-size: 0.8125rem; }
+  .bw-toast__dismiss {
+    font: inherit;
+    color: var(--bw-ink-quiet);
+    background: transparent;
+    border: 0;
+    border-radius: var(--bw-radius-sm);
+    padding: 0 var(--bw-space-xs);
+    cursor: pointer;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .bw-segmented__item {
+      transition: none;
+    }
+  }
+}"##
+
+/// Returns only the `@layer bw-ui.tokens` custom-property block (dark default + light override).
+pub fn tokens_css() -> str {
+    TOKENS_CSS.clone()
+}
+
+/// Returns only the `@layer bw-ui.base` component defaults.
+pub fn base_css() -> str {
+    BASE_CSS.clone()
+}
+
+/// Returns the complete optional `@layer bw-ui.tokens, bw-ui.base` stylesheet.
+/// Unlayered app CSS always overrides these rules without `!important`.
+pub fn stylesheet() -> str {
+    let out = "@layer bw-ui.tokens, bw-ui.base;\n"
+    out.push(TOKENS_CSS)
+    out.push("\n")
+    out.push(BASE_CSS)
+    out.push("\n")
+    out
+}

@@ -1,0 +1,388 @@
+/// Native unit and `std.Tape` property tests for `web.Head` (Capo.js 14-tier ordering,
+/// `Icons`, `Social`, `preload_fonts`, `PaintHold`, escaping/XSS guards, and `render_page`).
+namespace web
+
+priv fn pos_of(hay: str, needle: str) -> u64 {
+    hay.find(needle) ?? std.u64.MAX
+}
+
+test "Head emits all 14 Capo.js tiers in deterministic priority order" {
+    // Deliberately insert `more` tags in reverse / scrambled priority order.
+    let more: Vec<Head.Tag> = [
+        Head.Tag { kind: "script", attrs: [("type", "application/ld+json")], body: "{\"@type\":\"WebSite\"}" },
+        Head.Tag.link("prefetch", "/next.html"),
+        Head.Tag.script("/app.js", true),
+        Head.Tag.link("preload", "/hero.webp").attr("as", "image"),
+        Head.Tag { kind: "style", attrs: [], body: "body{margin:0}" },
+        Head.Tag.script("/sync.js", false),
+        Head.Tag { kind: "style", attrs: [], body: "@import url('/a.css');" },
+        Head.Tag.script("/async.js", false).attr("async", ""),
+        Head.Tag.link("preconnect", "https://cdn.example.com"),
+        Head.Tag { kind: "base", attrs: [("href", "/")], body: "" },
+        Head.Tag { kind: "meta", attrs: [("http-equiv", "Content-Security-Policy"), ("content", "default-src 'self'")], body: "" },
+    ]
+    let html = page(Head {
+        title: "Order Test",
+        description: "Desc",
+        canonical: "https://example.com/",
+        color_scheme: "dark",
+        theme_color: "#0a0a0a",
+        styles: ["/a.css", "/b.css"],
+        preload_fonts: ["/fonts/mono.woff2"],
+        preload: "/app.wasm",
+        icons: Icons { svg: "/favicon.svg" },
+        social: Social { card: .Summary, site: "@example" },
+        hold: .Some(PaintHold { class: "intro", timeout_ms: 1200u32 }),
+        more: move more,
+    }) { _v => () }
+
+    let p_csp = pos_of(html, "Content-Security-Policy")
+    let p_charset = pos_of(html, "<meta charset=\"utf-8\">")
+    let p_viewport = pos_of(html, "<meta name=\"viewport\"")
+    let p_base = pos_of(html, "<base href=\"/\">")
+    let p_title = pos_of(html, "<title>Order Test</title>")
+    let p_preconnect = pos_of(html, "rel=\"preconnect\"")
+    let p_async = pos_of(html, "src=\"/async.js\" async>")
+    let p_import = pos_of(html, "@import url('/a.css');")
+    let p_hold = pos_of(html, "prefers-reduced-motion")
+    let p_sync = pos_of(html, "src=\"/sync.js\">")
+    let p_css_a = pos_of(html, "href=\"/a.css\"")
+    let p_css_b = pos_of(html, "href=\"/b.css\"")
+    let p_inline_css = pos_of(html, "body{margin:0}")
+    let p_font = pos_of(html, "href=\"/fonts/mono.woff2\"")
+    let p_wasm = pos_of(html, "href=\"/app.wasm\"")
+    let p_hero = pos_of(html, "href=\"/hero.webp\"")
+    let p_mod = pos_of(html, "src=\"/app.js\"")
+    let p_prefetch = pos_of(html, "rel=\"prefetch\"")
+    let p_desc = pos_of(html, "name=\"description\"")
+    let p_scheme = pos_of(html, "name=\"color-scheme\"")
+    let p_theme = pos_of(html, "name=\"theme-color\"")
+    let p_canon = pos_of(html, "rel=\"canonical\"")
+    let p_icon = pos_of(html, "href=\"/favicon.svg\"")
+    let p_og = pos_of(html, "property=\"og:title\"")
+    let p_ld = pos_of(html, "application/ld+json")
+
+    assert p_csp < p_charset
+    assert p_charset < p_viewport
+    assert p_viewport < p_base
+    assert p_base < p_title
+    assert p_title < p_preconnect
+    assert p_preconnect < p_async
+    assert p_async < p_import
+    assert p_import < p_hold
+    assert p_hold < p_sync
+    assert p_sync < p_css_a
+    assert p_css_a < p_css_b
+    assert p_css_b < p_inline_css
+    assert p_inline_css < p_font
+    assert p_font < p_wasm
+    assert p_wasm < p_hero
+    assert p_hero < p_mod
+    assert p_mod < p_prefetch
+    assert p_prefetch < p_desc
+    assert p_desc < p_scheme
+    assert p_scheme < p_theme
+    assert p_theme < p_canon
+    assert p_canon < p_icon
+    assert p_icon < p_og
+    assert p_og < p_ld
+    assert p_ld < std.u64.MAX
+}
+
+test "Head.preload_fonts infers MIME types and strips query/fragment" {
+    let html = page(Head {
+        preload_fonts: [
+            "/f/a.woff2",
+            "/f/b.WOFF?v=2",
+            "/f/c.ttf#x",
+            "/f/d.otf",
+            "/f/unknown",
+        ],
+    }) { _v => () }
+    assert html.contains("<link rel=\"preload\" as=\"font\" type=\"font/woff2\" href=\"/f/a.woff2\" crossorigin>")
+    assert html.contains("<link rel=\"preload\" as=\"font\" type=\"font/woff\" href=\"/f/b.WOFF?v=2\" crossorigin>")
+    assert html.contains("<link rel=\"preload\" as=\"font\" type=\"font/ttf\" href=\"/f/c.ttf#x\" crossorigin>")
+    assert html.contains("<link rel=\"preload\" as=\"font\" type=\"font/otf\" href=\"/f/d.otf\" crossorigin>")
+    assert html.contains("<link rel=\"preload\" as=\"font\" type=\"font/woff2\" href=\"/f/unknown\" crossorigin>")
+}
+
+test "Head.icons and Head.social emit typed metadata without duplication" {
+    // Default empty Social emits zero og:/twitter: tags.
+    let plain = page(Head { title: "Plain", description: "Only plain" }) { _v => () }
+    assert !plain.contains("og:")
+    assert !plain.contains("twitter:")
+
+    let html = page(Head {
+        title: "Hello",
+        description: "World",
+        canonical: "https://example.com/post",
+        icons: Icons {
+            ico: "/favicon.ico",
+            png32: "/favicon-32.png",
+            svg: "/favicon.svg",
+            apple: "/apple-touch-icon.png",
+        },
+        social: Social {
+            card: .LargeImage,
+            site: "@stelnetxcis-create",
+            site_name: "Example",
+            creator: "@author",
+            image: "https://example.com/og.png",
+            image_width: 1200u32,
+            image_height: 630u32,
+            image_alt: "Preview \"card\"",
+            og_type: "article",
+        },
+    }) { _v => () }
+
+    assert html.contains("<link rel=\"icon\" href=\"/favicon.ico\" sizes=\"32x32\">")
+    assert html.contains("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">")
+    assert html.contains("<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"/favicon-32.png\">")
+    assert html.contains("<link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">")
+
+    assert html.contains("<meta property=\"og:type\" content=\"article\">")
+    assert html.contains("<meta property=\"og:site_name\" content=\"Example\">")
+    assert html.contains("<meta property=\"og:title\" content=\"Hello\">")
+    assert html.contains("<meta property=\"og:description\" content=\"World\">")
+    assert html.contains("<meta property=\"og:url\" content=\"https://example.com/post\">")
+    assert html.contains("<meta property=\"og:image\" content=\"https://example.com/og.png\">")
+    assert html.contains("<meta property=\"og:image:width\" content=\"1200\">")
+    assert html.contains("<meta property=\"og:image:height\" content=\"630\">")
+    assert html.contains("<meta property=\"og:image:alt\" content=\"Preview &quot;card&quot;\">")
+    assert html.contains("<meta name=\"twitter:card\" content=\"summary_large_image\">")
+    assert html.contains("<meta name=\"twitter:site\" content=\"@stelnetxcis-create\">")
+    assert html.contains("<meta name=\"twitter:creator\" content=\"@author\">")
+    assert html.contains("<meta name=\"twitter:title\" content=\"Hello\">")
+    assert html.contains("<meta name=\"twitter:description\" content=\"World\">")
+    assert html.contains("<meta name=\"twitter:image\" content=\"https://example.com/og.png\">")
+    assert html.contains("<meta name=\"twitter:image:alt\" content=\"Preview &quot;card&quot;\">")
+}
+
+test "Head.validate warns on LargeImage without image and unsafe URLs" {
+    let w1 = Head.validate(Head { social: Social { card: .LargeImage } })
+    assert w1.len() == 1u64
+    assert w1[0u64].contains("LargeImage")
+
+    let w2 = Head.validate(Head {
+        canonical: "javascript:alert(1)",
+        styles: ["data:text/css,body{}"],
+        preload_fonts: ["/ok.woff2", "/bad\n.woff2"],
+        social: Social { card: .LargeImage, image: "javascript:evil()" },
+        hold: .Some(PaintHold { class: "two words" }),
+    })
+    assert w2.len() == 5u64
+
+    let ok = Head.validate(Head {
+        title: "Clean",
+        canonical: "https://example.com/",
+        social: Social { card: .LargeImage, image: "https://example.com/og.png" },
+        hold: .Some(PaintHold { class: "intro" }),
+    })
+    assert ok.is_empty()
+}
+
+test "Head rejects unsafe URLs, control chars, and PaintHold script breakout" {
+    let html = page(Head {
+        title: "A \"<b>\" & 'c'\r\n\0",
+        canonical: "javascript:alert(1)",
+        styles: ["javascript:alert(2)", "/ok.css\r\nX: 1", "mailto:a@b.com", "/good.css"],
+        preload_fonts: ["vbscript:x", "data:font/woff2;base64,AA=="],
+        icons: Icons {
+            ico: "javascript:1",
+            png32: "/p.png\0",
+            svg: "tel:123",
+            apple: "data:image/png;base64,AA==",
+        },
+        social: Social {
+            card: .Summary,
+            image: "JaVaScRiPt:alert(3)",
+            image_width: 100u32,
+            image_alt: "ignored without image",
+        },
+        hold: .Some(PaintHold {
+            class: "intro</script><script>alert(1)//",
+            once_key: "k\"</script><!--\n\r\\x",
+            on_reload: true,
+            timeout_ms: 1500u32,
+        }),
+        more: [
+            Head.Tag { kind: "meta onload=alert(1)", attrs: [], body: "" },
+            Head.Tag.link("alternate", "javascript:alert(4)"),
+        ],
+    }) { _v => () }
+
+    assert html.contains("<title>A &quot;&lt;b&gt;&quot; &amp; &#39;c&#39;  </title>")
+    assert !html.contains("javascript:")
+    assert !html.contains("JaVaScRiPt:")
+    assert !html.contains("vbscript:")
+    assert !html.contains("data:")
+    assert !html.contains("mailto:")
+    assert !html.contains("tel:")
+    assert !html.contains("rel=\"canonical\"")
+    assert !html.contains("rel=\"icon\"")
+    assert !html.contains("apple-touch-icon")
+    assert !html.contains("og:image")
+    assert !html.contains("twitter:image")
+    assert !html.contains("onload=")
+    assert html.contains("href=\"/good.css\"")
+    assert !html.contains("<!--")
+    // Only the single closing </script> of PaintHold may appear.
+    let first_close = pos_of(html, "</script>")
+    assert first_close < std.u64.MAX
+    let second_close = html.find_from("</script>", first_close + 9u64) ?? std.u64.MAX
+    assert second_close == std.u64.MAX
+    assert html.contains("\\u003c\\/script\\u003e")
+    assert html.contains("n.type===\"reload\"")
+    assert html.contains(",1500)")
+
+    // timeout_ms == 0 and whitespace class emit no script tag.
+    let no_hold = page(Head { hold: .Some(PaintHold { class: "intro", timeout_ms: 0u32 }) }) { _v => () }
+    assert !no_hold.contains("<script")
+    let bad_cls = page(Head { hold: .Some(PaintHold { class: "a b" }) }) { _v => () }
+    assert !bad_cls.contains("<script")
+}
+
+test "render_page records tap and island counts without false positives from text or JSON-LD" {
+    let decoy = render_page(Head {
+        title: "Docs",
+        more: [Head.Tag {
+            kind: "script",
+            attrs: [("type", "application/ld+json")],
+            body: "{\"note\":\" data-bw-island=\\\"fake\\\" data-bw-tap=\\\"copy\\\"\"}",
+        }],
+    }) { v =>
+        v.p { v => v.text(" data-bw-island=\"fake\" data-bw-tap=\"copy\"") }
+    }
+    assert !decoy.has_tap
+    assert decoy.island_count == 0u64
+
+    let real = render_page(Head { title: "Live" }) { v =>
+        v.el("button") { v =>
+            v.tap(.Toggle { target: "menu" })
+        }
+        v.div { v =>
+            v.attr("data-bw-island", "one")
+            // Overwriting on the same element must not double-count.
+            v.attr("data-bw-island", "one-renamed")
+        }
+        v.div { v =>
+            v.attr("data-bw-island", "two")
+        }
+    }
+    assert real.has_tap
+    assert real.island_count == 2u64
+}
+
+priv fn draw_nasty_str(mut t: std.Tape) -> str {
+    match t.pick(8u64) {
+        0u64 => "</script><script>alert(1)</script>",
+        1u64 => "<!--\"'&<>\\-->",
+        2u64 => "javascript:alert(1)",
+        3u64 => " \t\r\n\0jaVaScRiPt:1",
+        4u64 => "/ok/${t.ascii(8u64)}?a=1&b=\"2\"",
+        5u64 => "https://example.com/${t.ascii(8u64)}",
+        6u64 => "${t.utf8(16u64)}\u{2028}\u{2029}",
+        _ => t.utf8(24u64),
+    }
+}
+
+priv fn draw_tier_tag(mut t: std.Tape, id: u64) -> (Head.Tag, str) {
+    let marker = "mk-${id}-"
+    match t.pick(10u64) {
+        0u64 => (Head.Tag { kind: "meta", attrs: [("http-equiv", "Content-Security-Policy"), ("content", marker.clone())], body: "" }, marker),
+        1u64 => (Head.Tag { kind: "base", attrs: [("href", "/${marker}")], body: "" }, marker),
+        2u64 => (Head.Tag.link("preconnect", "https://${marker}.test"), marker),
+        3u64 => (Head.Tag.script("/${marker}.js", false).attr("async", ""), marker),
+        4u64 => (Head.Tag { kind: "style", attrs: [], body: "@import url('/${marker}.css');" }, marker),
+        5u64 => (Head.Tag.script("/${marker}.js", false), marker),
+        6u64 => (Head.Tag.link("stylesheet", "/${marker}.css"), marker),
+        7u64 => (Head.Tag.link("preload", "/${marker}.bin"), marker),
+        8u64 => (Head.Tag.script("/${marker}.mjs", true), marker),
+        _ => (Head.Tag.link("prefetch", "/${marker}.html"), marker),
+    }
+}
+
+test "tape: Head escaping prevents script breakout, control bytes, and unsafe URLs" (_seed: u64, mut t: std.Tape) {
+    let title = draw_nasty_str(mut t)
+    let desc = draw_nasty_str(mut t)
+    let canon = draw_nasty_str(mut t)
+    let css = draw_nasty_str(mut t)
+    let font = draw_nasty_str(mut t)
+    let img = draw_nasty_str(mut t)
+    let cls = draw_nasty_str(mut t)
+    let key = draw_nasty_str(mut t)
+    let html = page(Head {
+        title,
+        description: desc,
+        canonical: canon,
+        color_scheme: draw_nasty_str(mut t),
+        theme_color: draw_nasty_str(mut t),
+        styles: [css],
+        preload_fonts: [font],
+        social: Social {
+            card: if t.bool() { .LargeImage } else { .Summary },
+            site: draw_nasty_str(mut t),
+            creator: draw_nasty_str(mut t),
+            image: img,
+            image_alt: draw_nasty_str(mut t),
+        },
+        hold: .Some(PaintHold {
+            class: cls,
+            once_key: key,
+            on_reload: t.bool(),
+            timeout_ms: t.uint_span(1u64, 5000u64).to_u32(),
+        }),
+    }) { _v => () }
+
+    // No raw ASCII control bytes anywhere in the emitted document.
+    for i in 0..html.len() {
+        let b = html.byte(i)
+        assert b >= 32u8 && b != 127u8
+    }
+    // No HTML comment opener can be injected.
+    assert !html.contains("<!--")
+    // At most one <script>...</script> (the PaintHold itself), and no raw < or > inside its body.
+    let open = html.find("<script>") ?? std.u64.MAX
+    if open < std.u64.MAX {
+        let close = html.find_from("</script>", open + 8u64) ?? std.u64.MAX
+        assert close < std.u64.MAX
+        let body = html[(open + 8u64)..close]
+        assert !body.contains("<")
+        assert !body.contains(">")
+        assert !body.contains("\u{2028}")
+        assert !body.contains("\u{2029}")
+        let extra = html.find_from("</script>", close + 9u64) ?? std.u64.MAX
+        assert extra == std.u64.MAX
+    } else {
+        assert !html.contains("</script>")
+    }
+}
+
+test "tape: Head.more tags always emit in non-decreasing Capo.js weight order" (_seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(1u64, 16u64)
+    let tags: Vec<Head.Tag> = []
+    let markers: Vec<(str, i32)> = []
+    for i in 0..n {
+        let (tag, marker) = draw_tier_tag(mut t, i)
+        let w = tag.weight()
+        tags.push(move tag)
+        markers.push((marker, w))
+    }
+    let html = page(Head { title: "T", more: move tags }) { _v => () }
+    for i in 0..markers.len() {
+        let pi = pos_of(html, markers[i].0)
+        assert pi < std.u64.MAX
+        for j in (i + 1u64)..markers.len() {
+            let pj = pos_of(html, markers[j].0)
+            assert pj < std.u64.MAX
+            if markers[i].1 < markers[j].1 {
+                assert pi < pj
+            } else if markers[i].1 > markers[j].1 {
+                assert pi > pj
+            } else {
+                // Stable within the same tier.
+                assert pi < pj
+            }
+        }
+    }
+}

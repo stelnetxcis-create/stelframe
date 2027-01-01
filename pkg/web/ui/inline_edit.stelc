@@ -1,0 +1,346 @@
+/// Headless, `std.Storable` inline editor for keyed rows and cards.
+///
+/// Handles trigger-to-input and input-to-trigger focus return using `web.Id`s captured
+/// inside `draw`, IME-safe `Enter`/`Escape`, optional `on_blur: .Commit` without double-commit
+/// after `Enter` or `Escape`, and validation errors linked via `aria-invalid` + `aria-describedby`.
+namespace web.ui
+
+/// Origin of a pending `InlineEdit` commit.
+@derive(Copy, Eq, Hash, Show, web.Wire)
+priv enum CommitSource {
+    /// Triggered by `Enter` or `InlineEdit.commit`; `accept` restores focus to the trigger.
+    Explicit
+    /// Triggered by `Blur`; `accept` leaves focus wherever the user moved it.
+    Blur
+}
+
+/// Action taken when the active `InlineEdit` input loses focus.
+@derive(Copy, Eq, Hash, Show, web.Wire)
+pub enum InlineEdit.BlurAction {
+    /// Validate and attempt to commit the draft on blur.
+    Commit
+    /// Leave the editor open and keep the draft untouched on blur.
+    Keep
+}
+
+impl Default for InlineEdit.BlurAction {
+    fn default() -> Self { .Commit }
+}
+
+/// Inline-edit state keyed by `K` (for example `u64` or `str`).
+/// Contains no `fn` pointers so it stays `std.Storable` across `std.hot` reloads.
+@derive(Eq, Show, web.Wire)
+pub struct InlineEdit<K> {
+    priv active: Option<K>
+    pub draft: str
+    pub error: Option<str>
+    priv trigger_bits: u64
+    priv input_bits: u64
+    priv pending_commit: Option<CommitSource>
+    priv commit_rev: u64
+}
+
+impl<K> Default for InlineEdit<K> {
+    fn default() -> Self {
+        InlineEdit {
+            active: .None,
+            draft: "",
+            error: .None,
+            trigger_bits: 0u64,
+            input_bits: 0u64,
+            pending_commit: .None,
+            commit_rev: 0u64,
+        }
+    }
+}
+
+/// Behavior and presentation options for `InlineEdit`.
+pub struct InlineEdit.Options {
+    /// Accessible label applied to the active `<input>`.
+    pub label: view str = "Edit value"
+    /// Optional `aria-label` override for the idle trigger button. When empty, the button's
+    /// visible text is its accessible name (falling back to `label` when `value` is empty).
+    pub trigger_label: view str = ""
+    pub placeholder: view str = ""
+    pub class: view str = ""
+    pub empty_error: view str = "Value cannot be empty."
+    pub trim: bool = true
+    pub allow_empty: bool = false
+    pub on_blur: InlineEdit.BlurAction = .Commit
+    pub disabled: bool = false
+}
+
+/// Events emitted by `InlineEdit.draw` and consumed by `InlineEdit.step`.
+@derive(Eq, Show)
+pub enum InlineEdit.Event<K> {
+    Start { key: K, value: str, trigger: web.Id, input: web.Id }
+    Change(str)
+    Key(web.KeyEvent)
+    Blur
+}
+
+/// Outcome produced by stepping, committing, or cancelling an `InlineEdit`.
+///
+/// On `.Some(.Commit { key, value, rev })`, call `accept(key, rev, mut c)` to close the editor
+/// (returning focus to the trigger for explicit `Enter`/`commit` saves, and leaving focus alone for
+/// blur saves), or `reject(key, rev, message)` to keep it open with a validation message. Until then,
+/// the pending commit latch suppresses any follow-up blur so `Enter` never double-commits.
+@derive(Eq, Show)
+pub enum InlineEdit.Outcome<K> {
+    Commit { key: K, value: str, rev: u64 }
+    Cancel { key: K }
+}
+
+pub fn InlineEdit.new<K>() -> InlineEdit<K> {
+    InlineEdit.default()
+}
+
+pub fn InlineEdit.is_active<K>(s: InlineEdit<K>) -> bool {
+    s.active.is_some()
+}
+
+pub fn InlineEdit.is_editing<K: Eq>(s: InlineEdit<K>, key: K) -> bool {
+    if s.active is .Some(cur) { cur == key } else { false }
+}
+
+pub fn InlineEdit.active_key<K>(s: InlineEdit<K>) -> Option<view K> from { s } {
+    if s.active is .Some(cur) { .Some(cur) } else { .None }
+}
+
+pub fn InlineEdit.has_error<K>(s: InlineEdit<K>) -> bool {
+    s.error.is_some()
+}
+
+pub fn InlineEdit.trigger_id<K>(s: InlineEdit<K>) -> Option<web.Id> {
+    if s.trigger_bits == 0u64 { .None } else { .Some(web.Id.from_bits(s.trigger_bits)) }
+}
+
+pub fn InlineEdit.input_id<K>(s: InlineEdit<K>) -> Option<web.Id> {
+    if s.input_bits == 0u64 { .None } else { .Some(web.Id.from_bits(s.input_bits)) }
+}
+
+/// Focuses the active input if its `web.Id` was captured.
+pub fn InlineEdit.focus_input<K, M>(s: InlineEdit<K>, mut c: web.Cmds<M>) {
+    if s.input_bits != 0u64 {
+        c.focus(web.Id.from_bits(s.input_bits))
+    }
+}
+
+/// Returns focus to the trigger button if its `web.Id` was captured.
+pub fn InlineEdit.focus_trigger<K, M>(s: InlineEdit<K>, mut c: web.Cmds<M>) {
+    if s.trigger_bits != 0u64 {
+        c.focus(web.Id.from_bits(s.trigger_bits))
+    }
+}
+
+/// Begins editing `key` with `initial` text without emitting a focus command.
+pub fn InlineEdit.start<K>(mut s: InlineEdit<K>, move key: K, initial: str) {
+    s.active = .Some(move key)
+    s.draft = initial.clone()
+    s.error = .None
+    s.trigger_bits = 0u64
+    s.input_bits = 0u64
+    s.pending_commit = .None
+}
+
+/// Updates the active draft and clears any prior validation error or pending commit latch.
+pub fn InlineEdit.set_draft<K>(mut s: InlineEdit<K>, move value: str) {
+    if s.active.is_none() { return }
+    s.draft = move value
+    s.error = .None
+    s.pending_commit = .None
+}
+
+priv fn commit_with<K: std.Clone>(
+    mut s: InlineEdit<K>,
+    source: CommitSource,
+    options: InlineEdit.Options,
+) -> Option<InlineEdit.Outcome<K>> {
+    if s.pending_commit.is_some() { return .None }
+    let .Some(cur) = s.active else { return .None }
+    let val = if options.trim { s.draft.trim().clone() } else { s.draft.clone() }
+    if !options.allow_empty && val.is_empty() {
+        s.error = .Some(options.empty_error.to_owned())
+        return .None
+    }
+    let key = cur.clone()
+    s.commit_rev = s.commit_rev.saturating_add(1u64)
+    let rev = s.commit_rev
+    s.pending_commit = .Some(source)
+    .Some(.Commit { key: move key, value: move val, rev })
+}
+
+/// Validates and attempts to commit the active draft as an explicit commit.
+/// Returns `.None` when idle, already committing, or rejected by `allow_empty`.
+pub fn InlineEdit.commit<K: std.Clone>(
+    mut s: InlineEdit<K>,
+    options: InlineEdit.Options = InlineEdit.Options {},
+) -> Option<InlineEdit.Outcome<K>> {
+    commit_with(mut s, .Explicit, options)
+}
+
+/// Closes the editor after a `.Commit` for `(key, rev)` is accepted.
+/// Returns `false` without changing state if `key` is no longer active, the user has since edited
+/// the draft, or a newer commit superseded `rev` (preventing a late async save from discarding
+/// newer work on the same or another row). Restores focus to the trigger only when the pending
+/// commit came from an explicit `Enter` or `commit` call, not from `Blur`.
+pub fn InlineEdit.accept<K: Eq, M>(mut s: InlineEdit<K>, key: K, rev: u64, mut c: web.Cmds<M>) -> bool {
+    if !s.is_editing(key) || s.pending_commit.is_none() || s.commit_rev != rev { return false }
+    let restore_focus = s.pending_commit is .Some(.Explicit)
+    let trig = s.trigger_bits
+    s.reset()
+    if restore_focus && trig != 0u64 {
+        c.focus(web.Id.from_bits(trig))
+    }
+    true
+}
+
+/// Keeps the editor open with `message` after a `.Commit` for `(key, rev)` fails caller validation.
+/// Returns `false` without changing state if `(key, rev)` is no longer the pending commit.
+pub fn InlineEdit.reject<K: Eq>(mut s: InlineEdit<K>, key: K, rev: u64, move message: str) -> bool {
+    if !s.is_editing(key) || s.pending_commit.is_none() || s.commit_rev != rev { return false }
+    s.error = .Some(move message)
+    s.pending_commit = .None
+    true
+}
+
+/// Cancels the active edit, discards the draft, and returns focus to the trigger.
+pub fn InlineEdit.cancel<K: std.Clone, M>(mut s: InlineEdit<K>, mut c: web.Cmds<M>) -> Option<InlineEdit.Outcome<K>> {
+    let .Some(cur) = s.active else { return .None }
+    let key = cur.clone()
+    let trig = s.trigger_bits
+    // Clear state before issuing focus so any resulting blur is a no-op.
+    s.reset()
+    if trig != 0u64 {
+        c.focus(web.Id.from_bits(trig))
+    }
+    .Some(.Cancel { key: move key })
+}
+
+/// Clears all editing state without issuing a focus command.
+pub fn InlineEdit.reset<K>(mut s: InlineEdit<K>) {
+    s.active = .None
+    s.draft = ""
+    s.error = .None
+    s.trigger_bits = 0u64
+    s.input_bits = 0u64
+    s.pending_commit = .None
+}
+
+/// Advances the inline-edit state machine for one event.
+pub fn InlineEdit.step<K: std.Clone, M>(
+    mut s: InlineEdit<K>,
+    move event: InlineEdit.Event<K>,
+    mut c: web.Cmds<M>,
+    options: InlineEdit.Options = InlineEdit.Options {},
+) -> Option<InlineEdit.Outcome<K>> {
+    match move event {
+        .Start { key, value, trigger, input } => {
+            s.active = .Some(move key)
+            s.draft = move value
+            s.error = .None
+            s.trigger_bits = trigger.raw()
+            s.input_bits = input.raw()
+            s.pending_commit = .None
+            if !input.is_none() { c.focus(input) }
+            .None
+        },
+        .Change(val) => {
+            s.set_draft(move val)
+            .None
+        },
+        .Key(k) => {
+            if k.composing || s.active.is_none() { return .None }
+            if k.key == "Escape" {
+                c.prevent_default()
+                return s.cancel(mut c)
+            }
+            if k.key == "Enter" {
+                c.prevent_default()
+                return commit_with(mut s, .Explicit, options)
+            }
+            .None
+        },
+        .Blur => {
+            if !(options.on_blur is .Commit) || s.active.is_none() || s.pending_commit.is_some() {
+                return .None
+            }
+            commit_with(mut s, .Blur, options)
+        },
+    }
+}
+
+/// Renders either the idle trigger button or the active `<input>` with linked error text.
+pub fn InlineEdit.draw<K: Eq + std.Clone + std.Storable, M: std.Storable>(
+    s: InlineEdit<K>,
+    mut v: web.View<M>,
+    scope_key: str,
+    key: K,
+    value: str,
+    options: InlineEdit.Options = InlineEdit.Options {},
+    send: (move InlineEdit.Event<K>) -> M,
+) {
+    let editing = s.is_editing(key)
+    v.span(key: scope_key, class: "bw-inline-edit") { v =>
+        if !options.class.is_empty() { v.class(options.class) }
+        v.attr("data-state", if editing { "editing" } else { "idle" })
+        let trigger_id = v.child_id("trigger")
+        let input_id = v.child_id("input")
+        let err_id = v.child_id("error")
+        if editing {
+            let has_err = s.error.is_some()
+            if has_err { v.attr("data-invalid", "true") }
+            let inp_dom = dom_id(input_id)
+            v.el("input", key: "input", id: inp_dom, class: "bw-inline-edit__input", label: options.label, disabled: options.disabled) { v =>
+                v.attr("type", "text")
+                v.attr("data-bw-keys", "")
+                if !options.placeholder.is_empty() { v.attr("placeholder", options.placeholder) }
+                if has_err {
+                    v.aria(.Invalid(true))
+                    v.aria(.DescribedBy(err_id))
+                }
+                v.value(s.draft)
+                v.on(web.INPUT) { ev =>
+                    if ev.composing { .None } else { .Some(send(.Change(ev.value.clone()))) }
+                }
+                v.on(web.KEY_DOWN) { ev =>
+                    if ev.composing {
+                        .None
+                    } else if ev.key == "Enter" || ev.key == "Escape" {
+                        .Some(send(.Key(ev.clone())))
+                    } else {
+                        .None
+                    }
+                }
+                v.on(web.FOCUS_OUT) { _ev => .Some(send(.Blur)) }
+            }
+            if s.error is .Some(err_msg) {
+                let err_dom = dom_id(err_id)
+                v.span(key: "error", id: err_dom, class: "bw-inline-edit__error", role: "alert") { v =>
+                    v.text(err_msg)
+                }
+            }
+        } else {
+            let trig_dom = dom_id(trigger_id)
+            let trig_label: view str = if !options.trigger_label.is_empty() {
+                options.trigger_label
+            } else if value.is_empty() {
+                options.label
+            } else {
+                ""
+            }
+            v.el("button", key: "trigger", id: trig_dom, class: "bw-inline-edit__trigger", label: trig_label, disabled: options.disabled) { v =>
+                v.attr("type", "button")
+                v.on(web.CLICK) { _ev =>
+                    .Some(send(.Start {
+                        key: key.clone(),
+                        value: value.clone(),
+                        trigger: trigger_id,
+                        input: input_id,
+                    }))
+                }
+                v.text(value)
+            }
+        }
+    }
+}

@@ -1,0 +1,450 @@
+/// Unit and end-to-end tests for `web.http` RPC helpers.
+namespace web.http
+
+@derive(Eq, Show, std.Json, web.Wire)
+priv struct EchoIn {
+    pub name: str
+}
+
+@derive(Eq, Show, std.Json, web.Wire)
+priv struct EchoOut {
+    pub greeting: str
+}
+
+@derive(Eq, Show, std.Json, web.Wire)
+priv struct EchoErr {
+    pub reason: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct GenericErr {
+    pub error: str
+}
+
+@derive(Copy, Eq, Show, web.Wire)
+priv struct WrongWire {
+    pub n: u64
+}
+
+priv fn echo_logic(move input: EchoIn) -> RpcReply<EchoOut, EchoErr> {
+    if input.name.is_empty() {
+        return RpcReply.err(422u16, EchoErr { reason: "empty_name" })
+    }
+    if input.name == "new" {
+        return RpcReply.created(EchoOut { greeting: "created" })
+    }
+    RpcReply.ok(EchoOut { greeting: "hi ${input.name}" })
+}
+
+priv layer RpcTestApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/rpc/json", 1u32)?
+        b.add(.Post, "/rpc/json-bearer", 2u32)?
+        b.add(.Post, "/rpc/json-small", 3u32)?
+        b.add(.Post, "/rpc/json-two-step", 4u32)?
+        b.add(.Post, "/rpc/wire", 5u32)?
+        b.add(.Get, "/rpc/query", 6u32)?
+        b.add(.Delete, "/rpc/query", 7u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        match req.route_id() {
+            1u32 => handle_json(req, RpcOptions { allowed_origin: "https://app.example" }, echo_logic),
+            2u32 => handle_json(req, RpcOptions { check_csrf: false }, echo_logic),
+            3u32 => handle_json(req, RpcOptions { check_csrf: false, max_body_bytes: 12u64 }, echo_logic),
+            4u32 => {
+                let input = match decode_json_req<EchoIn>(req, RpcOptions { check_csrf: false }) {
+                    .Ok(v) => move v,
+                    .Err(resp) => return resp,
+                }
+                encode_json_reply(echo_logic(move input))
+            },
+            5u32 => handle_wire(req, RpcOptions { allowed_origin: "https://app.example" }, echo_logic),
+            6u32 | 7u32 => {
+                if check_rpc_query(req, RpcOptions { allowed_origin: "https://app.example" }) is .Some(resp) {
+                    return resp
+                }
+                json_response(200u16, "{\"ok\":true}")
+            },
+            _ => http.Response.status(404u16),
+        }
+    }
+}
+
+/// Converts an `http.TestRes` into the exact `Result<web.Response, web.NetError>` shape produced
+/// by `web.Subs.response` on the client (including lossy UTF-8 for non-2xx bodies).
+priv fn to_client_result(res: http.TestRes) -> Result<web.Response, web.NetError> {
+    if res.status >= 200u16 && res.status < 300u16 {
+        .Ok(web.Response {
+            status: res.status,
+            headers: res.headers.clone(),
+            body: res.body.clone(),
+        })
+    } else {
+        .Err(.Status(res.status, std.text.from_utf8_lossy(res.body)))
+    }
+}
+
+priv fn assert_no_store_nosniff(res: http.TestRes) {
+    assert res.error is .None
+    assert res.header("cache-control") == .Some("no-store")
+    assert res.header("x-content-type-options") == .Some("nosniff")
+}
+
+test "rpc_error_response escapes message, marks guard, and sets security headers" {
+    let resp = rpc_error_response(400u16, "bad \"quote\" \\ slash")
+    assert resp.status == 400u16
+    assert resp.content_type == "application/json; charset=utf-8"
+    assert resp.header("Cache-Control") == .Some("no-store")
+    assert resp.header("X-Content-Type-Options") == .Some("nosniff")
+    let raw = std.text.from_utf8_lossy(resp.body.as_bytes())
+    assert raw == "{\"error\":\"bad \\\"quote\\\" \\\\ slash\",\"rpc\":\"guard\"}"
+
+    // Guard marker prevents decode_json from treating rpc_error_response as Domain
+    // even when Err matches {"error": str}.
+    let csrf = rpc_error_response(403u16, "CSRF check failed")
+    let csrf_body = std.text.from_utf8_lossy(csrf.body.as_bytes())
+    let decoded = web.decode_json<EchoOut, GenericErr>(.Err(.Status(csrf.status, csrf_body.clone())))
+    assert decoded == .Err(.Forbidden(csrf_body))
+
+    // Non-guard {"error": ...} bodies still decode as Domain.
+    let app_err = "{\"error\":\"not allowed\"}"
+    assert web.decode_json<EchoOut, GenericErr>(.Err(.Status(403u16, app_err)))
+        == .Err(.Domain(403u16, GenericErr { error: "not allowed" }))
+    let other_rpc = "{\"error\":\"not allowed\",\"rpc\":\"app\"}"
+    assert web.decode_json<EchoOut, GenericErr>(.Err(.Status(403u16, other_rpc)))
+        == .Err(.Domain(403u16, GenericErr { error: "not allowed" }))
+}
+
+test "encode_json_reply and encode_wire_reply validate RpcReply status ranges" {
+    let out = EchoOut { greeting: "ok" }
+    let err = EchoErr { reason: "nope" }
+    let bad_ok_body = "{\"error\":\"invalid response status\",\"rpc\":\"guard\"}"
+    let bad_err_body = "{\"error\":\"invalid error status\",\"rpc\":\"guard\"}"
+
+    assert encode_json_reply<EchoOut, EchoErr>(.OkStatus(200u16, out.clone())).status == 200u16
+    assert encode_json_reply<EchoOut, EchoErr>(.OkStatus(299u16, out.clone())).status == 299u16
+    let j_ok_lo = encode_json_reply<EchoOut, EchoErr>(.OkStatus(199u16, out.clone()))
+    let j_ok_hi = encode_json_reply<EchoOut, EchoErr>(.OkStatus(300u16, out.clone()))
+    assert j_ok_lo.status == 500u16 && std.text.from_utf8_lossy(j_ok_lo.body.as_bytes()) == bad_ok_body
+    assert j_ok_hi.status == 500u16 && std.text.from_utf8_lossy(j_ok_hi.body.as_bytes()) == bad_ok_body
+
+    assert encode_json_reply<EchoOut, EchoErr>(.Err(400u16, err.clone())).status == 400u16
+    assert encode_json_reply<EchoOut, EchoErr>(.Err(599u16, err.clone())).status == 599u16
+    let j_err_lo = encode_json_reply<EchoOut, EchoErr>(.Err(399u16, err.clone()))
+    let j_err_hi = encode_json_reply<EchoOut, EchoErr>(.Err(600u16, err.clone()))
+    assert j_err_lo.status == 500u16 && std.text.from_utf8_lossy(j_err_lo.body.as_bytes()) == bad_err_body
+    assert j_err_hi.status == 500u16 && std.text.from_utf8_lossy(j_err_hi.body.as_bytes()) == bad_err_body
+
+    assert encode_wire_reply<EchoOut, EchoErr>(.OkStatus(200u16, out.clone())).status == 200u16
+    assert encode_wire_reply<EchoOut, EchoErr>(.OkStatus(299u16, out.clone())).status == 299u16
+    let w_ok_lo = encode_wire_reply<EchoOut, EchoErr>(.OkStatus(199u16, out.clone()))
+    let w_ok_hi = encode_wire_reply<EchoOut, EchoErr>(.OkStatus(300u16, out))
+    assert w_ok_lo.status == 500u16 && std.text.from_utf8_lossy(w_ok_lo.body.as_bytes()) == bad_ok_body
+    assert w_ok_hi.status == 500u16 && std.text.from_utf8_lossy(w_ok_hi.body.as_bytes()) == bad_ok_body
+
+    assert encode_wire_reply<EchoOut, EchoErr>(.Err(400u16, err.clone())).status == 400u16
+    assert encode_wire_reply<EchoOut, EchoErr>(.Err(599u16, err.clone())).status == 599u16
+    let w_err_lo = encode_wire_reply<EchoOut, EchoErr>(.Err(399u16, err.clone()))
+    let w_err_hi = encode_wire_reply<EchoOut, EchoErr>(.Err(600u16, err))
+    assert w_err_lo.status == 500u16 && std.text.from_utf8_lossy(w_err_lo.body.as_bytes()) == bad_err_body
+    assert w_err_hi.status == 500u16 && std.text.from_utf8_lossy(w_err_hi.body.as_bytes()) == bad_err_body
+}
+
+test "JSON RPC enforces CSRF 403, bearer bypass, 415, 413, 400, and round-trips end-to-end" {
+    provide { RpcTestApp } {
+        // Missing Origin / Sec-Fetch-Site -> 403.
+        let no_csrf = http.call_req(http.TestReq.post("/rpc/json").json(EchoIn { name: "Ada" }))
+        assert no_csrf.status == 403u16
+        assert_no_store_nosniff(no_csrf)
+
+        // Cross-site -> 403.
+        let cross = http.call_req(
+            http.TestReq.post("/rpc/json")
+                .header("Sec-Fetch-Site", "cross-site")
+                .header("Origin", "https://evil.example")
+                .json(EchoIn { name: "Ada" }),
+        )
+        assert cross.status == 403u16
+
+        // Bearer bypass (check_csrf: false) succeeds without Origin.
+        let bearer = http.call_req(
+            http.TestReq.post("/rpc/json-bearer")
+                .bearer("tok")
+                .json(EchoIn { name: "Ada" }),
+        )
+        assert bearer.status == 200u16
+        assert_no_store_nosniff(bearer)
+        assert web.decode_json<EchoOut, EchoErr>(to_client_result(bearer)) == .Ok(EchoOut { greeting: "hi Ada" })
+
+        // Wrong or prefix-spoofed Content-Type -> 415.
+        let bad_ct = http.call_req(
+            http.TestReq.post("/rpc/json-bearer")
+                .header("Content-Type", "text/plain")
+                .body_text("{\"name\":\"Ada\"}"),
+        )
+        assert bad_ct.status == 415u16
+        assert_no_store_nosniff(bad_ct)
+
+        let spoof_ct = http.call_req(
+            http.TestReq.post("/rpc/json-bearer")
+                .header("Content-Type", "application/json-extra")
+                .body_text("{\"name\":\"Ada\"}"),
+        )
+        assert spoof_ct.status == 415u16
+
+        // Case-insensitive Content-Type with charset parameter succeeds.
+        let ok_ct = http.call_req(
+            http.TestReq.post("/rpc/json")
+                .header("Origin", "https://app.example")
+                .header("Content-Type", "Application/JSON; charset=utf-8")
+                .body_text("{\"name\":\"new\"}"),
+        )
+        assert ok_ct.status == 201u16
+        assert_no_store_nosniff(ok_ct)
+        assert ok_ct.content_type() == .Some("application/json; charset=utf-8")
+        assert web.decode_json<EchoOut, EchoErr>(to_client_result(ok_ct)) == .Ok(EchoOut { greeting: "created" })
+
+        // Body too large -> 413.
+        let big = http.call_req(
+            http.TestReq.post("/rpc/json-small")
+                .json(EchoIn { name: "this-is-way-too-long" }),
+        )
+        assert big.status == 413u16
+        assert_no_store_nosniff(big)
+
+        // Bad JSON -> 400; invalid UTF-8 -> 400.
+        let bad_json = http.call_req(
+            http.TestReq.post("/rpc/json-bearer")
+                .header("Content-Type", "application/json")
+                .body_text("{bad"),
+        )
+        assert bad_json.status == 400u16
+        assert_no_store_nosniff(bad_json)
+
+        let bad_utf8 = http.call_req(
+            http.TestReq.post("/rpc/json-bearer")
+                .header("Content-Type", "application/json")
+                .body_bytes([0xffu8, 0xfeu8]),
+        )
+        assert bad_utf8.status == 400u16
+
+        // Two-step handler + structured Domain error round-trip.
+        let dom = http.call_req(
+            http.TestReq.post("/rpc/json-two-step")
+                .json(EchoIn { name: "" }),
+        )
+        assert dom.status == 422u16
+        assert_no_store_nosniff(dom)
+        assert web.decode_json<EchoOut, EchoErr>(to_client_result(dom))
+            == .Err(.Domain(422u16, EchoErr { reason: "empty_name" }))
+    }
+}
+
+test "Wire RPC enforces CSRF, 415, 426 schema mismatch, 400, and round-trips Ok + Domain error" {
+    provide { RpcTestApp } {
+        let payload = web.encode(EchoIn { name: "Grace" })
+
+        // CSRF 403.
+        let no_csrf = http.call_req(
+            http.TestReq.post("/rpc/wire")
+                .header("Content-Type", web.WIRE_CONTENT_TYPE)
+                .body_bytes(payload),
+        )
+        assert no_csrf.status == 403u16
+
+        // Wrong Content-Type -> 415.
+        let bad_ct = http.call_req(
+            http.TestReq.post("/rpc/wire")
+                .header("Origin", "https://app.example")
+                .header("Content-Type", "application/octet-stream")
+                .body_bytes(payload),
+        )
+        assert bad_ct.status == 415u16
+
+        // Schema mismatch -> 426.
+        let wrong = web.encode(WrongWire { n: 99u64 })
+        let mismatch = http.call_req(
+            http.TestReq.post("/rpc/wire")
+                .header("Origin", "https://app.example")
+                .header("Content-Type", web.WIRE_CONTENT_TYPE)
+                .body_bytes(wrong),
+        )
+        assert mismatch.status == 426u16
+        assert_no_store_nosniff(mismatch)
+
+        // Truncated wire payload -> 400.
+        let trunc = http.call_req(
+            http.TestReq.post("/rpc/wire")
+                .header("Origin", "https://app.example")
+                .header("Content-Type", web.WIRE_CONTENT_TYPE)
+                .body_bytes([1u8, 2u8, 3u8]),
+        )
+        assert trunc.status == 400u16
+
+        // End-to-end Ok round-trip.
+        let ok = http.call_req(
+            http.TestReq.post("/rpc/wire")
+                .header("Origin", "https://app.example")
+                .header("Content-Type", web.WIRE_CONTENT_TYPE)
+                .body_bytes(payload),
+        )
+        assert ok.status == 200u16
+        assert_no_store_nosniff(ok)
+        assert ok.content_type() == .Some(web.WIRE_CONTENT_TYPE)
+        assert web.decode_wire<EchoOut, EchoErr>(to_client_result(ok))
+            == .Ok(EchoOut { greeting: "hi Grace" })
+
+        // End-to-end Domain error round-trip via bww:<hex> preserving HTTP 422.
+        let err_payload = web.encode(EchoIn { name: "" })
+        let dom = http.call_req(
+            http.TestReq.post("/rpc/wire")
+                .header("Origin", "https://app.example")
+                .header("Content-Type", web.WIRE_CONTENT_TYPE)
+                .body_bytes(err_payload),
+        )
+        assert dom.status == 422u16
+        assert_no_store_nosniff(dom)
+        assert std.text.from_utf8_lossy(dom.body).starts_with(web.WIRE_ERROR_PREFIX)
+        assert web.decode_wire<EchoOut, EchoErr>(to_client_result(dom))
+            == .Err(.Domain(422u16, EchoErr { reason: "empty_name" }))
+    }
+}
+
+test "check_rpc_query allows GET without CSRF and guards bodyless DELETE" {
+    provide { RpcTestApp } {
+        let g = http.call_req(http.TestReq.get("/rpc/query"))
+        assert g.status == 200u16
+        assert_no_store_nosniff(g)
+
+        let d_bad = http.call_req(http.TestReq.delete("/rpc/query"))
+        assert d_bad.status == 403u16
+
+        let d_ok = http.call_req(
+            http.TestReq.delete("/rpc/query").header("Sec-Fetch-Site", "same-origin"),
+        )
+        assert d_ok.status == 200u16
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ServeBoom {
+    Down
+}
+
+priv fn make_rpc_req(raw: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 4096u64) {
+        .Whole { req } => .Some(http.Request.from_wire(req, move rx)),
+        _ => .None,
+    }
+}
+
+priv fn make_json_post(path: str, body: str) -> Option<http.Request> {
+    make_rpc_req(
+        "POST ${path} HTTP/1.1\r\nHost: app.example\r\nOrigin: https://app.example\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}",
+    )
+}
+
+test "serve handles 200, 201, 422, 400, 405 with Allow, needs, and fails E" {
+    let ep = web.Endpoint.post<EchoIn, EchoOut, EchoErr>("/rpc/echo")
+
+    // 200 OK with default RpcOptions (trailing closure).
+    let .Some(r_ok) = make_json_post("/rpc/echo", "{\"name\":\"ada\"}") else { assert false; return }
+    let resp_ok = serve(ep, r_ok) { move input => echo_logic(move input) }
+    assert resp_ok.status == 200u16
+    assert resp_ok.header("Cache-Control") == .Some("no-store")
+    assert std.bytes.eq(resp_ok.body.as_bytes(), "{\"greeting\":\"hi ada\"}")
+
+    // 201 Created.
+    let .Some(r_new) = make_json_post("/rpc/echo", "{\"name\":\"new\"}") else { assert false; return }
+    let resp_new = serve(ep, r_new) { move input => echo_logic(move input) }
+    assert resp_new.status == 201u16
+    assert std.bytes.eq(resp_new.body.as_bytes(), "{\"greeting\":\"created\"}")
+
+    // 422 typed domain error.
+    let .Some(r_err) = make_json_post("/rpc/echo", "{\"name\":\"\"}") else { assert false; return }
+    let resp_err = serve(ep, r_err) { move input => echo_logic(move input) }
+    assert resp_err.status == 422u16
+    assert std.bytes.eq(resp_err.body.as_bytes(), "{\"reason\":\"empty_name\"}")
+
+    // 400 malformed JSON.
+    let .Some(r_bad) = make_json_post("/rpc/echo", "{nope") else { assert false; return }
+    let resp_bad = serve(ep, r_bad) { move input => echo_logic(move input) }
+    assert resp_bad.status == 400u16
+
+    // 405 wrong method with Allow header.
+    let .Some(r_get) = make_rpc_req("GET /rpc/echo HTTP/1.1\r\nHost: app.example\r\n\r\n") else {
+        assert false
+        return
+    }
+    let resp_405 = serve(ep, r_get) { move input => echo_logic(move input) }
+    assert resp_405.status == 405u16
+    assert resp_405.header("Allow") == .Some("POST")
+
+    // Custom fails E propagates out of serve.
+    let .Some(r_boom) = make_json_post("/rpc/echo", "{\"name\":\"boom\"}") else { assert false; return }
+    let boom_res: Result<http.Response, ServeBoom> = try {
+        serve(ep, r_boom) { move input =>
+            if input.name == "boom" { fail ServeBoom.Down }
+            RpcReply.ok(EchoOut { greeting: input.name })
+        }?
+    }
+    assert boom_res is .Err(.Down)
+
+    // Explicit RpcOptions + answer using a `needs` capability (web.auth.Store).
+    let body = "{\"name\":\"h1\"}"
+    let .Some(r_bearer) = make_rpc_req(
+        "POST /rpc/echo HTTP/1.1\r\nHost: app.example\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}",
+    ) else { assert false; return }
+    provide { web.auth.Store.Memory } {
+        let h = web.auth.hash_token("secret")
+        web.auth.Store.put_session(.{
+            id: "s1",
+            user_id: "grace",
+            token_hash: h.clone(),
+            created_at_ms: 0i64,
+            expires_at_ms: 1000i64,
+        })?
+        let resp_cap = serve(ep, r_bearer, RpcOptions { check_csrf: false }) { move _input =>
+            let found = web.auth.Store.get_session_by_hash(h)?
+            let who = match found { .Some(s) => s.user_id, .None => "nobody" }
+            RpcReply.ok(EchoOut { greeting: "hi ${who}" })
+        }?
+        assert resp_cap.status == 200u16
+        assert std.bytes.eq(resp_cap.body.as_bytes(), "{\"greeting\":\"hi grace\"}")
+    }
+}
+
+test "serve_empty checks method, CSRF on DELETE, and encodes replies" {
+    let get_ep = web.Endpoint.get<EchoOut, EchoErr>("/rpc/ping")
+    let del_ep = web.Endpoint.delete<EchoOut, EchoErr>("/rpc/item")
+
+    let .Some(r_get) = make_rpc_req("GET /rpc/ping HTTP/1.1\r\nHost: app.example\r\n\r\n") else {
+        assert false
+        return
+    }
+    let ok = serve_empty(get_ep, r_get) { RpcReply.ok(EchoOut { greeting: "pong" }) }
+    assert ok.status == 200u16
+    assert std.bytes.eq(ok.body.as_bytes(), "{\"greeting\":\"pong\"}")
+
+    let wrong = serve_empty(del_ep, r_get) { RpcReply.ok(EchoOut { greeting: "gone" }) }
+    assert wrong.status == 405u16
+    assert wrong.header("Allow") == .Some("DELETE")
+
+    let .Some(r_del_bad) = make_rpc_req("DELETE /rpc/item HTTP/1.1\r\nHost: app.example\r\n\r\n") else {
+        assert false
+        return
+    }
+    let csrf = serve_empty(del_ep, r_del_bad) { RpcReply.ok(EchoOut { greeting: "gone" }) }
+    assert csrf.status == 403u16
+
+    let .Some(r_del_ok) = make_rpc_req(
+        "DELETE /rpc/item HTTP/1.1\r\nHost: app.example\r\nSec-Fetch-Site: same-origin\r\n\r\n",
+    ) else { assert false; return }
+    let del_ok = serve_empty(del_ep, r_del_ok) { RpcReply.ok(EchoOut { greeting: "gone" }) }
+    assert del_ok.status == 200u16
+}

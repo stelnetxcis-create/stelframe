@@ -1,0 +1,211 @@
+/// Bounded, headless, `std.Storable` toast notification queue and live-region renderer.
+///
+/// Uses deterministic monotonic `u64` IDs, FIFO eviction at `max_visible`, saturating
+/// expiration timestamps (with `ttl: .None` for sticky toasts), `role="alert"` +
+/// `aria-live="assertive"` for `Tone.Danger`, and `role="status"` + `aria-live="polite"`
+/// for all other tones.
+namespace web.ui
+
+priv const DEFAULT_MAX_TOASTS: u64 = 5u64
+
+/// One queued notification.
+@derive(Eq, Show, web.Wire)
+pub struct Toast {
+    pub id: u64
+    pub title: str
+    pub body: str = ""
+    pub tone: Tone = .Neutral
+    pub expires_at_ms: Option<i64> = .None
+    pub dismissible: bool = true
+}
+
+/// Options for `ToastQueue.push`.
+@derive(Copy)
+pub struct Toast.Options {
+    pub body: view str = ""
+    pub tone: Tone = .Neutral
+    /// Auto-dismiss lifetime added to `now_ms`; `.None` makes the toast sticky.
+    pub ttl: Option<std.time.Duration> = .Some(std.time.seconds(4))
+    pub dismissible: bool = true
+}
+
+/// Presentation options for `ToastQueue.draw`.
+@derive(Copy)
+pub struct ToastQueue.Options {
+    pub label: view str = "Notifications"
+    pub dismiss_label: view str = "Dismiss notification"
+    pub class: view str = ""
+}
+
+/// Bounded FIFO queue of `Toast` entries.
+/// Contains no `fn` pointers so it stays `std.Storable` across `std.hot` reloads.
+@derive(Eq, Show, web.Wire)
+pub struct ToastQueue {
+    priv items: Vec<Toast>
+    priv next_id: u64
+    pub max_visible: u64
+}
+
+impl Default for ToastQueue {
+    fn default() -> Self {
+        ToastQueue { items: [], next_id: 1u64, max_visible: DEFAULT_MAX_TOASTS }
+    }
+}
+
+pub fn ToastQueue.new(max_visible: u64 = 5u64) -> ToastQueue {
+    ToastQueue { items: [], next_id: 1u64, max_visible }
+}
+
+pub fn ToastQueue.len(q: ToastQueue) -> u64 { q.items.len() }
+
+pub fn ToastQueue.is_empty(q: ToastQueue) -> bool { q.items.is_empty() }
+
+pub fn ToastQueue.items(q: ToastQueue) -> [Toast] { q.items.view_of() }
+
+priv fn duration_ms_i64(d: std.time.Duration) -> i64 {
+    if d.ns <= 0i64 { 0i64 } else { d.ns / 1_000_000i64 }
+}
+
+/// Enqueues a toast, evicting the oldest entries if needed to stay within `max_visible`.
+/// `now_ms` matches `web.Env.now_ms` (epoch milliseconds).
+/// Returns the newly assigned monotonic `id` (starting at `1`).
+pub fn ToastQueue.push(
+    mut q: ToastQueue,
+    title: str,
+    now_ms: i64,
+    options: Toast.Options = Toast.Options {},
+) -> u64 {
+    let id = q.next_id
+    q.next_id = q.next_id.saturating_add(1u64)
+    if q.max_visible == 0u64 {
+        q.items.clear()
+        return id
+    }
+    let n = q.items.len()
+    if n >= q.max_visible {
+        let drop_n = n - q.max_visible + 1u64
+        let old = std.mem.replace(mut q.items, Vec.with_capacity<Toast>(q.max_visible))
+        let idx: u64 = 0u64
+        for item in move old {
+            if idx >= drop_n { q.items.push(move item) }
+            idx += 1u64
+        }
+    }
+    let expires_at_ms: Option<i64> = if options.ttl is .Some(ttl) {
+        .Some(now_ms.saturating_add(duration_ms_i64(ttl)))
+    } else {
+        .None
+    }
+    q.items.push(Toast {
+        id,
+        title: title.clone(),
+        body: options.body.to_owned(),
+        tone: options.tone,
+        expires_at_ms,
+        dismissible: options.dismissible,
+    })
+    id
+}
+
+/// Removes the toast with `id`, returning `true` if it was present.
+pub fn ToastQueue.dismiss(mut q: ToastQueue, id: u64) -> bool {
+    for i in 0..q.items.len() {
+        if q.items[i].id == id {
+            let _ = q.items.remove(i) catch { NotFound => return false }
+            return true
+        }
+    }
+    false
+}
+
+/// Removes all non-sticky toasts with `expires_at_ms <= now_ms` and returns how many were removed.
+pub fn ToastQueue.prune_expired(mut q: ToastQueue, now_ms: i64) -> u64 {
+    let before = q.items.len()
+    q.items.retain({ t =>
+        if t.expires_at_ms is .Some(at) { at > now_ms } else { true }
+    })
+    before - q.items.len()
+}
+
+/// Returns the earliest `expires_at_ms` across all non-sticky toasts, or `.None`.
+pub fn ToastQueue.next_expiry_ms(q: ToastQueue) -> Option<i64> {
+    let best: Option<i64> = .None
+    for i in 0..q.items.len() {
+        if q.items[i].expires_at_ms is .Some(at) {
+            best = if best is .Some(cur) {
+                .Some(std.num.min(cur, at))
+            } else {
+                .Some(at)
+            }
+        }
+    }
+    best
+}
+
+/// Removes all queued toasts while preserving monotonic ID assignment.
+pub fn ToastQueue.clear(mut q: ToastQueue) {
+    q.items.clear()
+}
+
+priv fn draw_toast_item<M: std.Storable>(
+    t: Toast,
+    mut v: web.View<M>,
+    dismiss_label: view str,
+    on_dismiss: (u64) -> M,
+) {
+    let tid = t.id
+    let toast_key = "toast-${tid}"
+    v.div(key: toast_key, class: "bw-toast") { v =>
+        v.attr("aria-atomic", "true")
+        v.attr("data-tone", t.tone.as_str())
+        v.cls("div", "bw-toast__content") { v =>
+            v.cls_text("p", "bw-toast__title", t.title)
+            if !t.body.is_empty() {
+                v.cls_text("p", "bw-toast__body", t.body)
+            }
+        }
+        if t.dismissible {
+            v.el("button", key: "dismiss", class: "bw-toast__dismiss", label: dismiss_label) { v =>
+                v.attr("type", "button")
+                v.on(web.CLICK) { _ev => .Some(on_dismiss(tid)) }
+                v.text("×")
+            }
+        }
+    }
+}
+
+/// Renders the toast notification region with persistent polite and assertive ARIA live-region
+/// containers mounted even when empty so newly inserted toasts are reliably announced.
+pub fn ToastQueue.draw<M: std.Storable>(
+    q: ToastQueue,
+    mut v: web.View<M>,
+    key: str,
+    options: ToastQueue.Options = ToastQueue.Options {},
+    on_dismiss: (u64) -> M,
+) {
+    v.section(key: key, class: "bw-toast-region", label: options.label) { v =>
+        if !options.class.is_empty() { v.class(options.class) }
+        v.div(key: "polite", class: "bw-toast-region__lane", role: "status") { v =>
+            v.aria(.Live(.Polite))
+            v.attr("aria-atomic", "false")
+            v.attr("aria-relevant", "additions text")
+            for i in 0..q.items.len() {
+                let t = q.items[i]
+                if !(t.tone is .Danger) {
+                    draw_toast_item(t, mut v, options.dismiss_label, on_dismiss)
+                }
+            }
+        }
+        v.div(key: "assertive", class: "bw-toast-region__lane", role: "alert") { v =>
+            v.aria(.Live(.Assertive))
+            v.attr("aria-atomic", "false")
+            v.attr("aria-relevant", "additions text")
+            for i in 0..q.items.len() {
+                let t = q.items[i]
+                if t.tone is .Danger {
+                    draw_toast_item(t, mut v, options.dismiss_label, on_dismiss)
+                }
+            }
+        }
+    }
+}

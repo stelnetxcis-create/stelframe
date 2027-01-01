@@ -1,0 +1,405 @@
+/// Differential `std.Tape` property tests comparing `sync.sql` (in-memory SQLite)
+/// against the pure `sync.ServerCore` reference implementation.
+namespace sync.sql
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum DiffOp {
+    Add { val: u64, secret: bool }
+    Pair { a: u64, b: u64 }
+    Noop
+    Reject { code: u8 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct DiffEvent {
+    pub val: u64
+    pub owner: u64
+    pub secret: bool
+}
+
+@derive(Eq, Show, std.Json)
+priv struct DiffState {
+    pub items: Vec<DiffEvent>
+}
+
+impl sync.Apply<DiffState> for DiffEvent {
+    fn apply(ev: DiffEvent, mut s: DiffState) {
+        s.items.push(ev)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct DiffPolicy {}
+
+priv fn reject_reason(code: u8) -> str {
+    match code % 3u8 {
+        0u8 => "denied",
+        1u8 => "invalid",
+        _ => "quota",
+    }
+}
+
+impl sync.ServerPolicy<DiffState, DiffOp, DiffEvent> for DiffPolicy {
+    fn execute(
+        _p: Self,
+        user: sync.UserId,
+        _state: DiffState,
+        op: DiffOp,
+        _next_seq: u64,
+    ) -> Result<Vec<DiffEvent>, str> {
+        match op {
+            .Add { val, secret } => .Ok([DiffEvent { val, owner: user.raw, secret }]),
+            .Pair { a, b } => .Ok([
+                DiffEvent { val: a, owner: user.raw, secret: false },
+                DiffEvent { val: b, owner: user.raw, secret: false },
+            ]),
+            .Noop => .Ok([]),
+            .Reject { code } => .Err(reject_reason(code)),
+        }
+    }
+
+    fn visible(_p: Self, user: sync.UserId, ev: DiffEvent) -> bool {
+        !ev.secret || ev.owner == user.raw
+    }
+
+    fn project(_p: Self, user: sync.UserId, state: DiffState) -> DiffState {
+        let out: Vec<DiffEvent> = []
+        for i in 0..state.items.len() {
+            let ev = state.items[i]
+            if !ev.secret || ev.owner == user.raw {
+                out.push(ev)
+            }
+        }
+        DiffState { items: move out }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum DiffPushKind {
+    Normal
+    WithRetryPrefix
+    WithDuplicateId
+    WithGap
+    Empty
+    OutOfOrderRetry
+}
+
+priv fn draw_op(mut t: std.Tape, mut next_val: u64) -> DiffOp {
+    match t.pick(5u64) {
+        0u64 => {
+            let v = next_val
+            next_val += 1u64
+            .Add { val: v, secret: false }
+        },
+        1u64 => {
+            let v = next_val
+            next_val += 1u64
+            .Add { val: v, secret: true }
+        },
+        2u64 => {
+            let a = next_val
+            let b = next_val + 1u64
+            next_val += 2u64
+            .Pair { a, b }
+        },
+        3u64 => .Noop,
+        _ => .Reject { code: t.pick(3u64).to_u8() },
+    }
+}
+
+priv fn draw_push_kind(mut t: std.Tape) -> DiffPushKind {
+    match t.pick(10u64) {
+        0u64 | 1u64 | 2u64 | 3u64 => .Normal,
+        4u64 | 5u64 => .WithRetryPrefix,
+        6u64 => .WithDuplicateId,
+        7u64 => .WithGap,
+        8u64 => .Empty,
+        _ => .OutOfOrderRetry,
+    }
+}
+
+priv fn room_name(idx: u64) -> str {
+    if idx == 0u64 { "diff-a" } else { "diff-b" }
+}
+
+priv fn diff_client(idx: u64) -> sync.ClientId {
+    sync.ClientId.new(0xaa00u64 + idx, 0xbb00u64 + idx * 17u64)
+}
+
+priv fn sql_push(
+    room_id: str,
+    user: sync.UserId,
+    req: sync.PushRequest<DiffOp>,
+    schema: u32,
+    opts: StoreOptions,
+    mut domain: DiffState,
+) -> Result<sync.PushOutcome, sync.ServerError> needs { sql.Db } fails { sql.Error, BatchTooLarge } {
+    let staged = domain.clone()
+    let out = (sql.tx_write { mut tx =>
+        let p = begin_push(tx, room_id, user, req, schema, opts)?
+        for i in 0..req.ops.len() {
+            let oid = req.ops[i].id
+            if p.is_seen(oid) { continue }
+            let verdict = sync.ServerPolicy.execute(DiffPolicy {}, user, staged, req.ops[i].op, p.seq() + 1u64)
+            match verdict {
+                .Ok(events) => {
+                    for j in 0..events.len() {
+                        sync.Apply.apply(events[j], mut staged)
+                    }
+                    p.record_accepted(tx, oid, events)?
+                },
+                .Err(reason) => {
+                    p.record_rejected(tx, oid, reason)?
+                },
+            }
+        }
+        p.finish(tx)?
+    }) catch {
+        sync.ServerError.Gap { expected, got } => return .Err(.Gap { expected, got }),
+        sync.ServerError.SchemaMismatch { expected, got } => return .Err(.SchemaMismatch { expected, got }),
+        _ => ?,
+    }
+    domain = move staged
+    .Ok(move out)
+}
+
+priv fn sql_pull(
+    room_id: str,
+    user: sync.UserId,
+    req: sync.PullRequest,
+    schema: u32,
+    domain: DiffState,
+) -> Result<sync.PullResponse<DiffState, DiffEvent>, sync.ServerError> needs { sql.Db } fails { sql.Error, std.json.Bad } {
+    let read = (sql.tx { mut tx =>
+        read_pull<DiffEvent>(tx, room_id, user, req, schema)?
+    }) catch {
+        sync.ServerError.Gap { expected, got } => return .Err(.Gap { expected, got }),
+        sync.ServerError.SchemaMismatch { expected, got } => return .Err(.SchemaMismatch { expected, got }),
+        _ => ?,
+    }
+    match read {
+        .NeedSnapshot { gen, seq, through } => {
+            let proj = sync.ServerPolicy.project(DiffPolicy {}, user, domain)
+            .Ok(sync.PullResponse { seq, through, body: .Snapshot { state: move proj }, gen })
+        },
+        .Changes { gen, seq, through, from_seq, events } => {
+            let vis: Vec<sync.StampedEvent<DiffEvent>> = []
+            for i in 0..events.len() {
+                if sync.ServerPolicy.visible(DiffPolicy {}, user, events[i].event) {
+                    vis.push(events[i])
+                }
+            }
+            .Ok(sync.PullResponse { seq, through, body: .Changes { from_seq, events: move vis }, gen })
+        },
+    }
+}
+
+priv fn build_push_ops(mut t: std.Tape, through: u64, kind: DiffPushKind, mut next_val: u64) -> Vec<sync.PushOp<DiffOp>> {
+    let ops: Vec<sync.PushOp<DiffOp>> = []
+    match kind {
+        .Empty => {},
+        .Normal => {
+            let n = t.uint_span(1u64, 4u64)
+            for i in 0..n {
+                ops.push(sync.PushOp { id: through + 1u64 + i, op: draw_op(mut t, mut next_val) })
+            }
+        },
+        .WithRetryPrefix => {
+            if through > 0u64 {
+                let start = if through > 2u64 { through - t.pick(3u64) } else { 1u64 }
+                for id in start..=through {
+                    ops.push(sync.PushOp { id, op: draw_op(mut t, mut next_val) })
+                }
+            }
+            let n = t.pick(3u64)
+            for i in 0..n {
+                ops.push(sync.PushOp { id: through + 1u64 + i, op: draw_op(mut t, mut next_val) })
+            }
+        },
+        .WithDuplicateId => {
+            if through > 0u64 && t.bool() {
+                let rid = t.uint_span(1u64, through)
+                ops.push(sync.PushOp { id: rid, op: draw_op(mut t, mut next_val) })
+                ops.push(sync.PushOp { id: rid, op: draw_op(mut t, mut next_val) })
+                if t.bool() {
+                    ops.push(sync.PushOp { id: through + 1u64, op: draw_op(mut t, mut next_val) })
+                }
+            } else {
+                let nid = through + 1u64
+                ops.push(sync.PushOp { id: nid, op: draw_op(mut t, mut next_val) })
+                ops.push(sync.PushOp { id: nid, op: draw_op(mut t, mut next_val) })
+            }
+        },
+        .WithGap => {
+            if t.bool() {
+                ops.push(sync.PushOp { id: through + 1u64, op: draw_op(mut t, mut next_val) })
+                ops.push(sync.PushOp { id: through + 3u64, op: draw_op(mut t, mut next_val) })
+            } else {
+                ops.push(sync.PushOp { id: through + 2u64, op: draw_op(mut t, mut next_val) })
+            }
+        },
+        .OutOfOrderRetry => {
+            let n = t.uint_span(1u64, 2u64)
+            for i in 0..n {
+                ops.push(sync.PushOp { id: through + 1u64 + i, op: draw_op(mut t, mut next_val) })
+            }
+            if through > 0u64 {
+                let rid = t.uint_span(1u64, through)
+                ops.push(sync.PushOp { id: rid, op: draw_op(mut t, mut next_val) })
+            }
+        },
+    }
+    ops
+}
+
+priv fn run_diff_trial(mut t: std.Tape) -> Option<str> needs { sql.Db } fails { sql.Error, BatchTooLarge, std.json.Bad } {
+    let schema: u32 = 1u32
+    let max_tail = t.pick(6u64) // 0..=5
+    let max_receipts = t.pick(5u64) // 0..=4
+    let steps = t.uint_span(10u64, 40u64)
+    let srv_cfg = sync.ServerConfig {
+        schema,
+        max_tail,
+        max_receipts_per_client: max_receipts,
+    }
+    let sql_opts = StoreOptions {
+        max_tail,
+        max_receipts,
+        max_batch: 64u64,
+    }
+
+    let cores: Vec<sync.ServerCore<DiffState, DiffOp, DiffEvent>> = [
+        sync.ServerCore.new(DiffState { items: [] }, srv_cfg),
+        sync.ServerCore.new(DiffState { items: [] }, srv_cfg),
+    ]
+    let domains: Vec<DiffState> = [
+        DiffState { items: [] },
+        DiffState { items: [] },
+    ]
+    let next_val: u64 = 1u64
+
+    let _ = sql.exec("DELETE FROM sync_rejections", [])?
+    let _ = sql.exec("DELETE FROM sync_clients", [])?
+    let _ = sql.exec("DELETE FROM sync_tail", [])?
+    let _ = sql.exec("DELETE FROM sync_rooms", [])?
+    let outcome: Option<str> = {
+        {
+            for step in 0..steps {
+                let ri = t.pick(2u64)
+                let rname = room_name(ri)
+                let user = sync.UserId.new(t.uint_span(1u64, 2u64))
+                let client = diff_client(t.pick(3u64))
+                let act = t.pick(12u64)
+                if act < 6u64 {
+                    let through = cores[ri].through_for(user, client)
+                    let kind = draw_push_kind(mut t)
+                    let ops = build_push_ops(mut t, through, kind, mut next_val)
+                    let req_schema = if t.pick(16u64) == 0u64 { 2u32 } else { schema }
+                    let req = sync.PushRequest<DiffOp> { client, schema: req_schema, ops: move ops }
+                    let core_res: Result<sync.PushOutcome, sync.ServerError> = try {
+                        cores[ri].push(DiffPolicy {}, user, req)?
+                    }
+                    let sql_res = sql_push(rname, user, req, schema, sql_opts, mut domains[ri])?
+                    if core_res != sql_res {
+                        return .Some("step=${step} push(${kind}) tail=${max_tail} rec=${max_receipts}: core=${core_res} sql=${sql_res}")
+                    }
+                } else if act < 9u64 {
+                    let cur_seq = cores[ri].seq()
+                    let cur_gen = cores[ri].gen()
+                    let since = match t.pick(5u64) {
+                        0u64 => 0u64,
+                        1u64 => cur_seq,
+                        2u64 => cur_seq + 1u64,
+                        3u64 => if cores[ri].tail_from() > 0u64 { cores[ri].tail_from() - 1u64 } else { 0u64 },
+                        _ => t.uint_span(0u64, cur_seq),
+                    }
+                    let req_gen = match t.pick(4u64) {
+                        0u64 => 0u64,
+                        1u64 | 2u64 => cur_gen,
+                        _ => cur_gen + 1u64,
+                    }
+                    let force_snapshot = t.pick(4u64) == 0u64
+                    let req_schema = if t.pick(16u64) == 0u64 { 9u32 } else { schema }
+                    let req = sync.PullRequest { client, schema: req_schema, since, force_snapshot, gen: req_gen }
+                    let core_res: Result<sync.PullResponse<DiffState, DiffEvent>, sync.ServerError> = try {
+                        cores[ri].pull(DiffPolicy {}, user, req)?
+                    }
+                    let sql_res = sql_pull(rname, user, req, schema, domains[ri])?
+                    if core_res != sql_res {
+                        return .Some("step=${step} pull req=${req}: core=${core_res} sql=${sql_res}")
+                    }
+                } else if act == 9u64 {
+                    let cur_seq = cores[ri].seq()
+                    let cur_gen = cores[ri].gen()
+                    let min_seq = match t.pick(3u64) {
+                        0u64 => 0u64,
+                        1u64 => cur_seq,
+                        _ => cur_seq + t.uint_span(2u64, 10u64),
+                    }
+                    let min_gen = match t.pick(3u64) {
+                        0u64 => 0u64,
+                        1u64 => cur_gen,
+                        _ => cur_gen + t.uint_span(2u64, 10u64),
+                    }
+                    let cg = cores[ri].bump_gen(min_seq, min_gen)
+                    let sg = bump_gen(rname, min_seq, min_gen)?
+                    if cg != sg {
+                        return .Some("step=${step} bump_gen(${min_seq}, ${min_gen}): core=${cg} sql=${sg}")
+                    }
+                } else {
+                    let cd = cores[ri].delete_client(user, client)
+                    let sd = delete_client(rname, user, client)?
+                    if cd != sd {
+                        return .Some("step=${step} delete_client(u=${user.raw}, c=${client.lo}): core=${cd} sql=${sd}")
+                    }
+                }
+
+                // Cross-check room metadata and client watermark after every step.
+                let (sg, ss, sth) = sql.tx { mut tx =>
+                    let (g, s) = room_meta_tx(tx, rname)?
+                    let th = last_mut_id(tx, rname, user, client)?
+                    (g, s, th)
+                }?
+                if sg != cores[ri].gen() || ss != cores[ri].seq() || sth != cores[ri].through_for(user, client) {
+                    return .Some("step=${step} meta mismatch: core=(${cores[ri].gen()},${cores[ri].seq()},${cores[ri].through_for(user, client)}) sql=(${sg},${ss},${sth})")
+                }
+            }
+
+            // Final state check across both rooms.
+            for ri in 0..2u64 {
+                if cores[ri].state().to_owned() != domains[ri] {
+                    return .Some("final state diverged in room ${ri}")
+                }
+                let ss = room_seq(room_name(ri))?
+                if ss != cores[ri].seq() {
+                    return .Some("final room_seq diverged in room ${ri}: core=${cores[ri].seq()} sql=${ss}")
+                }
+            }
+            .None
+        }
+    }
+    outcome
+}
+
+test "sync.sql matches ServerCore across randomized multi-room sequences" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        for i in 0..100u64 {
+            let seed = 20261230u64 + i
+            let t = std.tape.fresh(seed)
+            if run_diff_trial(mut t)? is .Some(msg) {
+                std.test.fail_msg("seed=${seed}: ${msg}")
+                return
+            }
+        }
+    }
+}
+
+test "sync.sql differential fuzzes a single multi-room trial" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        if run_diff_trial(mut t)? is .Some(msg) {
+            std.test.fail_msg("seed=${seed}: ${msg}")
+        }
+    }
+}

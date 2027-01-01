@@ -1,0 +1,361 @@
+/// Exhaustive model checking, symmetry folding, liveness (including dead SSE), conformance against
+/// the real `Room` + `Overlay` + `ServerCore`, and `verify.breaks` mutation gates.
+namespace sync
+
+// ============================================================================
+// 1. Compact register domain for SyncModel & RealSyncSut conformance
+// ============================================================================
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv enum MOp {
+    Set { val: u8 },
+    Bad,
+}
+
+impl Apply<u8> for MOp {
+    fn apply(op: MOp, mut s: u8) {
+        match op {
+            .Set { val } => { s = val },
+            // Optimistically visible sentinel; server rejects it so it must roll back cleanly.
+            .Bad => { s = 99u8 },
+        }
+    }
+}
+
+@derive(Copy, Eq, std.Show)
+priv struct MPolicy {}
+
+impl ServerPolicy<u8, MOp, MOp> for MPolicy {
+    fn execute(_p: Self, _user: UserId, _state: u8, op: MOp, _next_seq: u64) -> Result<Vec<MOp>, str> {
+        match op {
+            .Set { val } => .Ok([MOp.Set { val }]),
+            .Bad => .Err("bad"),
+        }
+    }
+    fn visible(_p: Self, _user: UserId, _event: MOp) -> bool { true }
+    fn project(_p: Self, _user: UserId, state: u8) -> u8 { state }
+}
+
+/// Unique non-zero value in `1..=12` for `(client_slot in 0..2, epoch in 0..2, op_id in 1..=3)`.
+@inline
+priv fn val_of(slot: u8, epoch: u8, id: u8) -> u8 {
+    slot * 6u8 + epoch * 3u8 + id
+}
+
+@inline
+priv fn swap_val(v: u8) -> u8 {
+    if v == 0u8 || v == 99u8 {
+        v
+    } else if v <= 6u8 {
+        v + 6u8
+    } else {
+        v - 6u8
+    }
+}
+
+@inline
+priv fn swap_val_mask(m: u16) -> u16 {
+    let out: u16 = 0u16
+    for v in 1u8..=12u8 {
+        let bit: u16 = 1u16 << v.to_u16()
+        if (m & bit) != 0u16 {
+            let sv: u8 = swap_val(v)
+            out = out | (1u16 << sv.to_u16())
+        }
+    }
+    out
+}
+
+@inline
+priv fn bit_u8(id: u8) -> u8 {
+    1u8 << (id - 1u8)
+}
+
+@inline
+priv fn op_of(slot: u8, epoch: u8, id: u8, bad_mask: u8) -> MOp {
+    if (bad_mask & bit_u8(id)) != 0u8 {
+        .Bad
+    } else {
+        .Set { val: val_of(slot, epoch, id) }
+    }
+}
+
+/// Planted protocol bugs for `verify.breaks` mutation testing.
+@derive(Copy, Eq, std.Show)
+priv enum Mutant {
+    Baseline,
+    /// M1: Snapshot omits `through` (client keeps old `pulled_through`).
+    SnapshotOmitsThrough,
+    /// M2: Drop head pending op on 401/429.
+    DropHeadOnError,
+    /// M3: Apply `Push` 200 directly to `base` before `Pull`.
+    ApplyPushToBase,
+    /// M4: Reuse `ClientId` on `reset`.
+    ReuseClientIdOnReset,
+    /// M6: No fallback pull when SSE is dead (waits for SSE poke).
+    NoFallbackPull,
+    /// M8: Ignore `SchemaMismatch` instead of pausing.
+    IgnoreSchemaMismatch,
+    /// M10: Drop accepted op from `pending` on `Push` 200 before `Pull` (flicker).
+    DropAcceptedOnPush,
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv struct MClient {
+    priv gen: u8,
+    priv epoch: u8,
+    priv base_val: u8,
+    priv base_seq: u8,
+    priv pulled_through: u8,
+    priv pushed_through: u8,
+    priv next_op: u8,
+    priv pending_mask: u8,
+    priv bad_mask: u8,
+    priv view_val: u8,
+    /// 0 = idle, 1 = req in flight, 2 = resp in flight
+    priv push_stage: u8,
+    priv push_req_lo: u8,
+    priv push_req_hi: u8,
+    priv push_resp_through: u8,
+    priv push_resp_rej: u8,
+    /// 0 = idle, 1 = req in flight, 2 = resp in flight
+    priv pull_stage: u8,
+    priv pull_req_since: u8,
+    priv pull_resp_seq: u8,
+    priv pull_resp_through: u8,
+    priv pull_resp_val: u8,
+    priv pull_resp_snap: bool,
+    priv pull_dirty: bool,
+    priv wanted_seq: u8,
+    priv push_backoff: bool,
+    priv pull_backoff: bool,
+    priv auth_paused: bool,
+    priv schema_paused: bool,
+    priv saw_schema_err: bool,
+    priv rej_reported: u8,
+    priv rej_dup: bool,
+}
+
+priv fn mclient_init(slot: u8) -> MClient {
+    MClient {
+        gen: slot,
+        epoch: 0u8,
+        base_val: 0u8,
+        base_seq: 0u8,
+        pulled_through: 0u8,
+        pushed_through: 0u8,
+        next_op: 1u8,
+        pending_mask: 0u8,
+        bad_mask: 0u8,
+        view_val: 0u8,
+        push_stage: 0u8,
+        push_req_lo: 0u8,
+        push_req_hi: 0u8,
+        push_resp_through: 0u8,
+        push_resp_rej: 0u8,
+        pull_stage: 0u8,
+        pull_req_since: 0u8,
+        pull_resp_seq: 0u8,
+        pull_resp_through: 0u8,
+        pull_resp_val: 0u8,
+        pull_resp_snap: false,
+        pull_dirty: false,
+        wanted_seq: 0u8,
+        push_backoff: false,
+        pull_backoff: false,
+        auth_paused: false,
+        schema_paused: false,
+        saw_schema_err: false,
+        rej_reported: 0u8,
+        rej_dup: false,
+    }
+}
+
+priv fn recompute_view(slot: u8, mut c: MClient) {
+    let v: u8 = c.base_val
+    let id: u8 = 1u8
+    while id < c.next_op {
+        if (c.pending_mask & bit_u8(id)) != 0u8 {
+            Apply.apply(op_of(slot, c.epoch, id, c.bad_mask), mut v)
+        }
+        id += 1u8
+    }
+    c.view_val = v
+}
+
+priv fn has_unpushed(c: MClient) -> bool {
+    let id: u8 = c.pushed_through + 1u8
+    while id < c.next_op {
+        if (c.pending_mask & bit_u8(id)) != 0u8 {
+            return true
+        }
+        id += 1u8
+    }
+    false
+}
+
+priv fn mc_pump(mut c: MClient) {
+    if c.auth_paused || c.schema_paused {
+        return
+    }
+    if c.push_stage == 0u8 && !c.push_backoff && has_unpushed(c) {
+        let lo: u8 = 0u8
+        let hi: u8 = 0u8
+        let id: u8 = c.pushed_through + 1u8
+        while id < c.next_op {
+            if (c.pending_mask & bit_u8(id)) != 0u8 {
+                if lo == 0u8 { lo = id }
+                hi = id
+            }
+            id += 1u8
+        }
+        c.push_stage = 1u8
+        c.push_req_lo = lo
+        c.push_req_hi = hi
+    }
+    if c.pull_stage == 0u8 && !c.pull_backoff && c.pull_dirty {
+        c.pull_dirty = false
+        c.pull_stage = 1u8
+        c.pull_req_since = c.base_seq
+    }
+}
+
+@derive(Eq, Ord, Hash, std.Show)
+priv struct MState {
+    priv srv_val: u8,
+    priv srv_seq: u8,
+    priv srv_tail_from: u8,
+    /// `srv_hist[seq]` for `seq` in `0..=6` (`srv_hist[0] == 0`).
+    priv srv_hist: [u8; 7],
+    /// `through` for `gen` in `0..4`.
+    priv srv_through: [u8; 4],
+    /// Rejected op bitmask for `gen` in `0..4`.
+    priv srv_rej: [u8; 4],
+    /// Bitmask of every `val` (`1..=12`) ever committed on the server.
+    priv srv_applied: u16,
+    priv c0: MClient,
+    priv c1: MClient,
+    priv faults_left: u8,
+    priv poke_pending: [u8; 2],
+}
+
+priv fn get_c(s: MState, slot: u8) -> MClient {
+    if slot == 0u8 { s.c0 } else { s.c1 }
+}
+
+priv fn set_c(mut s: MState, slot: u8, c: MClient) {
+    if slot == 0u8 { s.c0 = c } else { s.c1 = c }
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Show)
+priv enum MAct {
+    SubmitGood { c: u8 },
+    SubmitBad { c: u8 },
+    PushArrive { c: u8 },
+    PushDeliver { c: u8 },
+    PushFail429 { c: u8 },
+    PushFail401 { c: u8 },
+    PushFailSchema { c: u8 },
+    PushRetry { c: u8 },
+    PullArrive { c: u8 },
+    PullDeliver { c: u8 },
+    PullFail500 { c: u8 },
+    PullRetry { c: u8 },
+    DeliverPoke { c: u8 },
+    FallbackPoll { c: u8 },
+    Resume { c: u8 },
+    TruncateTail,
+    HmrRestore { c: u8 },
+    ResetClient { c: u8 },
+    DupPush { c: u8 },
+    IdleTick,
+}
+
+@derive(Copy, Eq, std.Show)
+priv struct SyncModel {
+    priv max_ops_0: u8 = 1u8,
+    priv max_ops_1: u8 = 1u8,
+    priv max_faults: u8 = 0u8,
+    priv allow_bad: bool = false,
+    priv allow_401: bool = false,
+    priv allow_429: bool = false,
+    priv allow_pull_500: bool = false,
+    priv allow_schema: bool = false,
+    priv allow_truncate: bool = false,
+    priv allow_hmr: bool = false,
+    priv allow_reset: bool = false,
+    priv allow_dup: bool = false,
+    priv sse_alive: bool = true,
+    priv allow_fallback: bool = true,
+    priv mutant: Mutant = .Baseline,
+}
+
+priv fn max_ops_for(m: SyncModel, slot: u8) -> u8 {
+    if slot == 0u8 { m.max_ops_0 } else { m.max_ops_1 }
+}
+
+priv fn is_converged(s: MState) -> bool {
+    let ok0: bool = s.c0.pending_mask == 0u8 &&
+        s.c0.base_seq == s.srv_seq &&
+        s.c0.base_val == s.srv_val &&
+        s.c0.view_val == s.srv_val &&
+        !s.c0.auth_paused &&
+        !s.c0.schema_paused
+    let ok1: bool = s.c1.pending_mask == 0u8 &&
+        s.c1.base_seq == s.srv_seq &&
+        s.c1.base_val == s.srv_val &&
+        s.c1.view_val == s.srv_val &&
+        !s.c1.auth_paused &&
+        !s.c1.schema_paused
+    ok0 && ok1
+}
+
+priv fn exec_push_on_server(mut s: MState, slot: u8, c: MClient) -> (u8, u8) {
+    let g: u64 = c.gen.to_u64()
+    let through: u8 = s.srv_through[g]
+    let rej_store: u8 = s.srv_rej[g]
+    let out_rej: u8 = 0u8
+    let prev_seq: u8 = s.srv_seq
+    let id: u8 = c.push_req_lo
+    while id <= c.push_req_hi {
+        let b: u8 = bit_u8(id)
+        if id <= through {
+            if (rej_store & b) != 0u8 {
+                out_rej = out_rej | b
+            }
+        } else if id == through + 1u8 {
+            if (c.bad_mask & b) != 0u8 {
+                rej_store = rej_store | b
+                out_rej = out_rej | b
+            } else {
+                let v: u8 = val_of(slot, c.epoch, id)
+                s.srv_val = v
+                s.srv_seq += 1u8
+                s.srv_hist[s.srv_seq.to_u64()] = v
+                s.srv_applied = s.srv_applied | (1u16 << v.to_u16())
+            }
+            through = id
+        }
+        id += 1u8
+    }
+    s.srv_through[g] = through
+    s.srv_rej[g] = rej_store
+    if s.srv_seq > prev_seq {
+        s.poke_pending[0] = s.srv_seq
+        s.poke_pending[1] = s.srv_seq
+    }
+    (through, out_rej)
+}
+
+priv fn drop_lowest_pending(slot: u8, mut c: MClient) {
+    let id: u8 = 1u8
+    while id < c.next_op {
+        let b: u8 = bit_u8(id)
+        if (c.pending_mask & b) != 0u8 {
+            c.pending_mask = c.pending_mask & (255u8 ^ b)
+            recompute_view(slot, mut c)
+            return
+        }
+        id += 1u8
+    }
+}

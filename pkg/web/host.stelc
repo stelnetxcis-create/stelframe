@@ -1,0 +1,573 @@
+/// Host-boundary Wasm dispatchers (`web.host.dispatch`, `dispatch_all`, `dispatch_bare`).
+/// Declared inside `namespace web` so `InstanceTable`, `Store`, `Reconciler`, and `ViewCore`
+/// remain strictly private to `pkg/web` in Stelc 0.0.26.
+namespace web
+
+priv enum DispatchStep {
+    Done(u64)
+    Run(Mounts)
+}
+
+priv fn dispatch_frame(mut table: InstanceTable, op: u32, arg: u32, input: [u8]) {
+    let found: Option<u64> = .None
+    for i in 0..table.islands.len() {
+        if table.islands[i].id == arg { found = .Some(i); break }
+    }
+    if found is .Some(idx) {
+        let epoch = table.islands[idx].rec.epoch
+        let st = std.mem.replace(mut table.islands[idx].store, Store.new())
+        let res = if op == web.internal.HOST_LAYOUT {
+            apply_layout_measures(mut st, table.islands[idx].rec.current, epoch, input)
+        } else {
+            let r = WireIn.new(input)
+            let dt = r.f32() ?? 0.016
+            step_springs_frame(mut st, table.islands[idx].rec.current, epoch, dt)
+        }
+        table.islands[idx].store = move st
+        table.last_out = move res
+    } else {
+        table.last_out = []
+    }
+}
+
+priv fn dispatch_begin(
+    op: u32,
+    h: u64,
+    arg: u32,
+    input: [u8],
+    mut out: [u8],
+    with_motion: bool,
+) -> DispatchStep {
+    if op == web.internal.HOST_INIT {
+        return .Done(std.hot.box_new(InstanceTable.new()))
+    }
+    let .Some(table) = std.hot.try_box_take<InstanceTable>(h) else { return .Done(0u64) }
+
+    if op == web.internal.HOST_READ {
+        let n = copy_last_out(table.last_out, mut out)
+        if n <= out.len() { table.last_out = [] }
+        let _ = std.hot.try_box_put<InstanceTable>(h, move table)
+        return .Done(n)
+    }
+
+    if op == web.internal.HOST_FRAME || op == web.internal.HOST_LAYOUT {
+        if !with_motion {
+            table.last_out = []
+            let _ = std.hot.try_box_put<InstanceTable>(h, move table)
+            return .Done(0u64)
+        }
+        if op == web.internal.HOST_LAYOUT || !island_has_tick(table, arg) {
+            dispatch_frame(mut table, op, arg, input)
+            let n = copy_last_out(table.last_out, mut out)
+            let _ = std.hot.try_box_put<InstanceTable>(h, move table)
+            return .Done(n)
+        }
+    }
+
+    let target_name = if op == web.internal.HOST_OPEN || op == web.internal.HOST_RESTORE {
+        let r = WireIn.new(input)
+        r.str() ?? ""
+    } else {
+        let name = ""
+        for i in 0..table.islands.len() {
+            if table.islands[i].id == arg {
+                name = table.islands[i].part_name.clone()
+                break
+            }
+        }
+        name
+    }
+
+    table.last_out = []
+    .Run(Mounts {
+        op,
+        arg,
+        target_name,
+        input: input.to_vec(),
+        table: move table,
+        handled: false,
+    })
+}
+
+priv fn dispatch_end(h: u64, move m: Mounts, mut out: [u8]) -> u64 {
+    let Mounts { table: done_table, .. } = m
+    let n = copy_last_out(done_table.last_out, mut out)
+    if n <= out.len() { done_table.last_out = [] }
+    let _ = std.hot.try_box_put<InstanceTable>(h, move done_table)
+    n
+}
+
+priv fn flush_pending_mount<S: std.Storable, M: std.Storable, P>(
+    mut entry: MountEntry,
+    app: App<S, M, P>,
+) -> bool {
+    let .Some(env) = std.mem.replace(mut entry.pending_mount, .None) else { return false }
+    let .Some(state) = std.hot.try_box_take<S>(entry.state_box) else { return false }
+    let store = std.mem.replace(mut entry.store, Store.new())
+    let pending = std.mem.replace(mut entry.pending_cmds, [])
+    run_on_mount(app, mut state, mut store, mut pending, env)
+    entry.store = move store
+    entry.pending_cmds = move pending
+    let _ = std.hot.try_box_put<S>(entry.state_box, move state)
+    entry.dirty = true
+    true
+}
+
+priv fn run_adopt<S: std.Storable, M: std.Storable, P>(
+    mut entry: MountEntry,
+    app: App<S, M, P>,
+) -> Vec<u8> {
+    let out = run_commit(mut entry, app, true)
+    if flush_pending_mount(mut entry, app) && out.len() >= 8u64 {
+        out[6u64] = out[6u64] | web.internal.FLAG_POST_MOUNT.to_u8()
+    }
+    out
+}
+
+priv fn run_host_commit<S: std.Storable, M: std.Storable, P>(
+    mut entry: MountEntry,
+    app: App<S, M, P>,
+    input: [u8],
+) -> Vec<u8> {
+    if !input.is_empty() && input[0u64] == 1u8 {
+        entry.rec.force_clear = true
+    }
+    let _ = flush_pending_mount(mut entry, app)
+    run_commit(mut entry, app, false)
+}
+
+/// Registers an `App` inside `web.host.dispatch_all_prod` (or `dispatch_prod`) without HMR
+/// `HOST_SNAPSHOT`/`HOST_RESTORE`, so `S` does not need `Wire` and snapshot code is dropped under `--lto full`.
+pub fn Mounts.mount_prod<S: std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
+    mut b: Mounts,
+    app: App<S, M, P>,
+) {
+    if b.handled || app.name != b.target_name { return }
+    b.handled = true
+
+    if b.op == web.internal.HOST_OPEN {
+        let r = WireIn.new(b.input)
+        let _name = r.str() ?? ""
+        let reduced = (r.u8() ?? 0u8) == 1u8
+        let prop_bytes = r.bytes() ?? []
+        let props: P = if prop_bytes.is_empty() {
+            Default.default<P>()
+        } else {
+            decode<P>(prop_bytes) ?? Default.default<P>()
+        }
+        let .Some(state) = make_initial(app, move props) else { return }
+        let store = Store.new()
+        store.reduced_motion = reduced
+        let pending_mount: Option<Env> = if app.mount_fn is .Some(_) {
+            .Some(decode_env(mut r, reduced))
+        } else {
+            .None
+        }
+        b.table.islands.push(MountEntry {
+            id: b.arg,
+            part_name: app.name.clone(),
+            state_box: std.hot.box_new(move state),
+            store: move store,
+            rec: Reconciler.new(),
+            ops: OpBuffer.new(),
+            pending_cmds: [],
+            dirty: true,
+            has_tick: app.tick_fn is .Some(_),
+            tick_active: app.tick_fn is .Some(_),
+            restore_status: .None,
+            pending_mount: move pending_mount,
+        })
+        b.table.last_out = [1u8]
+        return
+    }
+
+    let .Some(idx) = find_island(b.table, b.arg) else { return }
+    if b.op == web.internal.HOST_ADOPT {
+        b.table.last_out = run_adopt(mut b.table.islands[idx], app)
+    } else if b.op == web.internal.HOST_COMMIT {
+        b.table.last_out = run_host_commit(mut b.table.islands[idx], app, b.input)
+    } else if b.op == web.internal.HOST_EVENT {
+        b.table.last_out = run_event(mut b.table.islands[idx], app, std.mem.take(mut b.input))
+    } else if b.op == web.internal.HOST_FRAME {
+        if app.tick_fn is .Some(tf) && app.tick_hooks is .Some(th) {
+            let sbox = b.table.islands[idx].state_box
+            if std.hot.try_box_take<S>(sbox) is .Some(state) {
+                let ff = th.frame
+                let out: Vec<u8> = []
+                ff(mut b.table.islands[idx], mut state, tf, b.input, mut out)
+                b.table.last_out = move out
+                let _ = std.hot.try_box_put<S>(sbox, move state)
+            }
+        }
+    } else if b.op == web.internal.HOST_CLOSE {
+        if app.tick_hooks is .Some(th) { let df = th.drop_cells; df(mut b.table.islands[idx].store) }
+        let sbox = b.table.islands[idx].state_box
+        let _ = std.hot.try_box_drop<S>(sbox)
+        let _ = b.table.islands.remove(idx) catch { NotFound => return }
+        b.table.last_out = []
+    }
+}
+
+/// Dispatches one host call for a single `App` with full HMR, motion, and network support.
+/// Calls `Mounts.mount` directly (without capturing `app` in a closure) so `--lto full`
+/// can constant-propagate unset `App` hooks.
+pub fn web.host.dispatch<S: Wire + std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
+    app: App<S, M, P>,
+    op: u32,
+    h: u64,
+    arg: u32,
+    input: [u8],
+    mut out: [u8],
+) -> u64 {
+    match dispatch_begin(op, h, arg, input, mut out, true) {
+        .Done(n) => n,
+        .Run(m) => {
+            m.mount(app)
+            dispatch_end(h, move m, mut out)
+        },
+    }
+}
+
+/// Production single-`App` dispatcher that omits HMR `HOST_SNAPSHOT`/`HOST_RESTORE`
+/// (dropping `State`'s `Wire` codec and tree/store snapshot code under `--lto full`)
+/// and keeps `HOST_FRAME`/`HOST_LAYOUT` spring stepping opt-in via the trailing `motion` flag (`true`).
+pub fn web.host.dispatch_prod<S: std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
+    app: App<S, M, P>,
+    op: u32,
+    h: u64,
+    arg: u32,
+    input: [u8],
+    mut out: [u8],
+    motion: bool = false,
+) -> u64 {
+    match dispatch_begin(op, h, arg, input, mut out, motion) {
+        .Done(n) => n,
+        .Run(m) => {
+            m.mount_prod(app)
+            dispatch_end(h, move m, mut out)
+        },
+    }
+}
+
+/// Dispatches one host call across multiple apps registered with `Mounts.mount`.
+pub fn web.host.dispatch_all(
+    mounts: fn(mut Mounts) -> (),
+    op: u32,
+    h: u64,
+    arg: u32,
+    input: [u8],
+    mut out: [u8],
+) -> u64 {
+    match dispatch_begin(op, h, arg, input, mut out, true) {
+        .Done(n) => n,
+        .Run(m) => {
+            mounts(mut m)
+            dispatch_end(h, move m, mut out)
+        },
+    }
+}
+
+/// Production multi-`App` dispatcher for islands registered with `Mounts.mount_prod`.
+/// Keeps `HOST_FRAME`/`HOST_LAYOUT` spring stepping opt-in via the trailing `motion` flag (`true`).
+pub fn web.host.dispatch_all_prod(
+    mounts: fn(mut Mounts) -> (),
+    op: u32,
+    h: u64,
+    arg: u32,
+    input: [u8],
+    mut out: [u8],
+    motion: bool = false,
+) -> u64 {
+    match dispatch_begin(op, h, arg, input, mut out, motion) {
+        .Done(n) => n,
+        .Run(m) => {
+            mounts(mut m)
+            dispatch_end(h, move m, mut out)
+        },
+    }
+}
+
+/// Decoded inbound `HOST_EVENT` frame; every required field is validated before touching state.
+priv enum InEvent {
+    Dom { ev_code: u8, handler_id: u64, payload: Vec<u8> }
+    Fetch { raw_id: u64, payload: Vec<u8> }
+    Sse { key: str, payload: Vec<u8> }
+    Timer { key: str }
+    Route { path: str }
+    Shortcut { id: str, payload: Vec<u8> }
+    Visible { on: bool }
+    Online { on: bool }
+    Host { kind: u8, key: str, payload: Vec<u8> }
+}
+
+priv fn decode_dom_event(move r: WireIn) -> (u8, u64, Vec<u8>) fails { WireError } {
+    let _epoch = r.u32()?
+    let ev_code = r.u8()?
+    let handler_id = r.u64()?
+    let payload = wire_last_bytes(move r)?
+    (ev_code, handler_id, move payload)
+}
+
+priv fn decode_in_event(move input: Vec<u8>) -> InEvent fails { WireError } {
+    let r = WireIn.from_vec(move input)
+    let kind = r.u8()?
+    if kind == web.internal.IN_DOM {
+        let (ev_code, handler_id, payload) = decode_dom_event(move r)?
+        .Dom { ev_code, handler_id, payload: move payload }
+    } else if kind == web.internal.IN_FETCH {
+        let raw_id = r.u64()?
+        let payload = wire_last_bytes(move r)?
+        .Fetch { raw_id, payload: move payload }
+    } else if kind == web.internal.IN_SSE {
+        let key = r.str()?
+        let payload = wire_last_bytes(move r)?
+        .Sse { key: move key, payload: move payload }
+    } else if kind == web.internal.IN_TIMER {
+        .Timer { key: r.str()? }
+    } else if kind == web.internal.IN_ROUTE {
+        .Route { path: r.str()? }
+    } else if kind == web.internal.IN_SHORTCUT {
+        let id = r.str()?
+        let payload = wire_last_bytes(move r)?
+        .Shortcut { id: move id, payload: move payload }
+    } else if kind == web.internal.IN_VISIBLE {
+        .Visible { on: r.bool()? }
+    } else if kind == web.internal.IN_ONLINE {
+        .Online { on: r.bool()? }
+    } else if kind == web.internal.IN_HOST {
+        let hk = r.u8()?
+        let key = r.str()?
+        let payload = wire_last_bytes(move r)?
+        .Host { kind: hk, key: move key, payload: move payload }
+    } else {
+        fail .BadTag
+    }
+}
+
+/// Persistent `std.hot` state for `web.host.dispatch_bare` (no `fn` pointers).
+priv struct BareEntry<S> {
+    pub state: Option<S>
+    pub store: Store
+    pub rec: Reconciler
+    pub ops: OpBuffer
+    pub pending_focus: Vec<u64>
+    pub pending_mount: Option<Env>
+    pub last_out: Vec<u8>
+}
+
+priv fn bare_entry_new<S>() -> BareEntry<S> {
+    BareEntry<S> {
+        state: .None,
+        store: Store.new(),
+        rec: Reconciler.new(),
+        ops: OpBuffer.new(),
+        pending_focus: [],
+        pending_mount: .None,
+        last_out: [],
+    }
+}
+
+priv fn bare_take_focus(mut pending: Vec<u64>, host: [HostCmd]) {
+    for i in 0..host.len() {
+        if host[i].kind == 3u8 { pending.push(host[i].id) }
+    }
+}
+
+priv fn bare_drain<S: std.Storable, M: std.Storable>(
+    on_fn: fn(mut S, move M, mut Cmds<M>) -> (),
+    part: str,
+    mut st: S,
+    mut store: Store,
+    mut pending_focus: Vec<u64>,
+    move initial: Vec<M>,
+    init_skip: bool,
+) -> bool {
+    let queue = move initial
+    let skip = init_skip
+    let rounds: u32 = 0u32
+    while !queue.is_empty() && rounds < 16u32 {
+        rounds += 1u32
+        let batch = move queue
+        queue = []
+        for msg in move batch {
+            let cmds = Cmds.new<M>()
+            on_fn(mut st, move msg, mut cmds)
+            let Cmds { queued, host, skip: cskip, .. } = cmds
+            if !cskip { skip = false }
+            bare_take_focus(mut pending_focus, host)
+            for qm in move queued { queue.push(move qm) }
+        }
+    }
+    if !queue.is_empty() {
+        Store.push_fault(mut store, "Cmds.send exceeded 16 rounds; remaining messages dropped", part)
+    }
+    skip
+}
+
+priv fn bare_flush_mount<S: std.Storable, M: std.Storable, P>(
+    mut e: BareEntry<S>,
+    app: App<S, M, P>,
+    mut st: S,
+) -> bool {
+    let .Some(env) = std.mem.replace(mut e.pending_mount, .None) else { return false }
+    let .Some(mf) = app.mount_fn else { return false }
+    let cmds = Cmds.new<M>()
+    mf(mut st, env, mut cmds)
+    let Cmds { queued, host, .. } = cmds
+    bare_take_focus(mut e.pending_focus, host)
+    if !queued.is_empty() {
+        let _ = bare_drain(app.on, app.name, mut st, mut e.store, mut e.pending_focus, move queued, false)
+    }
+    true
+}
+
+priv fn bare_commit<S, M, P>(mut e: BareEntry<S>, app: App<S, M, P>, state: S, adopt: bool) {
+    let store = std.mem.replace(mut e.store, Store.new())
+    let spare = Reconciler.take_spare(mut e.rec)
+    let rc = ViewCore.new_render_with(move store, move spare, MemoStore.new(), false)
+    rc.memo_cache = false
+    let v = view_from_core<M>(move rc)
+    let draw_fn = app.draw
+    draw_fn(state, mut v)
+    let View { core, routed: _ } = v
+    let ViewCore { tree, store: next_store, .. } = core
+    let ops = std.mem.replace(mut e.ops, OpBuffer.new())
+    if adopt {
+        Reconciler.adopt_bare(mut e.rec, move tree, mut ops)
+    } else {
+        Reconciler.commit_bare(mut e.rec, move tree, mut ops)
+    }
+    for i in 0..e.pending_focus.len() {
+        ops.cmd_focus(e.pending_focus[i])
+    }
+    e.pending_focus.clear()
+    next_store.hydrated = true
+    e.store = move next_store
+    e.last_out = ops.encode()
+    e.ops = move ops
+}
+
+/// Minimal single-`App` dispatcher supporting `init`, `on_mount`, DOM events, `Cmds.send`,
+/// `Cmds.focus`, and `Cmds.skip_draw`. Omits HMR snapshot/restore, motion, subscriptions
+/// (timers/SSE/routes/shortcuts), network (`fetch`/`abort`), `navigate`, `canvas2d`/`gpu`/`audio`,
+/// `OP_CLONE_SEQ` template cloning, and `View.memo` subtree caching (rendering `View.memo` inline
+/// under the same scope) so `--lto full` can drop unused code. Records a `Fault` on `HOST_OPEN`
+/// (while still mounting the island) when `app` registers `App.listen`; use `dispatch` or
+/// `dispatch_prod` when subscriptions are needed.
+pub fn web.host.dispatch_bare<S: std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
+    app: App<S, M, P>,
+    op: u32,
+    h: u64,
+    _arg: u32,
+    input: [u8],
+    mut out: [u8],
+) -> u64 {
+    dispatch_bare_impl(app, op, h, input, mut out)
+}
+
+priv fn dispatch_bare_impl<S: std.Storable, M: std.Storable, P: Wire + Default + std.Storable>(
+    app: App<S, M, P>,
+    op: u32,
+    h: u64,
+    input: [u8],
+    mut out: [u8],
+) -> u64 {
+    if op == web.internal.HOST_INIT {
+        return std.hot.box_new(bare_entry_new<S>())
+    }
+    let .Some(e) = std.hot.try_box_take<BareEntry<S>>(h) else { return 0u64 }
+    if op == web.internal.HOST_READ {
+        let n = copy_last_out(e.last_out, mut out)
+        if n <= out.len() { e.last_out = [] }
+        let _ = std.hot.try_box_put<BareEntry<S>>(h, move e)
+        return n
+    }
+    if op == web.internal.HOST_CLOSE {
+        // The JS host reuses closed handles, so the next `HOST_OPEN` must not see this island's tree.
+        let _ = std.hot.try_box_put<BareEntry<S>>(h, bare_entry_new<S>())
+        return 0u64
+    }
+    if op == web.internal.HOST_OPEN {
+        if app.listen_fn is .Some(_) {
+            Store.push_fault(mut e.store, "dispatch_bare does not support App.listen; use dispatch or dispatch_prod", app.name)
+        }
+        let r = WireIn.new(input)
+        let _name = r.bytes() ?? []
+        let reduced = (r.u8() ?? 0u8) == 1u8
+        let pb = r.bytes() ?? []
+        let props: P = if pb.is_empty() { Default.default<P>() } else { decode<P>(pb) ?? Default.default<P>() }
+        let st_opt: Option<S> = if app.init_fn is .Some(f) {
+            .Some(f(move props))
+        } else if app.default_fn is .Some(f) {
+            .Some(f())
+        } else {
+            .None
+        }
+        if move st_opt is .Some(st) {
+            e.pending_mount = if app.mount_fn is .Some(_) {
+                .Some(decode_env(mut r, reduced))
+            } else {
+                .None
+            }
+            e.state = .Some(move st)
+        } else {
+            e.pending_mount = .None
+            e.state = .None
+        }
+        e.last_out = [1u8]
+    } else if op == web.internal.HOST_ADOPT || op == web.internal.HOST_COMMIT {
+        let is_adopt = op == web.internal.HOST_ADOPT
+        if !is_adopt && !input.is_empty() && input[0u64] == 1u8 {
+            e.rec.force_clear = true
+        }
+        if std.mem.replace(mut e.state, .None) is .Some(st) {
+            if !is_adopt {
+                let _ = bare_flush_mount(mut e, app, mut st)
+            }
+            bare_commit(mut e, app, st, is_adopt)
+            if is_adopt && bare_flush_mount(mut e, app, mut st) && e.last_out.len() >= 8u64 {
+                e.last_out[6u64] = e.last_out[6u64] | web.internal.FLAG_POST_MOUNT.to_u8()
+            }
+            e.state = .Some(move st)
+        }
+    } else if op == web.internal.HOST_EVENT {
+        e.last_out = []
+        let r = WireIn.new(input)
+        let decoded: Result<(u8, u64, Vec<u8>), WireError> = try {
+            if r.u8()? != web.internal.IN_DOM { fail WireError.BadTag }
+            decode_dom_event(move r)?
+        }
+        if move decoded is .Ok((ev_code, handler_id, pl)) {
+            if std.mem.replace(mut e.state, .None) is .Some(st) {
+                let store = std.mem.replace(mut e.store, Store.new())
+                let rc = ViewCore.new_route(
+                    move store, .Dom { handler_id, ev_code }, move pl,
+                )
+                rc.memo_cache = false
+                let v = view_from_core<M>(move rc)
+                let draw_fn = app.draw
+                draw_fn(st, mut v)
+                let View { core, routed } = v
+                let ViewCore { store: rs, local_dirty, .. } = core
+                e.store = move rs
+                if !routed.is_empty() || local_dirty {
+                    let skip = bare_drain(app.on, app.name, mut st, mut e.store, mut e.pending_focus, move routed, !local_dirty)
+                    if !skip || !e.pending_focus.is_empty() {
+                        bare_commit(mut e, app, st, false)
+                    } else {
+                        e.last_out = []
+                    }
+                } else {
+                    e.last_out = []
+                }
+                e.state = .Some(move st)
+            }
+        }
+    } else {
+        e.last_out = []
+    }
+    let n = copy_last_out(e.last_out, mut out)
+    if n <= out.len() { e.last_out = [] }
+    let _ = std.hot.try_box_put<BareEntry<S>>(h, move e)
+    n
+}

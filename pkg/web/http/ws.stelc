@@ -1,0 +1,129 @@
+/// Server-side WebSocket upgrade and origin-validation helpers over `pkg/http`.
+///
+/// Browsers do not enforce the same-origin policy on WebSocket handshakes, so always call
+/// `check_ws_origin` (or `ws_upgrade`) before accepting an upgrade to prevent cross-site
+/// WebSocket hijacking (CSWSH). Frame encoding/decoding lives directly in `pkg/http`
+/// (`http.ws_encode_frame`, `http.ws_decode_frame`, `http.WsFrame`).
+namespace web.http
+
+priv fn header_has_token_ci(value: str, want: str) -> bool {
+    if value.is_empty() { return false }
+    let parts = value.split(",")
+    for i in 0..parts.len() {
+        if web.eq_ci(parts[i].trim(), want) { return true }
+    }
+    false
+}
+
+priv fn header_has_token_exact(value: str, want: str) -> bool {
+    if value.is_empty() { return false }
+    let parts = value.split(",")
+    for i in 0..parts.len() {
+        if parts[i].trim() == want { return true }
+    }
+    false
+}
+
+/// Returns `true` when `req` is a valid RFC 6455 WebSocket upgrade request
+/// (`GET`, `Upgrade: websocket`, `Connection` containing `upgrade`, `Sec-WebSocket-Version: 13`,
+/// and a canonical 24-character base64 `Sec-WebSocket-Key` encoding 16 octets).
+pub fn is_ws_upgrade(req: http.Request) -> bool {
+    if !(req.method() is .Get) { return false }
+    let up = (req.header("Upgrade") ?? "").trim()
+    if !web.eq_ci(up, "websocket") { return false }
+    let conn = req.header("Connection") ?? ""
+    if !header_has_token_ci(conn, "upgrade") { return false }
+    let ver = (req.header("Sec-WebSocket-Version") ?? "").trim()
+    if ver != "13" { return false }
+    let key = req.header("Sec-WebSocket-Key") ?? ""
+    !http.websocket_accept_key(key).is_empty()
+}
+
+/// Validates the `Origin` of a WebSocket upgrade request.
+///
+/// Fails closed when `Origin` is missing or empty. When `allowed_origin` is non-empty, matches
+/// `Origin` directly (trimmed, trailing `/` stripped, exact match) against comma-separated
+/// non-empty, non-slash-only entries without rejecting `Sec-Fetch-Site: same-site` or
+/// `cross-site`, so an explicitly allowed origin such as `https://app.example` can connect to
+/// `wss://api.example`; a non-empty `allowed_origin` with no valid entry fails closed. When
+/// `allowed_origin` is empty, delegates to `check_csrf` (checking `Sec-Fetch-Site` and comparing
+/// `Origin` against `Host`, or `X-Forwarded-Host` when `trust_forwarded_host` is true).
+///
+/// Pass an explicit `allowed_origin` in production, since an empty `allowed_origin` compares
+/// against `Host`.
+pub fn check_ws_origin(req: http.Request, allowed_origin: str = "", trust_forwarded_host: bool = false) -> bool {
+    let origin = (req.header("Origin") ?? "").trim()
+    if origin.is_empty() { return false }
+    if !allowed_origin.is_empty() {
+        let parts = allowed_origin.split(",")
+        for i in 0..parts.len() {
+            let entry = parts[i].trim()
+            if entry.is_empty() || !has_non_slash(entry) { continue }
+            if web.check_csrf(origin, "", entry) { return true }
+        }
+        return false
+    }
+    check_csrf(req, "", trust_forwarded_host)
+}
+
+/// Builds a non-cached HTTP rejection response for a refused WebSocket upgrade.
+/// Adds `Upgrade: websocket` and `Sec-WebSocket-Version: 13` when `status == 426`.
+pub fn ws_reject_response(status: u16, message: str = "") -> http.Response {
+    let resp = if message.is_empty() {
+        http.Response.status(status)
+    } else {
+        http.Response.text(status, message.clone())
+    }
+    let resp = resp
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+    if status == 426u16 {
+        return resp
+            .with_header("Upgrade", "websocket")
+            .with_header("Sec-WebSocket-Version", "13")
+    }
+    resp
+}
+
+/// Validates an RFC 6455 upgrade request and its `Origin`, returning `http.Outcome.Upgrade`
+/// with a `101 Switching Protocols` head (including `Sec-WebSocket-Accept` and, when `protocol`
+/// is non-empty and offered by the client, `Sec-WebSocket-Protocol`), or a `426`/`403`/`400` reply.
+///
+/// Pass an explicit `allowed_origin` in production, since an empty `allowed_origin` compares
+/// against `Host`.
+///
+/// Note: `pkg/http` executes `Outcome.Upgrade` on plaintext `Exchange` connections (e.g. behind a
+/// TLS-terminating proxy) and answers `501` on direct TLS or from a `WorkerHandler`.
+pub fn ws_upgrade(
+    req: http.Request,
+    allowed_origin: str = "",
+    trust_forwarded_host: bool = false,
+    protocol: str = "",
+) -> http.Outcome {
+    if !is_ws_upgrade(req) {
+        return .Reply(ws_reject_response(426u16, "WebSocket upgrade required"))
+    }
+    if !check_ws_origin(req, allowed_origin, trust_forwarded_host) {
+        return .Reply(ws_reject_response(403u16, "Forbidden origin"))
+    }
+    let accept = http.websocket_accept_key(req.header("Sec-WebSocket-Key") ?? "")
+    let head = http.ResponseHead.new(101u16)
+    let .Ok(head) = try {
+        let h = head
+            .with_header("Upgrade", "websocket")?
+            .with_header("Connection", "Upgrade")?
+            .with_header("Sec-WebSocket-Accept", accept)?
+        if !protocol.is_empty() {
+            let offered = req.header("Sec-WebSocket-Protocol") ?? ""
+            if !header_has_token_exact(offered, protocol) {
+                return .Reply(ws_reject_response(400u16, "Unsupported WebSocket subprotocol"))
+            }
+            h.with_header("Sec-WebSocket-Protocol", protocol)?
+        } else {
+            h
+        }
+    } else {
+        return .Reply(ws_reject_response(400u16, "Invalid WebSocket headers"))
+    }
+    http.Outcome.Upgrade { head, flight: http.FlightId.new(0u64) }
+}

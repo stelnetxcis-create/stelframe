@@ -1,0 +1,308 @@
+/// Unit tests for `web.http` auth helpers.
+namespace web.http
+
+priv fn parse_req(raw: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 4096u64) {
+        .Whole { req } => .Some(http.Request.from_wire(req, move rx)),
+        _ => .None,
+    }
+}
+
+test "extract_credential enforces strict Bearer-before-cookie precedence" {
+    let .Some(r_both) = parse_req(
+        "GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: bearer tok_abc\r\nCookie: __Host-bw_session=sess_123\r\n\r\n",
+    ) else { assert false; return }
+    assert extract_credential(r_both) == .Bearer("tok_abc")
+
+    let .Some(r_empty_b) = parse_req(
+        "GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer   \r\nCookie: __Host-bw_session=sess_123\r\n\r\n",
+    ) else { assert false; return }
+    assert extract_credential(r_empty_b) == .MalformedBearer
+
+    let .Some(r_space_b) = parse_req(
+        "GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer a b\r\nCookie: __Host-bw_session=sess_123\r\n\r\n",
+    ) else { assert false; return }
+    assert extract_credential(r_space_b) == .MalformedBearer
+
+    let .Some(r_basic) = parse_req(
+        "GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: Basic dXNlcjpwYXNz\r\nCookie: __Host-bw_session=sess_123\r\n\r\n",
+    ) else { assert false; return }
+    assert extract_credential(r_basic) == .MalformedBearer
+
+    let .Some(r_dup) = parse_req(
+        "GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer tok_a\r\nX-Other: 1\r\nauthorization: Bearer tok_b\r\nCookie: __Host-bw_session=sess_123\r\n\r\n",
+    ) else { assert false; return }
+    assert extract_credential(r_dup) == .MalformedBearer
+
+    let .Some(r_cookie) = parse_req(
+        "GET / HTTP/1.1\r\nHost: example.com\r\nCookie: other=1; __Host-bw_session=sess_123; bw_session=dev_456\r\n\r\n",
+    ) else { assert false; return }
+    assert extract_credential(r_cookie) == .Cookie("sess_123")
+    assert extract_credential(r_cookie, "bw_session") == .Cookie("dev_456")
+    assert extract_credential(r_cookie, "missing") == .None
+
+    let .Some(r_none) = parse_req("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false
+        return
+    }
+    assert extract_credential(r_none) == .None
+}
+
+test "session_cookie_header and clear_session_cookie_header always set HttpOnly" {
+    let set_hdr = session_cookie_header("sess_abc")
+    assert set_hdr == .Some("__Host-bw_session=sess_abc; Path=/; Max-Age=604800; SameSite=Lax; Secure; HttpOnly")
+
+    let clr_hdr = clear_session_cookie_header()
+    assert clr_hdr == .Some("__Host-bw_session=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly")
+
+    // Local HTTP dev uses an explicit non-__Host- cookie name with secure: false.
+    let dev_hdr = session_cookie_header("sess_dev", SessionCookieOptions { name: "bw_session", secure: false })
+    assert dev_hdr == .Some("bw_session=sess_dev; Path=/; Max-Age=604800; SameSite=Lax; HttpOnly")
+
+    // Rejects header injection, invalid name/path, SameSite=None without Secure, and invalid __Host-.
+    assert session_cookie_header("bad;val") == .None
+    assert session_cookie_header("ok", SessionCookieOptions { name: "bad name" }) == .None
+    assert session_cookie_header("ok", SessionCookieOptions { name: "bw_session", path: "no-slash" }) == .None
+    assert session_cookie_header("ok", SessionCookieOptions { name: "bw_session", secure: false, same_site: .None }) == .None
+    assert session_cookie_header("ok", SessionCookieOptions { secure: false }) == .None
+    assert session_cookie_header("ok", SessionCookieOptions { path: "/app" }) == .None
+    assert clear_session_cookie_header(SessionCookieOptions { secure: false }) == .None
+    assert clear_session_cookie_header(SessionCookieOptions { path: "/app" }) == .None
+}
+
+test "check_mutation_csrf handles safe methods, bearer, login CSRF, origin, and require_json" {
+    let opts = CsrfOptions { allowed_origin: "https://example.com" }
+    let json_opts = CsrfOptions { allowed_origin: "https://example.com", require_json: true }
+
+    let .Some(r_get) = parse_req("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false
+        return
+    }
+    assert check_mutation_csrf(r_get, .Cookie("s"), json_opts)
+    assert check_mutation_csrf(r_get, .None, json_opts)
+
+    let .Some(r_post_no_origin) = parse_req("POST / HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+        assert false
+        return
+    }
+    assert check_mutation_csrf(r_post_no_origin, .Bearer("tok_abc"), json_opts)
+    assert !check_mutation_csrf(r_post_no_origin, .None)
+    assert !check_mutation_csrf(r_post_no_origin, .None, opts)
+    assert !check_mutation_csrf(r_post_no_origin, .Cookie("s"), opts)
+    assert !check_mutation_csrf(r_post_no_origin, .MalformedBearer, opts)
+
+    let .Some(r_post_json) = parse_req(
+        "POST / HTTP/1.1\r\nHost: example.com\r\nOrigin: https://example.com\r\nContent-Type: Application/JSON; charset=utf-8\r\n\r\n",
+    ) else { assert false; return }
+    assert check_mutation_csrf(r_post_json, .Cookie("s"), json_opts)
+    assert check_mutation_csrf(r_post_json, .None, json_opts)
+
+    let .Some(r_post_form) = parse_req(
+        "POST / HTTP/1.1\r\nHost: example.com\r\nOrigin: https://example.com\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n",
+    ) else { assert false; return }
+    assert !check_mutation_csrf(r_post_form, .Cookie("s"), json_opts)
+    assert check_mutation_csrf(r_post_form, .Cookie("s"), opts)
+
+    let .Some(r_post_jsonp) = parse_req(
+        "POST / HTTP/1.1\r\nHost: example.com\r\nOrigin: https://example.com\r\nContent-Type: application/jsonp\r\n\r\n",
+    ) else { assert false; return }
+    assert !check_mutation_csrf(r_post_jsonp, .Cookie("s"), json_opts)
+}
+
+test "auth_error_response sets status, JSON body, and security headers" {
+    let r401 = auth_error_response(.Unauthenticated)
+    assert r401.status == 401u16
+    assert r401.header("Cache-Control") == .Some("no-store")
+    assert r401.header("X-Content-Type-Options") == .Some("nosniff")
+    assert r401.header("WWW-Authenticate") == .Some("Bearer")
+    assert std.bytes.eq(r401.body.as_bytes(), "{\"error\":\"unauthenticated\"}")
+
+    let r_pw = auth_error_response(.InvalidPassword)
+    assert r_pw.status == 401u16
+    assert r_pw.header("WWW-Authenticate") == .None
+
+    let r403 = auth_error_response(.CsrfRejected)
+    assert r403.status == 403u16
+    assert r403.header("WWW-Authenticate") == .None
+    assert std.bytes.eq(r403.body.as_bytes(), "{\"error\":\"csrf_rejected\"}")
+
+    let r500 = auth_error_response(.PasswordHashFailed)
+    assert r500.status == 500u16
+    assert r500.header("WWW-Authenticate") == .None
+    assert std.bytes.eq(r500.body.as_bytes(), "{\"error\":\"password_hash_failed\"}")
+}
+
+priv layer FixedClockMs(ms: i64): std.sys.Clock {
+    fn now() -> u64 { 0u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ms * 1_000_000i64 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn auth_entropy(seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        out.push(seed.wrapping_add(i.to_u8()))
+    }
+    out
+}
+
+priv layer AuthRequireApp: http.App needs { web.auth.Store, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/me", 1u32)?
+        b.add(.Post, "/write", 2u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        let opts = RequireOptions { csrf: CsrfOptions { allowed_origin: "https://example.com" } }
+        let scope = if req.route_id() == 2u32 { "todos:write" } else { "" }
+        let user = require(req, scope, opts) catch { e => return auth_error_response(e) }
+        http.Response.ok(user.user_id)
+    }
+}
+
+test "require and require_at enforce credential precedence, CSRF, expiry, and scope" {
+    let sess_tok = web.auth.mint_token(auth_entropy(1u8), .{ prefix: "sess_" })?
+    let exp_tok = web.auth.mint_token(auth_entropy(2u8), .{ prefix: "sess_" })?
+    let api_tok = web.auth.mint_token(auth_entropy(3u8), .{ prefix: "pat_" })?
+    let opts = RequireOptions { csrf: CsrfOptions { allowed_origin: "https://example.com" } }
+
+    provide { web.auth.Store.Memory, FixedClockMs(2000i64) } {
+        web.auth.Store.put_session(.{
+            id: "s1",
+            user_id: "alice",
+            token_hash: sess_tok.hash_hex.clone(),
+            scopes: ["todos:read"],
+            created_at_ms: 1000i64,
+            expires_at_ms: 5000i64,
+        })?
+        web.auth.Store.put_session(.{
+            id: "s_exp",
+            user_id: "alice",
+            token_hash: exp_tok.hash_hex.clone(),
+            scopes: ["todos:read"],
+            created_at_ms: 1000i64,
+            expires_at_ms: 2000i64,
+        })?
+        web.auth.Store.put_token(.{
+            id: "t1",
+            user_id: "bot",
+            name: "ci",
+            preview: api_tok.preview.clone(),
+            token_hash: api_tok.hash_hex.clone(),
+            scopes: ["todos:read", "todos:write"],
+            created_at_ms: 1000i64,
+        })?
+
+        // Valid cookie GET succeeds and honors matching/missing scope.
+        let .Some(r_get) = parse_req(
+            "GET /me HTTP/1.1\r\nHost: example.com\r\nCookie: __Host-bw_session=${sess_tok.raw}\r\n\r\n",
+        ) else { assert false; return }
+        let p_get = require(r_get, "", opts)?
+        assert p_get.user_id == "alice" && p_get.via_cookie
+        let p_scoped = require(r_get, "todos:read", opts)?
+        assert p_scoped.user_id == "alice"
+        let r_missing_scope: Result<web.auth.Principal, web.auth.Error> =
+            try { require(r_get, "todos:write", opts)? }
+        assert r_missing_scope == .Err(.Forbidden)
+
+        // Cookie POST without Origin fails CSRF; with valid Origin succeeds.
+        let .Some(r_post_no_orig) = parse_req(
+            "POST /items HTTP/1.1\r\nHost: example.com\r\nCookie: __Host-bw_session=${sess_tok.raw}\r\n\r\n",
+        ) else { assert false; return }
+        let csrf_res: Result<web.auth.Principal, web.auth.Error> =
+            try { require(r_post_no_orig, "", opts)? }
+        assert csrf_res == .Err(.CsrfRejected)
+
+        let .Some(r_post_ok) = parse_req(
+            "POST /items HTTP/1.1\r\nHost: example.com\r\nOrigin: https://example.com\r\nCookie: __Host-bw_session=${sess_tok.raw}\r\n\r\n",
+        ) else { assert false; return }
+        let p_post = require(r_post_ok, "todos:read", opts)?
+        assert p_post.user_id == "alice" && p_post.via_cookie
+
+        // require_json option rejects non-JSON cookie POST.
+        let json_opts = RequireOptions {
+            csrf: CsrfOptions { allowed_origin: "https://example.com", require_json: true },
+        }
+        let no_json_res: Result<web.auth.Principal, web.auth.Error> =
+            try { require(r_post_ok, "", json_opts)? }
+        assert no_json_res == .Err(.CsrfRejected)
+
+        // Bearer POST without Origin succeeds and satisfies scope.
+        let .Some(r_bearer_post) = parse_req(
+            "POST /items HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer ${api_tok.raw}\r\n\r\n",
+        ) else { assert false; return }
+        let p_bearer = require(r_bearer_post, "todos:write", opts)?
+        assert p_bearer.user_id == "bot" && !p_bearer.via_cookie
+
+        // Malformed Bearer never falls back to a valid session cookie.
+        let .Some(r_mal_get) = parse_req(
+            "GET /me HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer a b\r\nCookie: __Host-bw_session=${sess_tok.raw}\r\n\r\n",
+        ) else { assert false; return }
+        let mal_get_res: Result<web.auth.Principal, web.auth.Error> =
+            try { require(r_mal_get, "", opts)? }
+        assert mal_get_res == .Err(.InvalidToken)
+
+        let .Some(r_mal_post_orig) = parse_req(
+            "POST /items HTTP/1.1\r\nHost: example.com\r\nOrigin: https://example.com\r\nAuthorization: Basic abc\r\nCookie: __Host-bw_session=${sess_tok.raw}\r\n\r\n",
+        ) else { assert false; return }
+        let mal_post_res: Result<web.auth.Principal, web.auth.Error> =
+            try { require(r_mal_post_orig, "", opts)? }
+        assert mal_post_res == .Err(.InvalidToken)
+
+        // Expired session fails with .Expired (both via Clock and require_at).
+        let .Some(r_exp) = parse_req(
+            "GET /me HTTP/1.1\r\nHost: example.com\r\nCookie: __Host-bw_session=${exp_tok.raw}\r\n\r\n",
+        ) else { assert false; return }
+        let exp_res: Result<web.auth.Principal, web.auth.Error> = try { require(r_exp, "", opts)? }
+        assert exp_res == .Err(.Expired)
+        let exp_at_res: Result<web.auth.Principal, web.auth.Error> =
+            try { require_at(r_get, 5000i64, "", opts)? }
+        assert exp_at_res == .Err(.Expired)
+
+        // Unauthenticated POST without Origin -> .CsrfRejected; GET -> .Unauthenticated.
+        let .Some(r_anon_post) = parse_req("POST /items HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false
+            return
+        }
+        let anon_post_res: Result<web.auth.Principal, web.auth.Error> =
+            try { require(r_anon_post, "", opts)? }
+        assert anon_post_res == .Err(.CsrfRejected)
+
+        let .Some(r_anon_get) = parse_req("GET /me HTTP/1.1\r\nHost: example.com\r\n\r\n") else {
+            assert false
+            return
+        }
+        let anon_get_res: Result<web.auth.Principal, web.auth.Error> =
+            try { require(r_anon_get, "", opts)? }
+        assert anon_get_res == .Err(.Unauthenticated)
+
+        // Custom cookie name works via RequireOptions.
+        let .Some(r_dev) = parse_req(
+            "GET /me HTTP/1.1\r\nHost: example.com\r\nCookie: bw_session=${sess_tok.raw}\r\n\r\n",
+        ) else { assert false; return }
+        let p_dev = require(r_dev, "", RequireOptions { cookie_name: "bw_session" })?
+        assert p_dev.user_id == "alice"
+
+        // Non-shareable web.auth.Store wires cleanly into an http.App layer.
+        provide { AuthRequireApp } {
+            let ok_res = http.call_req(
+                http.TestReq.get("/me").header("Cookie", "__Host-bw_session=${sess_tok.raw}"),
+            )
+            assert ok_res.status == 200u16
+            assert std.text.from_utf8_lossy(ok_res.body) == "alice"
+
+            let forb = http.call_req(
+                http.TestReq.post("/write")
+                    .header("Origin", "https://example.com")
+                    .header("Cookie", "__Host-bw_session=${sess_tok.raw}"),
+            )
+            assert forb.status == 403u16
+            assert std.text.from_utf8_lossy(forb.body) == "{\"error\":\"forbidden\"}"
+        }
+    }
+}

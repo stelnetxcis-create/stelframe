@@ -1,0 +1,775 @@
+/// Step-based binary (`BWW2`) edge worker contract for zero-import Wasm modules.
+/// Pure Stelc (`caps: []`, zero `unsafe`, zero FFI): pair an `@export("bw_worker_call")`
+/// entry calling `web.worker.dispatch` with `js/stelc-worker.js`.
+namespace web.worker
+
+/// `BWW2` little-endian magic bytes (`"BWW2"`).
+pub const MAGIC: u32 = 0x3257_5742u32
+/// `BWW2` wire protocol version.
+pub const VERSION: u16 = 2u16
+
+/// `bw_worker_call` opcode: allocate a `WorkerTable` in `std.hot` and return its handle.
+pub const WK_INIT: u32 = 0u32
+/// `bw_worker_call` opcode: start a `fetch` invocation (`arg = req_id`, `input = FetchEvent`).
+pub const WK_FETCH: u32 = 1u32
+/// `bw_worker_call` opcode: start a `scheduled` invocation (`arg = req_id`, `input = ScheduledEvent`).
+pub const WK_SCHEDULED: u32 = 2u32
+/// `bw_worker_call` opcode: resume an in-flight invocation (`arg = req_id`, `input = Outcome`).
+pub const WK_RESUME: u32 = 3u32
+/// `bw_worker_call` opcode: drop an in-flight invocation's state and `last_out`.
+pub const WK_CLOSE: u32 = 4u32
+/// `bw_worker_call` opcode: copy `last_out` into `out` and clear it when it fits.
+pub const WK_READ: u32 = 5u32
+
+/// Incoming HTTP request metadata. The request body is not read eagerly;
+/// issue `Call.ReadBody`, `Call.ReadFormData`, `Call.R2PutRequest`, or
+/// `Call.R2MultipartUploadPart` to consume it at most once.
+/// Header and `env` values are redacted in `Show` output.
+@derive(Eq)
+pub struct FetchEvent {
+    pub method: str
+    pub url: str
+    pub host: str
+    pub path: str
+    pub query: str
+    pub headers: Vec<Header>
+    pub has_body: bool
+    pub content_length: Option<u64>
+    pub now_ms: i64
+    pub seed: (u64, u64)
+    pub cf_json: str
+    pub env: Vec<(str, str)>
+}
+
+/// Returns the first header matching `name` (ASCII case-insensitive).
+pub fn FetchEvent.header(e: FetchEvent, name: str) -> Option<str> {
+    for i in 0..e.headers.len() {
+        if web.eq_ci(e.headers[i].name, name) {
+            return .Some(e.headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Returns an eagerly forwarded string binding from `options.envKeys`.
+pub fn FetchEvent.env_var(e: FetchEvent, name: str) -> Option<str> {
+    for i in 0..e.env.len() {
+        if e.env[i].0 == name {
+            return .Some(e.env[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Incoming cron / scheduled trigger event. `env` values are redacted in `Show` output.
+@derive(Eq)
+pub struct ScheduledEvent {
+    pub cron: str
+    pub scheduled_time_ms: i64
+    pub now_ms: i64
+    pub seed: (u64, u64)
+    pub env: Vec<(str, str)>
+}
+
+/// Returns an eagerly forwarded string binding from `options.envKeys`.
+pub fn ScheduledEvent.env_var(e: ScheduledEvent, name: str) -> Option<str> {
+    for i in 0..e.env.len() {
+        if e.env[i].0 == name {
+            return .Some(e.env[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Severity for `Effect.Log`.
+@derive(Copy, Eq, Show)
+pub enum LogLevel {
+    Info
+    Warn
+    Error
+}
+
+/// Fire-and-forget side effect attached to any `Step` with no extra Wasm round-trip.
+@derive(Eq, Show)
+pub enum Effect {
+    Log { level: LogLevel, message: str }
+    PipelineSend { binding: str, records_json: Vec<str> }
+}
+
+/// Options for zero-copy streaming an R2 object directly into an HTTP `Response`.
+@derive(Eq, Show)
+pub struct R2StreamOptions {
+    pub binding: str
+    pub key: str
+    pub headers: Vec<Header> = []
+    pub forward_range: bool = true
+    pub forward_conditional: bool = true
+    pub cache_key: str = ""
+    pub max_cache_bytes: u64 = 0u64
+    pub not_found_status: u16 = 404u16
+}
+
+/// Terminal result of a `fetch` or `scheduled` invocation.
+@derive(Eq, Show)
+pub enum Reply {
+    Http { status: u16, headers: Vec<Header>, body: Vec<u8> }
+    Asset { path_override: str, headers: Vec<Header>, cache_immutable_if_v: bool, noindex: bool }
+    Proxy { url: str, method: str, headers: Vec<Header>, resp_headers: Vec<Header> }
+    R2Stream(R2StreamOptions)
+    Done { no_retry: bool }
+}
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+/// Plain-text UTF-8 HTTP reply.
+pub fn Reply.text(status: u16, body: str) -> Reply {
+    let hs: Vec<Header> = [Header.new("content-type", "text/plain; charset=utf-8")]
+    .Http { status, headers: move hs, body: str_to_bytes(body) }
+}
+
+/// JSON UTF-8 HTTP reply.
+pub fn Reply.json(status: u16, body: str) -> Reply {
+    let hs: Vec<Header> = [Header.new("content-type", "application/json; charset=utf-8")]
+    .Http { status, headers: move hs, body: str_to_bytes(body) }
+}
+
+/// Raw binary HTTP reply (no base64 encoding).
+pub fn Reply.bytes(status: u16, content_type: str, move body: Vec<u8>) -> Reply {
+    let hs: Vec<Header> = [Header.new("content-type", content_type)]
+    .Http { status, headers: move hs, body: move body }
+}
+
+/// Empty-body HTTP reply.
+pub fn Reply.empty(status: u16) -> Reply {
+    .Http { status, headers: [], body: [] }
+}
+
+/// HTTP redirect reply with a `location` header.
+pub fn Reply.redirect(status: u16, location: str) -> Reply {
+    let hs: Vec<Header> = [Header.new("location", location)]
+    .Http { status, headers: move hs, body: [] }
+}
+
+/// Terminal reply for a `scheduled` invocation (or 204 if returned from `fetch`).
+pub fn Reply.done() -> Reply {
+    .Done { no_retry: false }
+}
+
+/// Appends a response header to `Http`, `Asset`, `Proxy` (`resp_headers`), or `R2Stream`.
+pub fn Reply.with_header(move r: Reply, name: str, value: str) -> Reply {
+    match move r {
+        .Http { status, headers, body } => {
+            headers.push(Header.new(name, value))
+            .Http { status, headers: move headers, body: move body }
+        }
+        .Asset { path_override, headers, cache_immutable_if_v, noindex } => {
+            headers.push(Header.new(name, value))
+            .Asset { path_override, headers: move headers, cache_immutable_if_v, noindex }
+        }
+        .Proxy { url, method, headers, resp_headers } => {
+            resp_headers.push(Header.new(name, value))
+            .Proxy { url, method, headers: move headers, resp_headers: move resp_headers }
+        }
+        .R2Stream(opts) => {
+            opts.headers.push(Header.new(name, value))
+            .R2Stream(move opts)
+        }
+        .Done { no_retry } => .Done { no_retry }
+    }
+}
+
+/// Options for an outbound `Call.Fetch`.
+@derive(Eq, Show)
+pub struct FetchOptions {
+    pub method: str = "GET"
+    pub url: str
+    pub headers: Vec<Header> = []
+    pub body: Vec<u8> = []
+    pub timeout_ms: u32 = 0u32
+    pub max_bytes: u32 = 0u32
+    pub cache_ttl_s: u32 = 0u32
+}
+
+/// Result of an outbound `Call.Fetch` (`status == 0` on network error, timeout, or size limit).
+@derive(Eq, Show)
+pub struct FetchReply {
+    pub status: u16
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+    pub error: str
+}
+
+/// Parameter value bound to a D1 prepared statement.
+/// Note: in JS, `Int` values outside `[-2^53+1, 2^53-1]` are passed as decimal strings
+/// to avoid silent IEEE-754 precision loss.
+@derive(Show)
+pub enum D1Value {
+    Null
+    Int(i64)
+    Float(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+impl Eq for D1Value {
+    fn eq(a: D1Value, b: D1Value) -> bool {
+        match a {
+            .Null => b is .Null,
+            .Int(x) => if b is .Int(y) { x == y } else { false },
+            .Float(x) => if b is .Float(y) { std.f64.to_bits(x) == std.f64.to_bits(y) } else { false },
+            .Text(x) => if b is .Text(y) { x == y } else { false },
+            .Blob(x) => if b is .Blob(y) { x == y } else { false },
+        }
+    }
+}
+
+/// Execution mode for a D1 prepared statement.
+@derive(Copy, Eq, Show)
+pub enum D1Mode {
+    Run
+    First
+    All
+}
+
+/// One D1 SQL statement with bound parameters and execution mode.
+@derive(Eq, Show)
+pub struct D1Stmt {
+    pub sql: str
+    pub params: Vec<D1Value> = []
+    pub mode: D1Mode = .All
+}
+
+/// Result of executing one D1 statement.
+@derive(Eq, Show)
+pub struct D1Result {
+    pub ok: bool
+    pub changes: u64
+    pub last_row_id: i64
+    pub rows_json: str
+    pub error: str
+}
+
+/// R2 object metadata (without body bytes).
+@derive(Eq, Show)
+pub struct R2Meta {
+    pub key: str
+    pub size: u64
+    pub etag: str
+    pub http_etag: str
+    pub uploaded_ms: i64
+    pub content_type: str
+    pub custom: Vec<(str, str)>
+}
+
+/// Options for R2 writes, copies, and multipart creation.
+@derive(Eq, Show)
+pub struct R2PutOptions {
+    pub content_type: str = ""
+    pub cache_control: str = ""
+    pub content_disposition: str = ""
+    pub custom: Vec<(str, str)> = []
+    pub etag_matches: str = ""
+    pub etag_does_not_match: str = ""
+}
+
+/// Options for `Call.R2List`.
+@derive(Eq, Show)
+pub struct R2ListOptions {
+    pub prefix: str = ""
+    pub cursor: str = ""
+    pub limit: u32 = 0u32
+    pub delimiter: str = ""
+}
+
+/// Page returned by `Call.R2List`.
+@derive(Eq, Show)
+pub struct R2ListResult {
+    pub objects: Vec<R2Meta>
+    pub truncated: bool
+    pub cursor: str
+    pub delimited_prefixes: Vec<str>
+}
+
+/// Options for `Call.JwtVerifyRs256`. `token` is redacted in `Show` output.
+@derive(Eq)
+pub struct JwtVerifyOptions {
+    pub token: str
+    pub jwks_url: str
+    pub issuer: str
+    pub audience: str
+    pub skew_s: u32 = 60u32
+    pub max_lifetime_s: u32 = 0u32
+    pub jwks_ttl_ms: u32 = 3_600_000u32
+    pub jwks_cooldown_ms: u32 = 60_000u32
+}
+
+/// Failure returned when reading an incoming request body or multipart form.
+@derive(Eq, Show)
+pub enum BodyError {
+    TooLarge
+    AlreadyUsed
+    Failed(str)
+}
+
+/// Uploaded file kept in the JS host's per-request blob map (never copied into Wasm).
+@derive(Eq, Show)
+pub struct FormFile {
+    pub field: str
+    pub name: str
+    pub content_type: str
+    pub size: u64
+    pub handle: u32
+}
+
+/// Parsed `multipart/form-data` or URL-encoded form payload.
+@derive(Eq, Show)
+pub struct FormDataResult {
+    pub fields: Vec<(str, str)>
+    pub files: Vec<FormFile>
+}
+
+/// Host operation requested by a worker step; the host resumes with the matching `Outcome`.
+/// HMAC keys/signatures, JWT tokens, and header values are redacted in `Show` output.
+@derive(Eq)
+pub enum Call {
+    ReadBody { max_bytes: u32 }
+    ReadFormData { max_bytes: u64 }
+    EnvGet { names: Vec<str> }
+    Fetch(FetchOptions)
+    Sleep { ms: u32 }
+    Now
+    RandomUuid
+    D1Exec { binding: str, stmt: D1Stmt }
+    D1Batch { binding: str, stmts: Vec<D1Stmt> }
+    R2Get { binding: str, key: str, max_bytes: u32 }
+    R2Head { binding: str, key: str }
+    R2Put { binding: str, key: str, body: Vec<u8>, options: R2PutOptions }
+    R2PutRequest { binding: str, key: str, max_bytes: u64, options: R2PutOptions }
+    R2PutBlob { binding: str, key: str, handle: u32, options: R2PutOptions }
+    R2Copy { binding: str, src_key: str, dst_key: str, options: R2PutOptions }
+    R2Sha256 { binding: str, key: str }
+    R2Delete { binding: str, keys: Vec<str> }
+    R2List { binding: str, options: R2ListOptions }
+    R2MultipartCreate { binding: str, key: str, options: R2PutOptions }
+    R2MultipartUploadPart { binding: str, key: str, upload_id: str, part_number: u32, max_bytes: u64 }
+    R2MultipartComplete { binding: str, key: str, upload_id: str, parts: Vec<(u32, str)> }
+    R2MultipartAbort { binding: str, key: str, upload_id: str }
+    PipelineSend { binding: str, records_json: Vec<str> }
+    JwtVerifyRs256(JwtVerifyOptions)
+    HmacSha256Sign { key: Vec<u8>, data: Vec<u8> }
+    HmacSha256Verify { key: Vec<u8>, data: Vec<u8>, sig: Vec<u8> }
+    Sha256 { data: Vec<u8> }
+    Custom { name: str, payload: Vec<u8> }
+}
+
+/// Host response passed back to `Handler.on_resume`.
+/// `Env` binding values and header values are redacted in `Show` output.
+@derive(Eq)
+pub enum Outcome {
+    Body(Result<Vec<u8>, BodyError>)
+    FormData(Result<FormDataResult, BodyError>)
+    Env(Vec<(str, Option<str>)>)
+    Fetch(FetchReply)
+    Now(i64)
+    Text(str)
+    D1(D1Result)
+    D1Batch(Vec<D1Result>)
+    R2Object(Result<Option<(R2Meta, Vec<u8>)>, str>)
+    R2Meta(Result<Option<R2Meta>, str>)
+    R2Hash(Result<Option<str>, str>)
+    R2List(Result<R2ListResult, str>)
+    Unit(Result<(), str>)
+    TextResult(Result<str, str>)
+    BoolResult(Result<bool, str>)
+    BytesResult(Result<Vec<u8>, str>)
+}
+
+priv fn show_field<T: std.Show>(mut s: str, prefix: str, v: T) {
+    s.push(prefix)
+    std.Show.show(v, mut s)
+}
+
+priv fn show_redacted_env(env: [(str, str)], mut s: str) {
+    s.push("[")
+    for i in 0..env.len() {
+        if i > 0u64 { s.push(", ") }
+        show_field(mut s, "(", env[i].0)
+        s.push(", \"<redacted>\")")
+    }
+    s.push("]")
+}
+
+priv fn show_redacted_env_opt(env: [(str, Option<str>)], mut s: str) {
+    s.push("[")
+    for i in 0..env.len() {
+        if i > 0u64 { s.push(", ") }
+        show_field(mut s, "(", env[i].0)
+        match env[i].1 {
+            .Some(_) => s.push(", Some(\"<redacted>\"))"),
+            .None => s.push(", None)"),
+        }
+    }
+    s.push("]")
+}
+
+impl std.Show for FetchEvent {
+    fn show(x: Self, mut s: str) {
+        show_field(mut s, "FetchEvent { method: ", x.method)
+        show_field(mut s, ", url: ", x.url)
+        show_field(mut s, ", host: ", x.host)
+        show_field(mut s, ", path: ", x.path)
+        show_field(mut s, ", query: ", x.query)
+        show_field(mut s, ", headers: ", x.headers)
+        show_field(mut s, ", has_body: ", x.has_body)
+        show_field(mut s, ", content_length: ", x.content_length)
+        show_field(mut s, ", now_ms: ", x.now_ms)
+        show_field(mut s, ", seed: ", x.seed)
+        show_field(mut s, ", cf_json: ", x.cf_json)
+        s.push(", env: ")
+        show_redacted_env(x.env, mut s)
+        s.push(" }")
+    }
+}
+
+impl std.Show for ScheduledEvent {
+    fn show(x: Self, mut s: str) {
+        show_field(mut s, "ScheduledEvent { cron: ", x.cron)
+        show_field(mut s, ", scheduled_time_ms: ", x.scheduled_time_ms)
+        show_field(mut s, ", now_ms: ", x.now_ms)
+        show_field(mut s, ", seed: ", x.seed)
+        s.push(", env: ")
+        show_redacted_env(x.env, mut s)
+        s.push(" }")
+    }
+}
+
+impl std.Show for JwtVerifyOptions {
+    fn show(x: Self, mut s: str) {
+        s.push("JwtVerifyOptions { token: \"<redacted>\"")
+        show_field(mut s, ", jwks_url: ", x.jwks_url)
+        show_field(mut s, ", issuer: ", x.issuer)
+        show_field(mut s, ", audience: ", x.audience)
+        show_field(mut s, ", skew_s: ", x.skew_s)
+        show_field(mut s, ", max_lifetime_s: ", x.max_lifetime_s)
+        show_field(mut s, ", jwks_ttl_ms: ", x.jwks_ttl_ms)
+        show_field(mut s, ", jwks_cooldown_ms: ", x.jwks_cooldown_ms)
+        s.push(" }")
+    }
+}
+
+impl std.Show for Call {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .ReadBody { max_bytes } => { show_field(mut s, "Call.ReadBody { max_bytes: ", max_bytes); s.push(" }") }
+            .ReadFormData { max_bytes } => { show_field(mut s, "Call.ReadFormData { max_bytes: ", max_bytes); s.push(" }") }
+            .EnvGet { names } => { show_field(mut s, "Call.EnvGet { names: ", names); s.push(" }") }
+            .Fetch(o) => { show_field(mut s, "Call.Fetch(", o); s.push(")") }
+            .Sleep { ms } => { show_field(mut s, "Call.Sleep { ms: ", ms); s.push(" }") }
+            .Now => s.push("Call.Now"),
+            .RandomUuid => s.push("Call.RandomUuid"),
+            .D1Exec { binding, stmt } => {
+                show_field(mut s, "Call.D1Exec { binding: ", binding)
+                show_field(mut s, ", stmt: ", stmt)
+                s.push(" }")
+            }
+            .D1Batch { binding, stmts } => {
+                show_field(mut s, "Call.D1Batch { binding: ", binding)
+                show_field(mut s, ", stmts: ", stmts)
+                s.push(" }")
+            }
+            .R2Get { binding, key, max_bytes } => {
+                show_field(mut s, "Call.R2Get { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", max_bytes: ", max_bytes)
+                s.push(" }")
+            }
+            .R2Head { binding, key } => {
+                show_field(mut s, "Call.R2Head { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                s.push(" }")
+            }
+            .R2Put { binding, key, body, options } => {
+                show_field(mut s, "Call.R2Put { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", body: ", body)
+                show_field(mut s, ", options: ", options)
+                s.push(" }")
+            }
+            .R2PutRequest { binding, key, max_bytes, options } => {
+                show_field(mut s, "Call.R2PutRequest { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", max_bytes: ", max_bytes)
+                show_field(mut s, ", options: ", options)
+                s.push(" }")
+            }
+            .R2PutBlob { binding, key, handle, options } => {
+                show_field(mut s, "Call.R2PutBlob { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", handle: ", handle)
+                show_field(mut s, ", options: ", options)
+                s.push(" }")
+            }
+            .R2Copy { binding, src_key, dst_key, options } => {
+                show_field(mut s, "Call.R2Copy { binding: ", binding)
+                show_field(mut s, ", src_key: ", src_key)
+                show_field(mut s, ", dst_key: ", dst_key)
+                show_field(mut s, ", options: ", options)
+                s.push(" }")
+            }
+            .R2Sha256 { binding, key } => {
+                show_field(mut s, "Call.R2Sha256 { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                s.push(" }")
+            }
+            .R2Delete { binding, keys } => {
+                show_field(mut s, "Call.R2Delete { binding: ", binding)
+                show_field(mut s, ", keys: ", keys)
+                s.push(" }")
+            }
+            .R2List { binding, options } => {
+                show_field(mut s, "Call.R2List { binding: ", binding)
+                show_field(mut s, ", options: ", options)
+                s.push(" }")
+            }
+            .R2MultipartCreate { binding, key, options } => {
+                show_field(mut s, "Call.R2MultipartCreate { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", options: ", options)
+                s.push(" }")
+            }
+            .R2MultipartUploadPart { binding, key, upload_id, part_number, max_bytes } => {
+                show_field(mut s, "Call.R2MultipartUploadPart { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", upload_id: ", upload_id)
+                show_field(mut s, ", part_number: ", part_number)
+                show_field(mut s, ", max_bytes: ", max_bytes)
+                s.push(" }")
+            }
+            .R2MultipartComplete { binding, key, upload_id, parts } => {
+                show_field(mut s, "Call.R2MultipartComplete { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", upload_id: ", upload_id)
+                show_field(mut s, ", parts: ", parts)
+                s.push(" }")
+            }
+            .R2MultipartAbort { binding, key, upload_id } => {
+                show_field(mut s, "Call.R2MultipartAbort { binding: ", binding)
+                show_field(mut s, ", key: ", key)
+                show_field(mut s, ", upload_id: ", upload_id)
+                s.push(" }")
+            }
+            .PipelineSend { binding, records_json } => {
+                show_field(mut s, "Call.PipelineSend { binding: ", binding)
+                show_field(mut s, ", records_json: ", records_json)
+                s.push(" }")
+            }
+            .JwtVerifyRs256(o) => { show_field(mut s, "Call.JwtVerifyRs256(", o); s.push(")") }
+            .HmacSha256Sign { key: _, data } => {
+                show_field(mut s, "Call.HmacSha256Sign { key: \"<redacted>\", data: ", data)
+                s.push(" }")
+            }
+            .HmacSha256Verify { key: _, data, sig: _ } => {
+                show_field(mut s, "Call.HmacSha256Verify { key: \"<redacted>\", data: ", data)
+                s.push(", sig: \"<redacted>\" }")
+            }
+            .Sha256 { data } => { show_field(mut s, "Call.Sha256 { data: ", data); s.push(" }") }
+            .Custom { name, payload } => {
+                show_field(mut s, "Call.Custom { name: ", name)
+                show_field(mut s, ", payload: ", payload)
+                s.push(" }")
+            }
+        }
+    }
+}
+
+impl std.Show for Outcome {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Body(v) => { show_field(mut s, "Outcome.Body(", v); s.push(")") }
+            .FormData(v) => { show_field(mut s, "Outcome.FormData(", v); s.push(")") }
+            .Env(entries) => { s.push("Outcome.Env("); show_redacted_env_opt(entries, mut s); s.push(")") }
+            .Fetch(v) => { show_field(mut s, "Outcome.Fetch(", v); s.push(")") }
+            .Now(v) => { show_field(mut s, "Outcome.Now(", v); s.push(")") }
+            .Text(v) => { show_field(mut s, "Outcome.Text(", v); s.push(")") }
+            .D1(v) => { show_field(mut s, "Outcome.D1(", v); s.push(")") }
+            .D1Batch(v) => { show_field(mut s, "Outcome.D1Batch(", v); s.push(")") }
+            .R2Object(v) => { show_field(mut s, "Outcome.R2Object(", v); s.push(")") }
+            .R2Meta(v) => { show_field(mut s, "Outcome.R2Meta(", v); s.push(")") }
+            .R2Hash(v) => { show_field(mut s, "Outcome.R2Hash(", v); s.push(")") }
+            .R2List(v) => { show_field(mut s, "Outcome.R2List(", v); s.push(")") }
+            .Unit(v) => { show_field(mut s, "Outcome.Unit(", v); s.push(")") }
+            .TextResult(v) => { show_field(mut s, "Outcome.TextResult(", v); s.push(")") }
+            .BoolResult(v) => { show_field(mut s, "Outcome.BoolResult(", v); s.push(")") }
+            .BytesResult(.Ok(_)) => s.push("Outcome.BytesResult(Ok(\"<redacted>\"))")
+            .BytesResult(.Err(e)) => { show_field(mut s, "Outcome.BytesResult(Err(", e); s.push("))") }
+        }
+    }
+}
+
+/// Continuation or terminal reply of a single worker step.
+@derive(Eq, Show)
+pub enum StepKind {
+    Call(Call)
+    Reply(Reply)
+}
+
+/// One step returned by `Handler.on_fetch`, `Handler.on_scheduled`, or `Handler.on_resume`.
+@derive(Eq, Show)
+pub struct Step {
+    pub effects: Vec<Effect>
+    pub kind: StepKind
+}
+
+/// Creates a `Step` that suspends on `call`.
+pub fn Step.call(move call: Call) -> Step {
+    Step { effects: [], kind: .Call(move call) }
+}
+
+/// Creates a terminal `Step` returning `reply`.
+pub fn Step.reply(move reply: Reply) -> Step {
+    Step { effects: [], kind: .Reply(move reply) }
+}
+
+/// Appends a fire-and-forget `Effect` to `s`.
+pub fn Step.with_effect(move s: Step, move effect: Effect) -> Step {
+    s.effects.push(move effect)
+    s
+}
+
+/// Appends a `Log` effect to `s`.
+pub fn Step.log(move s: Step, level: LogLevel, message: str) -> Step {
+    s.effects.push(.Log { level, message: message.clone() })
+    s
+}
+
+/// Step-based worker handler callbacks. Passed into `dispatch` on each call;
+/// never stored inside `std.hot` state.
+@derive(Copy)
+pub struct Handler<S> {
+    pub on_fetch: fn(move FetchEvent) -> (S, Step)
+    pub on_resume: fn(mut S, move Outcome) -> Step
+    pub on_scheduled: Option<fn(move ScheduledEvent) -> (S, Step)>
+}
+
+/// Creates a `Handler` for `fetch` events.
+pub fn Handler.new<S>(
+    on_fetch: fn(move FetchEvent) -> (S, Step),
+    on_resume: fn(mut S, move Outcome) -> Step,
+) -> Handler<S> {
+    Handler { on_fetch, on_resume, on_scheduled: .None }
+}
+
+/// Attaches a `scheduled` (cron) callback to `h`.
+pub fn Handler.scheduled<S>(
+    move h: Handler<S>,
+    on_scheduled: fn(move ScheduledEvent) -> (S, Step),
+) -> Handler<S> {
+    Handler { on_fetch: h.on_fetch, on_resume: h.on_resume, on_scheduled: .Some(on_scheduled) }
+}
+
+/// Persistent `std.hot` table of in-flight worker invocations (zero `fn` pointers).
+priv struct WorkerTable<S> {
+    pub entries: Vec<(u32, S)>
+    pub last_out: Vec<u8>
+}
+
+priv fn wk_copy_out(data: [u8], mut out: [u8]) -> u64 {
+    let n = data.len()
+    if n <= out.len() && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..n], data)
+    }
+    n
+}
+
+priv fn wk_find<S>(entries: [(u32, S)], id: u32) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].0 == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn wk_remove<S>(mut entries: Vec<(u32, S)>, id: u32) -> Option<S> {
+    let .Some(idx) = wk_find(entries, id) else { return .None }
+    let (_id, state) = entries.remove(idx) catch { NotFound => return .None }
+    .Some(move state)
+}
+
+priv fn wk_finish_start<S>(mut table: WorkerTable<S>, id: u32, move state: S, step: Step) {
+    table.last_out = encode_step(step)
+    if step.kind is .Call(_) {
+        table.entries.push((id, move state))
+    }
+}
+
+/// Single-export dispatcher for `@export("bw_worker_call")`.
+/// Automatically drops `S` whenever a step returns `StepKind.Reply`.
+pub fn dispatch<S: std.Storable>(
+    handler: Handler<S>,
+    op: u32,
+    h: u64,
+    arg: u32,
+    input: [u8],
+    mut out: [u8],
+) -> u64 {
+    if op == WK_INIT {
+        return std.hot.box_new(WorkerTable<S> { entries: [], last_out: [] })
+    }
+    let .Some(table) = std.hot.try_box_take<WorkerTable<S>>(h) else { return 0u64 }
+
+    if op == WK_READ {
+        let n = wk_copy_out(table.last_out, mut out)
+        if n <= out.len() { table.last_out = [] }
+        let _ = std.hot.try_box_put<WorkerTable<S>>(h, move table)
+        return n
+    }
+
+    table.last_out = []
+    if op == WK_CLOSE {
+        let _ = wk_remove(mut table.entries, arg)
+        let _ = std.hot.try_box_put<WorkerTable<S>>(h, move table)
+        return 0u64
+    }
+
+    if op == WK_FETCH {
+        let _ = wk_remove(mut table.entries, arg)
+        let decoded: Result<FetchEvent, web.WireError> = try { decode_fetch_event(input)? }
+        if move decoded is .Ok(ev) {
+            let f = handler.on_fetch
+            let (state, step) = f(move ev)
+            wk_finish_start(mut table, arg, move state, step)
+        }
+    } else if op == WK_SCHEDULED {
+        let _ = wk_remove(mut table.entries, arg)
+        if handler.on_scheduled is .Some(f) {
+            let decoded: Result<ScheduledEvent, web.WireError> = try { decode_scheduled_event(input)? }
+            if move decoded is .Ok(ev) {
+                let (state, step) = f(move ev)
+                wk_finish_start(mut table, arg, move state, step)
+            }
+        }
+    } else if op == WK_RESUME {
+        if wk_remove(mut table.entries, arg) is .Some(state) {
+            let decoded: Result<Outcome, web.WireError> = try { decode_outcome(input)? }
+            if move decoded is .Ok(outcome) {
+                let f = handler.on_resume
+                let keep = {
+                    let step = f(mut state, move outcome)
+                    table.last_out = encode_step(step)
+                    step.kind is .Call(_)
+                }
+                if keep {
+                    table.entries.push((arg, move state))
+                }
+            }
+        }
+    }
+
+    let n = wk_copy_out(table.last_out, mut out)
+    if n <= out.len() { table.last_out = [] }
+    let _ = std.hot.try_box_put<WorkerTable<S>>(h, move table)
+    n
+}

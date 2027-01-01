@@ -1,0 +1,643 @@
+/// `verify.Model`, `Named`, `Symmetric`, and `Temporal` impls for `SyncModel`.
+namespace sync
+
+impl verify.Model<MState, MAct> for SyncModel {
+    fn init(m: Self, mut out: Vec<MState>) {
+        let _ = m.max_ops_0
+        out.push(MState {
+            srv_val: 0u8,
+            srv_seq: 0u8,
+            srv_tail_from: 0u8,
+            srv_hist: [0u8; 7],
+            srv_through: [0u8; 4],
+            srv_rej: [0u8; 4],
+            srv_applied: 0u16,
+            c0: mclient_init(0u8),
+            c1: mclient_init(1u8),
+            faults_left: m.max_faults,
+            poke_pending: [0u8; 2],
+        })
+    }
+
+    fn actions(m: Self, s: MState, mut out: Vec<MAct>) {
+        for slot in 0u8..2u8 {
+            let c: MClient = get_c(s, slot)
+            let cap: u8 = max_ops_for(m, slot)
+            if c.next_op <= cap && s.srv_seq < 6u8 {
+                out.push(.SubmitGood { c: slot })
+                if m.allow_bad {
+                    out.push(.SubmitBad { c: slot })
+                }
+            }
+            if c.push_stage == 1u8 {
+                out.push(.PushArrive { c: slot })
+                if s.faults_left > 0u8 {
+                    if m.allow_429 { out.push(.PushFail429 { c: slot }) }
+                    if m.allow_401 { out.push(.PushFail401 { c: slot }) }
+                    if m.allow_schema { out.push(.PushFailSchema { c: slot }) }
+                }
+            }
+            if c.push_stage == 2u8 {
+                out.push(.PushDeliver { c: slot })
+                if s.faults_left > 0u8 && m.allow_429 {
+                    // Dropped 200 response after server already executed!
+                    out.push(.PushFail429 { c: slot })
+                }
+                if s.faults_left > 0u8 && m.allow_dup {
+                    out.push(.DupPush { c: slot })
+                }
+            }
+            if c.push_backoff && !c.auth_paused && !c.schema_paused {
+                out.push(.PushRetry { c: slot })
+            }
+            if c.pull_stage == 1u8 {
+                out.push(.PullArrive { c: slot })
+                if s.faults_left > 0u8 && m.allow_pull_500 {
+                    out.push(.PullFail500 { c: slot })
+                }
+            }
+            if c.pull_stage == 2u8 {
+                out.push(.PullDeliver { c: slot })
+            }
+            if c.pull_backoff && !c.auth_paused && !c.schema_paused {
+                out.push(.PullRetry { c: slot })
+            }
+            if m.sse_alive && s.poke_pending[slot.to_u64()] > c.wanted_seq {
+                out.push(.DeliverPoke { c: slot })
+            }
+            if m.allow_fallback && !(m.mutant is .NoFallbackPull) &&
+                !c.auth_paused && !c.schema_paused &&
+                c.pull_stage == 0u8 && !c.pull_backoff &&
+                (c.base_seq < s.srv_seq || c.pulled_through < s.srv_through[c.gen.to_u64()]) {
+                out.push(.FallbackPoll { c: slot })
+            }
+            if c.auth_paused {
+                out.push(.Resume { c: slot })
+            }
+            if m.allow_hmr && s.faults_left > 0u8 &&
+                (c.push_stage > 0u8 || c.pull_stage > 0u8) {
+                out.push(.HmrRestore { c: slot })
+            }
+            if m.allow_reset && c.epoch == 0u8 && c.next_op > 1u8 && s.faults_left > 0u8 {
+                out.push(.ResetClient { c: slot })
+            }
+        }
+        if m.allow_truncate && s.faults_left > 0u8 && s.srv_tail_from < s.srv_seq {
+            out.push(.TruncateTail)
+        }
+        // Keep a self-loop when quiescent (or stalled with no progress action) so liveness
+        // inspects infinite runs cleanly and detects dead-SSE stalls as a fair lasso.
+        if out.is_empty() || is_converged(s) {
+            out.push(.IdleTick)
+        }
+    }
+
+    fn step(m: Self, s0: MState, a: MAct) -> Option<MState> {
+        let s: MState = s0.clone()
+        match a {
+            .IdleTick => .Some(s),
+            .TruncateTail => {
+                if s.faults_left == 0u8 || s.srv_tail_from >= s.srv_seq { return .None }
+                s.faults_left -= 1u8
+                s.srv_tail_from = s.srv_seq
+                .Some(s)
+            },
+            .SubmitGood { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                if c.next_op > max_ops_for(m, slot) || s.srv_seq >= 6u8 { return .None }
+                let id: u8 = c.next_op
+                c.next_op += 1u8
+                c.pending_mask = c.pending_mask | bit_u8(id)
+                recompute_view(slot, mut c)
+                mc_pump(mut c)
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .SubmitBad { c: slot } => {
+                if !m.allow_bad { return .None }
+                let c: MClient = get_c(s, slot)
+                if c.next_op > max_ops_for(m, slot) || s.srv_seq >= 6u8 { return .None }
+                let id: u8 = c.next_op
+                c.next_op += 1u8
+                c.pending_mask = c.pending_mask | bit_u8(id)
+                c.bad_mask = c.bad_mask | bit_u8(id)
+                recompute_view(slot, mut c)
+                mc_pump(mut c)
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .PushArrive { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                if c.push_stage != 1u8 { return .None }
+                let (th, rej) = exec_push_on_server(mut s, slot, c)
+                c.push_stage = 2u8
+                c.push_resp_through = th
+                c.push_resp_rej = rej
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .DupPush { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                if c.push_stage != 2u8 || s.faults_left == 0u8 { return .None }
+                s.faults_left -= 1u8
+                // Re-execute the same push request on server: must be strictly idempotent!
+                let (th, rej) = exec_push_on_server(mut s, slot, c)
+                c.push_resp_through = th
+                c.push_resp_rej = rej
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .PushDeliver { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                if c.push_stage != 2u8 { return .None }
+                let th: u8 = c.push_resp_through
+                let rej: u8 = c.push_resp_rej
+                let prev: u8 = c.pushed_through
+                c.push_stage = 0u8
+                c.push_req_lo = 0u8
+                c.push_req_hi = 0u8
+                c.push_resp_through = 0u8
+                c.push_resp_rej = 0u8
+                c.push_backoff = false
+                let id: u8 = 1u8
+                while id < c.next_op {
+                    let b: u8 = bit_u8(id)
+                    if id > prev && (rej & b) != 0u8 {
+                        if (c.rej_reported & b) != 0u8 {
+                            c.rej_dup = true
+                        }
+                        c.rej_reported = c.rej_reported | b
+                        c.pending_mask = c.pending_mask & (255u8 ^ b)
+                    }
+                    id += 1u8
+                }
+                if m.mutant is .ApplyPushToBase {
+                    let j: u8 = prev + 1u8
+                    while j <= th && j < c.next_op {
+                        if (rej & bit_u8(j)) == 0u8 {
+                            Apply.apply(op_of(slot, c.epoch, j, c.bad_mask), mut c.base_val)
+                        }
+                        j += 1u8
+                    }
+                }
+                if m.mutant is .DropAcceptedOnPush {
+                    let j: u8 = 1u8
+                    while j <= th && j < c.next_op {
+                        c.pending_mask = c.pending_mask & (255u8 ^ bit_u8(j))
+                        j += 1u8
+                    }
+                }
+                if th > c.pushed_through { c.pushed_through = th }
+                if c.pulled_through > c.pushed_through { c.pushed_through = c.pulled_through }
+                if c.pushed_through > c.pulled_through { c.pull_dirty = true }
+                recompute_view(slot, mut c)
+                mc_pump(mut c)
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .PushFail429 { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                if c.push_stage == 0u8 || s.faults_left == 0u8 { return .None }
+                s.faults_left -= 1u8
+                c.push_stage = 0u8
+                c.push_req_lo = 0u8
+                c.push_req_hi = 0u8
+                c.push_resp_through = 0u8
+                c.push_resp_rej = 0u8
+                if c.pulled_through > c.pushed_through { c.pushed_through = c.pulled_through }
+                if m.mutant is .DropHeadOnError {
+                    drop_lowest_pending(slot, mut c)
+                }
+                c.push_backoff = has_unpushed(c)
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .PushFail401 { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                if c.push_stage != 1u8 || s.faults_left == 0u8 { return .None }
+                s.faults_left -= 1u8
+                c.push_stage = 0u8
+                c.push_req_lo = 0u8
+                c.push_req_hi = 0u8
+                if c.pulled_through > c.pushed_through { c.pushed_through = c.pulled_through }
+                if m.mutant is .DropHeadOnError {
+                    drop_lowest_pending(slot, mut c)
+                }
+                c.auth_paused = true
+                c.push_backoff = false
+                c.pull_backoff = false
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .PushFailSchema { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                if c.push_stage != 1u8 || s.faults_left == 0u8 { return .None }
+                s.faults_left -= 1u8
+                c.push_stage = 0u8
+                c.push_req_lo = 0u8
+                c.push_req_hi = 0u8
+                c.saw_schema_err = true
+                if !(m.mutant is .IgnoreSchemaMismatch) {
+                    c.schema_paused = true
+                    c.push_backoff = false
+                    c.pull_backoff = false
+                } else {
+                    c.push_backoff = has_unpushed(c)
+                }
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .PushRetry { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                if !c.push_backoff || c.auth_paused || c.schema_paused { return .None }
+                c.push_backoff = false
+                mc_pump(mut c)
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .PullArrive { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                if c.pull_stage != 1u8 { return .None }
+                let is_snap: bool = c.pull_req_since < s.srv_tail_from
+                let th: u8 = if is_snap && (m.mutant is .SnapshotOmitsThrough) {
+                    c.pulled_through
+                } else {
+                    s.srv_through[c.gen.to_u64()]
+                }
+                c.pull_stage = 2u8
+                c.pull_resp_seq = s.srv_seq
+                c.pull_resp_through = th
+                c.pull_resp_val = s.srv_val
+                c.pull_resp_snap = is_snap
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .PullDeliver { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                if c.pull_stage != 2u8 { return .None }
+                let rseq: u8 = c.pull_resp_seq
+                let rth: u8 = c.pull_resp_through
+                let rval: u8 = c.pull_resp_val
+                let rsnap: bool = c.pull_resp_snap
+                c.pull_stage = 0u8
+                c.pull_req_since = 0u8
+                c.pull_resp_seq = 0u8
+                c.pull_resp_through = 0u8
+                c.pull_resp_val = 0u8
+                c.pull_resp_snap = false
+                c.pull_backoff = false
+                if rseq >= c.base_seq && rth >= c.pulled_through {
+                    if rsnap || rseq > c.base_seq {
+                        c.base_val = rval
+                    }
+                    c.base_seq = rseq
+                    c.pulled_through = rth
+                    let id: u8 = 1u8
+                    while id <= rth && id < c.next_op {
+                        c.pending_mask = c.pending_mask & (255u8 ^ bit_u8(id))
+                        id += 1u8
+                    }
+                    recompute_view(slot, mut c)
+                }
+                if c.push_stage == 0u8 && c.pulled_through > c.pushed_through {
+                    c.pushed_through = c.pulled_through
+                }
+                if c.wanted_seq > c.base_seq || c.pushed_through > c.pulled_through {
+                    c.pull_dirty = true
+                }
+                mc_pump(mut c)
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .PullFail500 { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                if c.pull_stage != 1u8 || s.faults_left == 0u8 { return .None }
+                s.faults_left -= 1u8
+                c.pull_stage = 0u8
+                c.pull_req_since = 0u8
+                c.pull_dirty = true
+                c.pull_backoff = true
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .PullRetry { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                if !c.pull_backoff || c.auth_paused || c.schema_paused { return .None }
+                c.pull_backoff = false
+                c.pull_dirty = true
+                mc_pump(mut c)
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .DeliverPoke { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                let pseq: u8 = s.poke_pending[slot.to_u64()]
+                if pseq <= c.wanted_seq { return .None }
+                c.wanted_seq = pseq
+                if pseq > c.base_seq {
+                    c.pull_dirty = true
+                    mc_pump(mut c)
+                }
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .FallbackPoll { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                if c.auth_paused || c.schema_paused { return .None }
+                c.pull_dirty = true
+                mc_pump(mut c)
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .Resume { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                if !c.auth_paused { return .None }
+                c.auth_paused = false
+                c.push_backoff = false
+                c.pull_backoff = false
+                c.pull_dirty = true
+                mc_pump(mut c)
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .HmrRestore { c: slot } => {
+                let c: MClient = get_c(s, slot)
+                if s.faults_left == 0u8 || (c.push_stage == 0u8 && c.pull_stage == 0u8) {
+                    return .None
+                }
+                s.faults_left -= 1u8
+                if c.push_stage > 0u8 {
+                    c.push_stage = 0u8
+                    c.push_req_lo = 0u8
+                    c.push_req_hi = 0u8
+                    c.push_resp_through = 0u8
+                    c.push_resp_rej = 0u8
+                    c.push_backoff = false
+                    if c.pulled_through > c.pushed_through {
+                        c.pushed_through = c.pulled_through
+                    }
+                }
+                if c.pull_stage > 0u8 {
+                    c.pull_stage = 0u8
+                    c.pull_req_since = 0u8
+                    c.pull_resp_seq = 0u8
+                    c.pull_resp_through = 0u8
+                    c.pull_resp_val = 0u8
+                    c.pull_resp_snap = false
+                    c.pull_backoff = false
+                    c.pull_dirty = true
+                }
+                if !c.auth_paused && !c.schema_paused {
+                    if c.push_backoff { c.push_backoff = false }
+                    if c.pull_backoff {
+                        c.pull_backoff = false
+                        c.pull_dirty = true
+                    }
+                    mc_pump(mut c)
+                }
+                set_c(mut s, slot, c)
+                .Some(s)
+            },
+            .ResetClient { c: slot } => {
+                let old: MClient = get_c(s, slot)
+                if old.epoch != 0u8 || old.next_op <= 1u8 || s.faults_left == 0u8 { return .None }
+                s.faults_left -= 1u8
+                let fresh: MClient = mclient_init(slot)
+                fresh.epoch = 1u8
+                fresh.gen = if m.mutant is .ReuseClientIdOnReset { old.gen } else { slot + 2u8 }
+                fresh.pull_dirty = true
+                mc_pump(mut fresh)
+                set_c(mut s, slot, fresh)
+                .Some(s)
+            },
+        }
+    }
+
+    fn check(_m: Self, s: MState, mut broken: Vec<verify.FailureId>) {
+        for slot in 0u8..2u8 {
+            let c: MClient = get_c(s, slot)
+            let sth: u8 = s.srv_through[c.gen.to_u64()]
+            // 1. Watermarks never exceed server truth.
+            if c.base_seq > s.srv_seq || c.pulled_through > sth || c.pushed_through > sth {
+                broken.push(verify.FailureId.invariant("sync", .Custom("watermarks_valid")))
+            }
+            // 2. Base ALWAYS equals an exact prefix of authoritative server history.
+            if c.base_seq <= s.srv_seq && c.base_val != s.srv_hist[c.base_seq.to_u64()] {
+                broken.push(verify.FailureId.invariant("sync", .Custom("base_matches_server_prefix")))
+            }
+            // 3. No duplicate rejection notifications.
+            if c.rej_dup {
+                broken.push(verify.FailureId.invariant("sync", .Custom("no_dup_rejection")))
+            }
+            // 4. Schema mismatch must pause the room.
+            if c.saw_schema_err && !c.schema_paused {
+                broken.push(verify.FailureId.invariant("sync", .Custom("schema_mismatch_pauses")))
+            }
+            // 5. No lost edits & no flicker & no stale pending after pull.
+            let id: u8 = 1u8
+            while id < c.next_op {
+                let b: u8 = bit_u8(id)
+                let in_pending: bool = (c.pending_mask & b) != 0u8
+                let is_bad: bool = (c.bad_mask & b) != 0u8
+                if !is_bad {
+                    let v: u8 = val_of(slot, c.epoch, id)
+                    let committed: bool = (s.srv_applied & (1u16 << v.to_u16())) != 0u16
+                    if !in_pending && !committed {
+                        let label: str = if c.epoch > 0u8 { "no_dropped_post_reset_op" } else { "no_lost_edit" }
+                        broken.push(verify.FailureId.invariant("sync", .Custom(label)))
+                    }
+                    if id <= c.pushed_through && id > c.pulled_through && !in_pending {
+                        broken.push(verify.FailureId.invariant("sync", .Custom("no_flicker")))
+                    }
+                }
+                if id <= c.pulled_through && in_pending {
+                    broken.push(verify.FailureId.invariant("sync", .Custom("no_stale_pending")))
+                }
+                id += 1u8
+            }
+            // 6. Snapshot-through soundness: if client's base already reflects server seq where
+            // its own good op was committed, and it pulled at/after that seq, it must not leave
+            // that op stuck in pending with an un-advanced `pulled_through` (double-apply!).
+            if c.base_seq == s.srv_seq && c.pulled_through < sth {
+                // Only valid when the server's newer ops for `c` were rejected (seq unchanged).
+                let id2: u8 = c.pulled_through + 1u8
+                while id2 <= sth && id2 < c.next_op {
+                    if (c.bad_mask & bit_u8(id2)) == 0u8 {
+                        let v2: u8 = val_of(slot, c.epoch, id2)
+                        if (s.srv_applied & (1u16 << v2.to_u16())) != 0u16 {
+                            broken.push(verify.FailureId.invariant("sync", .Custom("snapshot_through_missing")))
+                        }
+                    }
+                    id2 += 1u8
+                }
+            }
+        }
+    }
+}
+
+impl verify.Named<MAct> for SyncModel {
+    fn action_name(_m: Self, a: MAct) -> str {
+        match a {
+            .SubmitGood { .. } => "submit_good",
+            .SubmitBad { .. } => "submit_bad",
+            .PushArrive { .. } => "push_arrive",
+            .PushDeliver { .. } => "push_deliver",
+            .PushFail429 { .. } => "push_fail_429",
+            .PushFail401 { .. } => "push_fail_401",
+            .PushFailSchema { .. } => "push_fail_schema",
+            .PushRetry { .. } => "push_retry",
+            .PullArrive { .. } => "pull_arrive",
+            .PullDeliver { .. } => "pull_deliver",
+            .PullFail500 { .. } => "pull_fail_500",
+            .PullRetry { .. } => "pull_retry",
+            .DeliverPoke { .. } => "deliver_poke",
+            .FallbackPoll { .. } => "fallback_poll",
+            .Resume { .. } => "resume",
+            .TruncateTail => "truncate_tail",
+            .HmrRestore { .. } => "hmr_restore",
+            .ResetClient { .. } => "reset_client",
+            .DupPush { .. } => "dup_push",
+            .IdleTick => "idle_tick",
+        }
+    }
+}
+
+priv fn swap_client(c0: MClient) -> MClient {
+    let c: MClient = c0
+    c.gen = c.gen ^ 1u8
+    c.base_val = swap_val(c.base_val)
+    c.view_val = swap_val(c.view_val)
+    c.pull_resp_val = swap_val(c.pull_resp_val)
+    c
+}
+
+impl verify.Symmetric<MState> for SyncModel {
+    fn canonical(_m: Self, s: MState) -> MState {
+        let sw: MState = MState {
+            srv_val: swap_val(s.srv_val),
+            srv_seq: s.srv_seq,
+            srv_tail_from: s.srv_tail_from,
+            srv_hist: [
+                swap_val(s.srv_hist[0]),
+                swap_val(s.srv_hist[1]),
+                swap_val(s.srv_hist[2]),
+                swap_val(s.srv_hist[3]),
+                swap_val(s.srv_hist[4]),
+                swap_val(s.srv_hist[5]),
+                swap_val(s.srv_hist[6]),
+            ],
+            srv_through: [s.srv_through[1], s.srv_through[0], s.srv_through[3], s.srv_through[2]],
+            srv_rej: [s.srv_rej[1], s.srv_rej[0], s.srv_rej[3], s.srv_rej[2]],
+            srv_applied: swap_val_mask(s.srv_applied),
+            c0: swap_client(s.c1),
+            c1: swap_client(s.c0),
+            faults_left: s.faults_left,
+            poke_pending: [s.poke_pending[1], s.poke_pending[0]],
+        }
+        if sw < s { sw } else { s.clone() }
+    }
+}
+
+// ============================================================================
+// 2. Temporal / Liveness specification (including permanently dead SSE!)
+// ============================================================================
+
+@derive(Copy, Eq, std.Show)
+priv enum MPred {
+    Converged,
+    HasPending,
+    AllEmpty,
+}
+
+@derive(Copy, Eq, std.Show)
+priv enum MLaw {
+    PushArrive0,
+    PushArrive1,
+    PushDeliver0,
+    PushDeliver1,
+    PushRetry0,
+    PushRetry1,
+    PullArrive0,
+    PullArrive1,
+    PullDeliver0,
+    PullDeliver1,
+    PullRetry0,
+    PullRetry1,
+    Fallback0,
+    Fallback1,
+    Resume0,
+    Resume1,
+    Poke0,
+    Poke1,
+}
+
+impl verify.Temporal<MState, MAct, MPred, MLaw> for SyncModel {
+    fn holds(_m: Self, p: MPred, s: MState) -> bool {
+        match p {
+            .Converged => is_converged(s),
+            .HasPending => s.c0.pending_mask != 0u8 || s.c1.pending_mask != 0u8,
+            .AllEmpty => s.c0.pending_mask == 0u8 && s.c1.pending_mask == 0u8,
+        }
+    }
+
+    fn law(_m: Self, a: MAct) -> Option<MLaw> {
+        match a {
+            .PushArrive { c } => .Some(if c == 0u8 { .PushArrive0 } else { .PushArrive1 }),
+            .PushDeliver { c } => .Some(if c == 0u8 { .PushDeliver0 } else { .PushDeliver1 }),
+            .PushRetry { c } => .Some(if c == 0u8 { .PushRetry0 } else { .PushRetry1 }),
+            .PullArrive { c } => .Some(if c == 0u8 { .PullArrive0 } else { .PullArrive1 }),
+            .PullDeliver { c } => .Some(if c == 0u8 { .PullDeliver0 } else { .PullDeliver1 }),
+            .PullRetry { c } => .Some(if c == 0u8 { .PullRetry0 } else { .PullRetry1 }),
+            .FallbackPoll { c } => .Some(if c == 0u8 { .Fallback0 } else { .Fallback1 }),
+            .Resume { c } => .Some(if c == 0u8 { .Resume0 } else { .Resume1 }),
+            .DeliverPoke { c } => .Some(if c == 0u8 { .Poke0 } else { .Poke1 }),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, k: MLaw) -> u8 {
+        match k {
+            .PushArrive0 => 0u8,
+            .PushArrive1 => 1u8,
+            .PushDeliver0 => 2u8,
+            .PushDeliver1 => 3u8,
+            .PushRetry0 => 4u8,
+            .PushRetry1 => 5u8,
+            .PullArrive0 => 6u8,
+            .PullArrive1 => 7u8,
+            .PullDeliver0 => 8u8,
+            .PullDeliver1 => 9u8,
+            .PullRetry0 => 10u8,
+            .PullRetry1 => 11u8,
+            .Fallback0 => 12u8,
+            .Fallback1 => 13u8,
+            .Resume0 => 14u8,
+            .Resume1 => 15u8,
+            .Poke0 => 16u8,
+            .Poke1 => 17u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<MPred>>, mut fair: Vec<verify.Fairness<MLaw>>) {
+        props.push(.EventuallyAlways { pred: .Converged })
+        props.push(.LeadsTo { trigger: .HasPending, response: .AllEmpty })
+        fair.push(.Weak { law: .PushArrive0 })
+        fair.push(.Weak { law: .PushArrive1 })
+        fair.push(.Weak { law: .PushDeliver0 })
+        fair.push(.Weak { law: .PushDeliver1 })
+        fair.push(.Weak { law: .PushRetry0 })
+        fair.push(.Weak { law: .PushRetry1 })
+        fair.push(.Weak { law: .PullArrive0 })
+        fair.push(.Weak { law: .PullArrive1 })
+        fair.push(.Weak { law: .PullDeliver0 })
+        fair.push(.Weak { law: .PullDeliver1 })
+        fair.push(.Weak { law: .PullRetry0 })
+        fair.push(.Weak { law: .PullRetry1 })
+        fair.push(.Weak { law: .Fallback0 })
+        fair.push(.Weak { law: .Fallback1 })
+        fair.push(.Weak { law: .Resume0 })
+        fair.push(.Weak { law: .Resume1 })
+        fair.push(.Weak { law: .Poke0 })
+        fair.push(.Weak { law: .Poke1 })
+    }
+}
