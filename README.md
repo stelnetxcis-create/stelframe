@@ -2,7 +2,7 @@
   <img src="assets/brand/banner.svg" alt="Stelframe, a web framework written in Stelc, by StelNet" width="100%">
 </p>
 
-**Stelframe** is a web framework from StelNet, created and maintained by Cyna. Write pages, servers
+**Stelframe** is a web framework from StelNet. Write pages, servers
 and interactive islands in [Stelc](https://github.com/stelnetxcis-create/stelc), one language from end to end.
 
 <img src="assets/brand/start.svg" alt="Quick start" width="100%">
