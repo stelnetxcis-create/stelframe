@@ -1,6 +1,6 @@
 /// In-order HTTP/1.1 chunked streaming SSR adapter over `pkg/http`'s `Exchange` and `Outcome.Pull`.
 ///
-/// ## Semantics and caveats (`pkg/http` 0.0.29)
+/// ## Semantics and caveats (`pkg/http` 0.0.28)
 /// - **In-order only, no added inline `<script>`:** `web.PageStream` adds no inline scripts of its
 ///   own, so the default strict `csp_for(tier)` applies unchanged (note: `Head.hold` or inline
 ///   scripts placed in `Head.more` remain subject to CSP, matching `web.http.page`). Declare `tier` and any runtime scripts in

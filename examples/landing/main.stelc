@@ -325,7 +325,7 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
 
     let site = web.build.Site.new(out_dir)
     site.clean = true
-    site.origin = "https://anoma.ly"
+    site.origin = "https://stelframe.example"
     site.public_dir = "examples/landing/public"
     site.tap_file = "js/stelc-tap.min.js"
     site.runtime_file = "js/stelc-boot-prod.min.js"

@@ -168,7 +168,7 @@ impl std.Show for MintedToken {
 /// Computes the lowercase 64-character hex SHA-256 digest of `raw`.
 ///
 /// Uses `std.crypto.sha256` directly because `crypto.Crypto` does not expose unkeyed
-/// SHA-256 on Stelc 0.0.29. Store only this digest, never `raw`.
+/// SHA-256 on Stelc 0.0.28. Store only this digest, never `raw`.
 pub fn hash_token(raw: str) -> str {
     let digest: [u8; 32] = std.crypto.sha256(raw)
     std.enc.hex_str(digest)

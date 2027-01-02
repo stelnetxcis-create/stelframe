@@ -173,7 +173,7 @@ pub fn sync_poke(topic: str, seq: u64, id: str = "") -> u64 needs { http.SseHub 
 /// `sync_error_response`, publishes a `sync_poke` to `topic` when `topic` is non-empty and
 /// `apply` returned a poke, and returns `200` JSON with `done.response`.
 ///
-/// `apply` returns `Result<sync.PushOutcome, sync.ServerError>` because Stelc 0.0.29 closure
+/// `apply` returns `Result<sync.PushOutcome, sync.ServerError>` because Stelc 0.0.28 closure
 /// types only forward an opaque `fails E` row and cannot selectively catch `sync.ServerError`
 /// out of it; any other failure in `E` propagates unchanged.
 /// Rejects non-`POST` requests with `405 Method Not Allowed` and `Allow: POST`.

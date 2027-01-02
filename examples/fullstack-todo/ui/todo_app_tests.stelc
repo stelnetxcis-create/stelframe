@@ -235,7 +235,7 @@ test "dead SSE triggers fallback poll and Query + Room coexist" {
     let meta_req = t.state().meta.active_request() ?? fail NotFound {}
     t.reply_json(meta_req, 200u16, todo.ServerMeta {
         greeting: "Live SQLite",
-        build_tag: "stelc 0.0.29",
+        build_tag: "stelc 0.0.28",
         contract_hash: "abc",
         total: 0i64,
     })

@@ -729,7 +729,7 @@ priv fn cl_push_assets(mut out: std.bytes.Bytes, releases: Vec<Release>, idx: u6
 }
 
 priv fn cl_push_footer(mut out: std.bytes.Bytes) {
-    out.push_str("      </section>\n    </main>\n\n    <footer class=\"cl-footer\">\n      <div class=\"cl-copyright\">\n        <a class=\"cl-sig-link\" href=\"https://anoma.ly\" aria-label=\"StelNet\">\n          <span class=\"cl-sig-mark\" aria-hidden=\"true\"></span>\n        </a>\n        <p class=\"cl-colophon\">\n          ©2026 <a href=\"https://anoma.ly\">StelNet</a> · <a href=\"./\">home</a> · <a href=\"")
+    out.push_str("      </section>\n    </main>\n\n    <footer class=\"cl-footer\">\n      <div class=\"cl-copyright\">\n        <a class=\"cl-sig-link\" href=\"https://stelframe.example\" aria-label=\"StelNet\">\n          <span class=\"cl-sig-mark\" aria-hidden=\"true\"></span>\n        </a>\n        <p class=\"cl-colophon\">\n          ©2026 <a href=\"https://stelframe.example\">StelNet</a> · <a href=\"./\">home</a> · <a href=\"")
     out.push_str(CL_REPO)
     out.push_str("\" target=\"_blank\" rel=\"noopener\">github</a> · <a href=\"")
     out.push_str(CL_DISCORD)

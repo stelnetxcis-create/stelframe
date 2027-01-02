@@ -10,7 +10,7 @@ test "tier 0 site emits zero JS files and clean sitemap" {
         std.sys.write_text("public/sub/hello.txt", "hi")?
 
         let site = Site.new("dist")
-        site.origin = "https://anoma.ly"
+        site.origin = "https://stelframe.example"
         site.base_path = "/hex"
         site.public_dir = "public"
         let css_url = site.add_asset_bytes("styles.css", std.bytes.of_str("body{margin:0}"))
@@ -38,7 +38,7 @@ test "tier 0 site emits zero JS files and clean sitemap" {
         assert idx.contains(css_url)
 
         let sm = std.sys.Fs.read_text("dist/sitemap.xml")?
-        assert sm.contains("<loc>https://anoma.ly/hex/</loc>")
+        assert sm.contains("<loc>https://stelframe.example/hex/</loc>")
         assert !sm.contains("404")
     }
 }
@@ -52,7 +52,7 @@ test "mixed tier 0 and tier 1 site injects stelc-tap only on tier 1 page" {
         let site = Site.new("dist")
         site.add_page("/", web.Head { title: "Home" }) { v =>
             v.el("button") { v =>
-                v.tap(.Copy { text: "curl https://anoma.ly/install", done: "Copied" })
+                v.tap(.Copy { text: "curl https://stelframe.example/install", done: "Copied" })
                 v.text("Copy")
             }
         }
@@ -349,7 +349,7 @@ test "Site.build writes to real host paths with spaces and keeps manifest paths 
         let out_with_trailing = "${out_base}${sep}"
 
         let site = Site.new(out_with_trailing)
-        site.origin = "https://anoma.ly"
+        site.origin = "https://stelframe.example"
         site.public_dir = pub_dir
         site.tap_file = tap_file
         let css_url = site.add_asset_bytes("css\\styles.css", std.bytes.of_str("body{margin:0}"))

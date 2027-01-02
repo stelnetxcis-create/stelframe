@@ -172,7 +172,7 @@ impl sync.Apply<State> for Event {
 @derive(Eq, Show, Default, std.Json, web.Wire)
 pub struct ServerMeta {
     pub greeting: str = "SQLite WAL · pure Stelc"
-    pub build_tag: str = "stelc 0.0.29"
+    pub build_tag: str = "stelc 0.0.28"
     pub contract_hash: str = ""
     pub total: i64 = 0i64
 }

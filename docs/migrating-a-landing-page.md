@@ -1,6 +1,6 @@
 # Migrating a Landing Page to `stelframe`
 
-This guide covers moving a static or mostly-static site onto `pkg/web` + `pkg/web/build` (`v4`, Stelc `0.0.29`) with zero Node, npm, or Vite in the build. See `examples/landing/main.stelc` for a complete runnable site covering all three tiers.
+This guide covers moving a static or mostly-static site onto `pkg/web` + `pkg/web/build` (`v4`, Stelc `0.0.28`) with zero Node, npm, or Vite in the build. See `examples/landing/main.stelc` for a complete runnable site covering all three tiers.
 
 ## 1. Which tier does each page need?
 

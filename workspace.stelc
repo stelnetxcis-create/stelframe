@@ -1,4 +1,4 @@
-// stelframe v4 workspace (Stelc 0.0.29).
+// stelframe v4 workspace (Stelc 0.0.28).
 // Note: the legacy `examples/stelc-lang` snapshot (35K LOC, v1 API) remains on
 // disk outside `members` pending a follow-up decision to archive or remove it;
 // the live site lives in `stelnetxcis-create/stelc/site/`.
