@@ -425,7 +425,7 @@ pub layer DevExchange: http.Exchange needs { Context, http.SseHub, std.sys.Fs } 
 
         let port = Context.active_port()
         if port == 0u16 {
-            return .Reply(http.Response.text(503u16, "Dev server starting…\n").with_header("Retry-After", "1"))
+            return .Reply(http.Response.text(503u16, "Dev server starting...\n").with_header("Retry-After", "1"))
         }
         let is_sse = rid == R_APP_SSE
         let up = build_upstream(req, port, is_sse)

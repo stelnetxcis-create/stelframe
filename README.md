@@ -5,9 +5,6 @@
 **Stelframe** is a web framework from StelNet, created and maintained by Cyna. Write pages, servers
 and interactive islands in [Stelc](https://github.com/stelnetxcis-create/stelc), one language from end to end.
 
-> [!WARNING]
-> Stelframe is experimental and very early. It may change entirely, so don't rely on it yet.
-
 <img src="assets/brand/start.svg" alt="Quick start" width="100%">
 
 You need the Stelc toolchain, Clang 16 or newer and `git`.
